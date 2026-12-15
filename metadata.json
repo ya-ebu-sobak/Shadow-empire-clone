@@ -1,0 +1,6 @@
+{
+  "name": "Shadow Colony",
+  "description": "Пошаговая гекс-стратегия колонизации планеты с ресурсной экономикой, строительством на карте и логистикой LIS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

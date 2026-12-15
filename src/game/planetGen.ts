@@ -1,0 +1,791 @@
+import {
+  MAP_SIZES,
+  RICHNESS_RESERVES_MULT,
+  TERRAIN_FERTILITY,
+  TERRAIN_MOVE_COST,
+  WORKFORCE_PARTICIPATION,
+} from './constants';
+import {
+  createRng,
+  DIRS_ODD_R,
+  generateCityName,
+  generateVillageName,
+  getCommonNeighbors,
+  getNeighbors,
+  hexDistance,
+  hexKey,
+  riverEdgeKey,
+} from './hexMath';
+import type {
+  City,
+  HexTile,
+  PlanetConfig,
+  RawResourceType,
+  ResourceDeposit,
+  RuinsDeposit,
+  TerrainType,
+  Village,
+} from './types';
+
+export interface GeneratedWorld {
+  width: number;
+  height: number;
+  tiles: HexTile[];
+  riverEdges: string[];
+  cities: City[];
+  villages: Village[];
+  capitals: [number, number][];
+}
+
+function makeInitialCity(
+  id: string,
+  name: string,
+  x: number,
+  y: number,
+  owner: number,
+  isCapital: boolean
+): City {
+  const pop = isCapital ? 14000 : 6000;
+  const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
+  const publicJobs = isCapital ? 1900 : 0; // city_logistics + power_grid (2*450) + starter sawmill (500) + starter recycler (500)
+  const privateJobs = isCapital ? 500 : 0; // starter farm (500)
+  return {
+    id,
+    name,
+    x,
+    y,
+    owner,
+    isCapital,
+    pop,
+    qol: isCapital ? 18 : 15,
+    civTier: 0,
+    health: isCapital ? 13 : 10,
+    safety: isCapital ? 11 : 6,
+    entertainment: isCapital ? 9 : 6,
+    qolBreakdown: {
+      foodScore: 7,
+      waterScore: 6,
+      housingScore: isCapital ? 7 : 5,
+      supplyScore: 6,
+      healthScore: 3,
+      safetyScore: isCapital ? 3 : 1,
+      entertainmentScore: isCapital ? 2 : 1,
+      squalorPenalty: 16,
+    },
+    demographics: {
+      births: 0,
+      deaths: 0,
+      overcrowdingDeaths: 0,
+      starvationDeaths: 0,
+      migrationIn: 0,
+      netChange: 0,
+    },
+    policy: {
+      publicWage: 25,
+      incomeTaxRate: 15,
+      salesTaxRate: 10,
+      subsidyPerTurn: 0,
+    },
+    privateEco: {
+      citizenCredits: isCapital ? 650 : 280,
+      regionalPool: isCapital ? 200 : 80,
+      lastWagesPaidPublic: 0,
+      lastWagesPaidPrivate: 0,
+      lastIncomeTax: 0,
+      lastSalesTax: 0,
+      lastPrivateRevenue: 0,
+      lastPrivateSavings: 0,
+      publicWorkers: Math.min(availableWorkers, publicJobs),
+      privateWorkers: Math.min(Math.max(0, availableWorkers - publicJobs), privateJobs),
+      publicJobsNeeded: publicJobs,
+      privateJobsNeeded: privateJobs,
+      availableWorkers,
+      unemployed: Math.max(0, availableWorkers - publicJobs - privateJobs),
+      openJobs: 0,
+      privateBuildingsCount: isCapital ? 1 : 0,
+      privateConfidence: 65,
+      lastPrivateProjectNote: null,
+    },
+    builtUnitTurn: 0,
+    builtBuildingTurn: 0,
+    buildings: isCapital
+      ? {
+          housing: 1,
+          hospital: 0,
+          security_hq: 0,
+          entertainment_hub: 0,
+          city_logistics: 1,
+          hitech_fab: 0,
+          power_grid: 1,
+        }
+      : {
+          housing: 0,
+          hospital: 0,
+          security_hq: 0,
+          entertainment_hub: 0,
+          city_logistics: 0,
+          hitech_fab: 0,
+          power_grid: 0,
+        },
+    pausedBuildings: {},
+    construction: null,
+  };
+}
+
+function makeDeposit(
+  type: RawResourceType,
+  terrain: TerrainType,
+  r: () => number,
+  forcedRichness?: 1 | 2 | 3
+): ResourceDeposit {
+  const roll = r();
+  const richness: 1 | 2 | 3 = forcedRichness ?? (roll < 0.34 ? 1 : roll < 0.78 ? 2 : 3);
+  const diffRoll = r() + (terrain === 4 ? 0.2 : terrain === 3 ? 0.08 : -0.08);
+  const difficulty: 1 | 2 | 3 = diffRoll < 0.3 ? 1 : diffRoll < 0.74 ? 2 : 3;
+
+  const baseReserves: Record<RawResourceType, number> = {
+    iron: 2800,
+    timber: 3200,
+    water: 4200,
+    coal: 2600,
+    oil: 2200,
+    rare: 1500,
+    uranium: 1200,
+  };
+  const reserves = Math.round(
+    baseReserves[type] * RICHNESS_RESERVES_MULT[richness] * (0.85 + r() * 0.3)
+  );
+  return { type, richness, difficulty, reserves, maxReserves: reserves };
+}
+
+function makeRuins(r: () => number, tier: 'capital' | 'city' | 'wild'): RuinsDeposit {
+  const mult = tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9;
+  const credits = Math.round((380 + r() * 400) * mult);
+  const steel = Math.round((300 + r() * 340) * mult);
+  const fuel = Math.round((160 + r() * 240) * mult);
+  const rare = Math.round((50 + r() * 80) * mult);
+  const water = Math.round((24 + r() * 26) * mult);
+  const food = Math.round((24 + r() * 26) * mult);
+  const hitech = Math.round((18 + r() * 22) * mult);
+  return {
+    credits,
+    steel,
+    fuel,
+    rare,
+    water,
+    food,
+    hitech,
+    maxTotal: credits + steel + fuel + rare + water + food + hitech,
+  };
+}
+
+function generateRiverEdges(
+  width: number,
+  height: number,
+  terrains: TerrainType[],
+  elev: number[],
+  waterLevel: 0 | 1 | 2,
+  r: () => number
+): string[] {
+  const scale = (width * height) / 330;
+  const targetRivers = Math.max(2, Math.round([2, 3, 5][waterLevel] * scale));
+  const riverSet = new Set<string>();
+  const sources: [number, number][] = [];
+
+  // Candidate elevated land tiles
+  const candidates: { x: number; y: number; e: number }[] = [];
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const t = terrains[y * width + x];
+      if (t !== 0 && t !== 6) {
+        candidates.push({ x, y, e: elev[y * width + x] + (t === 4 ? 0.2 : t === 3 ? 0.1 : 0) });
+      }
+    }
+  }
+  candidates.sort((a, b) => b.e - a.e);
+  const topPool = candidates.slice(0, Math.max(12, Math.floor(candidates.length * 0.35)));
+
+  const tileElev = (x: number, y: number) => elev[y * width + x] ?? 0;
+
+  let attempts = 0;
+  while (sources.length < targetRivers && attempts++ < 80 && topPool.length > 0) {
+    const pick = topPool[Math.floor(r() * topPool.length)];
+    if (sources.some(([sx, sy]) => hexDistance(sx, sy, pick.x, pick.y) < 5)) continue;
+    sources.push([pick.x, pick.y]);
+
+    // Pick initial edge between pick and one of its lowest neighbors
+    const nbs = getNeighbors(pick.x, pick.y, width, height);
+    if (nbs.length === 0) continue;
+    nbs.sort((a, b) => tileElev(a[0], a[1]) - tileElev(b[0], b[1]));
+    let curA: [number, number] = [pick.x, pick.y];
+    let curB: [number, number] = nbs[0];
+
+    const commons = getCommonNeighbors(curA[0], curA[1], curB[0], curB[1], width, height);
+    if (commons.length === 0) continue;
+    let prevVertex: [number, number] | null = commons[0];
+    let fwdVertex: [number, number] | null = commons[1] ?? null;
+
+    if (fwdVertex) {
+      const e0 = tileElev(commons[0][0], commons[0][1]);
+      const e1 = tileElev(fwdVertex[0], fwdVertex[1]);
+      if (e0 < e1) {
+        prevVertex = fwdVertex;
+        fwdVertex = commons[0];
+      }
+    }
+
+    const visitedEdges = new Set<string>();
+    for (let step = 0; step < 30; step++) {
+      const tA = terrains[curA[1] * width + curA[0]];
+      const tB = terrains[curB[1] * width + curB[0]];
+      if (tA === 0 && tB === 0) break;
+
+      const ek = riverEdgeKey(curA[0], curA[1], curB[0], curB[1]);
+      if (riverSet.has(ek)) break; // Merged with an existing river
+      if (visitedEdges.has(ek)) break;
+      visitedEdges.add(ek);
+      riverSet.add(ek);
+
+      if (tA === 0 || tB === 0) break; // Reached coastline
+      if (!fwdVertex) break; // Reached map boundary
+
+      const C = fwdVertex;
+      const opt1: { a: [number, number]; b: [number, number]; prev: [number, number] } = {
+        a: curA,
+        b: C,
+        prev: curB,
+      };
+      const opt2: { a: [number, number]; b: [number, number]; prev: [number, number] } = {
+        a: curB,
+        b: C,
+        prev: curA,
+      };
+
+      const scoreOpt = (opt: typeof opt1) => {
+        const nextCommons = getCommonNeighbors(opt.a[0], opt.a[1], opt.b[0], opt.b[1], width, height);
+        const nextV = nextCommons.find(([nx, ny]) => nx !== opt.prev[0] || ny !== opt.prev[1]) ?? null;
+        const ta = terrains[opt.a[1] * width + opt.a[0]];
+        const tb = terrains[opt.b[1] * width + opt.b[0]];
+        if (ta === 0 && tb === 0) return 99;
+        if (ta === 0 || tb === 0) return -5; // Strong pull into ocean coastline
+        const baseE = nextV
+          ? (tileElev(opt.a[0], opt.a[1]) + tileElev(opt.b[0], opt.b[1]) + tileElev(nextV[0], nextV[1])) / 3
+          : (tileElev(opt.a[0], opt.a[1]) + tileElev(opt.b[0], opt.b[1])) / 2 - 0.15;
+        return baseE + (r() - 0.5) * 0.12;
+      };
+
+      const chosen = scoreOpt(opt1) <= scoreOpt(opt2) ? opt1 : opt2;
+      const nextCommons = getCommonNeighbors(chosen.a[0], chosen.a[1], chosen.b[0], chosen.b[1], width, height);
+      const nextV = nextCommons.find(([nx, ny]) => nx !== chosen.prev[0] || ny !== chosen.prev[1]) ?? null;
+
+      curA = chosen.a;
+      curB = chosen.b;
+      prevVertex = chosen.prev;
+      fwdVertex = nextV;
+      void prevVertex;
+    }
+  }
+
+  return Array.from(riverSet);
+}
+
+export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
+  const [width, height] = MAP_SIZES[config.size];
+  const capitals: [number, number][] = [
+    [3, 3],
+    [width - 4, height - 4],
+    [width - 4, 3],
+    [3, height - 4],
+  ];
+  const activeCaps = capitals.slice(0, config.players);
+  const r = createRng(config.seed);
+  const scale = (width * height) / 330;
+
+  const smooth = (arr: number[]) =>
+    arr.map((v, idx) => {
+      const x = idx % width;
+      const y = (idx / width) | 0;
+      let sum = v * 2;
+      let count = 2;
+      for (const [nx, ny] of getNeighbors(x, y, width, height)) {
+        sum += arr[ny * width + nx];
+        count++;
+      }
+      return sum / count;
+    });
+
+  const quantile = (arr: number[], p: number) =>
+    [...arr].sort((a, b) => a - b)[Math.floor(p * (arr.length - 1))];
+
+  let elev = Array.from({ length: width * height }, r);
+  let moist = Array.from({ length: width * height }, r);
+  elev = smooth(smooth(smooth(elev)));
+  moist = smooth(smooth(moist));
+
+  const eWater = quantile(elev, [0.08, 0.19, 0.36][config.water]);
+  const eHills = quantile(elev, [0.9, 0.79, 0.68][config.ruggedness]);
+  const eMount = quantile(elev, [0.97, 0.92, 0.87][config.ruggedness]);
+  const mDry = quantile(moist, [0.46, 0.24, 0.1][config.climate]);
+  const mWet = quantile(moist, [0.9, 0.7, 0.52][config.climate]);
+
+  const terrains: TerrainType[] = elev.map((v, idx) =>
+    v < eWater
+      ? 0
+      : v > eMount
+        ? 4
+        : v > eHills
+          ? 3
+          : moist[idx] < mDry
+            ? 5
+            : moist[idx] > mWet
+              ? 2
+              : 1
+  );
+
+  // Impassable ridges
+  const ridgeCount = Math.max(2, Math.round([2, 4, 7][config.ruggedness] * scale));
+  for (let i = 0; i < ridgeCount; i++) {
+    let x = Math.floor(r() * width);
+    let y = Math.floor(r() * height);
+    let d = Math.floor(r() * 6);
+    for (let len = 5 + Math.floor(r() * 8); len > 0; len--) {
+      terrains[y * width + x] = 6;
+      const dir = DIRS_ODD_R[y & 1][d];
+      const nx = x + dir[0];
+      const ny = y + dir[1];
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) break;
+      x = nx;
+      y = ny;
+      if (r() < 0.35) d = (d + (r() < 0.5 ? 1 : 5)) % 6;
+    }
+  }
+
+  // Craters
+  const craterCount = Math.max(1, Math.round([1, 2, 4][config.ruggedness] * scale));
+  for (let i = 0; i < craterCount; i++) {
+    const cx = 2 + Math.floor(r() * (width - 4));
+    const cy = 2 + Math.floor(r() * (height - 4));
+    const gap = Math.floor(r() * 6);
+    let k = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (hexDistance(x, y, cx, cy) === 2 && k++ % 6 !== gap) {
+          terrains[y * width + x] = 6;
+        }
+      }
+    }
+  }
+
+  // Clear starting capitals and ensure at least 1 nearby forest and 1 fertile plains hex
+  for (const [cx, cy] of activeCaps) {
+    terrains[cy * width + cx] = 1;
+    const nbs = getNeighbors(cx, cy, width, height);
+    for (const [nx, ny] of nbs) {
+      if (terrains[ny * width + nx] === 6 || terrains[ny * width + nx] === 0) {
+        terrains[ny * width + nx] = 1;
+      }
+    }
+    const hasForestNear = nbs.some(([nx, ny]) => terrains[ny * width + nx] === 2);
+    if (!hasForestNear && nbs[0]) {
+      terrains[nbs[0][1] * width + nbs[0][0]] = 2;
+    }
+    const hasPlainsNear = nbs.some(([nx, ny]) => terrains[ny * width + nx] === 1);
+    if (!hasPlainsNear && nbs[1]) {
+      terrains[nbs[1][1] * width + nbs[1][0]] = 1;
+    }
+  }
+
+  // Polar glaciers: frozen caps along the top and bottom map edges
+  const polarRows = Math.max(1, Math.round(height * 0.14));
+  for (let y = 0; y < height; y++) {
+    if (y >= polarRows && y < height - polarRows) continue;
+    for (let x = 0; x < width; x++) {
+      if (terrains[y * width + x] !== 0) {
+        terrains[y * width + x] = 7;
+      }
+    }
+  }
+
+  // Neutral cities
+  const neutralSpots: [number, number][] = [];
+  let tries = 0;
+  const targetNeutral = Math.round(5 * scale);
+  while (neutralSpots.length < targetNeutral && tries++ < 600) {
+    const x = Math.floor(r() * width);
+    const y = Math.floor(r() * height);
+    if (TERRAIN_MOVE_COST[terrains[y * width + x]] > 9 || terrains[y * width + x] === 7) continue;
+    if ([...activeCaps, ...neutralSpots].some(([px, py]) => hexDistance(x, y, px, py) < 5)) continue;
+    neutralSpots.push([x, y]);
+  }
+
+  // Ensure full passable connectivity across all capitals & neutral cities
+  const passable = (t: TerrainType) => TERRAIN_MOVE_COST[t] < 9;
+  const flood = () => {
+    const seen = new Set<string>([hexKey(activeCaps[0][0], activeCaps[0][1])]);
+    const queue: [number, number][] = [activeCaps[0]];
+    while (queue.length) {
+      const [cx, cy] = queue.shift()!;
+      for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
+        const k = hexKey(nx, ny);
+        if (!seen.has(k) && passable(terrains[ny * width + nx])) {
+          seen.add(k);
+          queue.push([nx, ny]);
+        }
+      }
+    }
+    return seen;
+  };
+
+  let connected = flood();
+  for (const target of [...activeCaps.slice(1), ...neutralSpots]) {
+    if (connected.has(hexKey(target[0], target[1]))) continue;
+    const prev = new Map<string, [number, number] | null>([[hexKey(target[0], target[1]), null]]);
+    const queue: [number, number][] = [target];
+    let end: [number, number] | null = null;
+    while (queue.length && !end) {
+      const cur = queue.shift()!;
+      for (const p of getNeighbors(cur[0], cur[1], width, height)) {
+        const k = hexKey(p[0], p[1]);
+        if (prev.has(k)) continue;
+        prev.set(k, cur);
+        if (connected.has(k)) {
+          end = p;
+          break;
+        }
+        queue.push(p);
+      }
+    }
+    for (
+      let c = end ? prev.get(hexKey(end[0], end[1])) : null;
+      c;
+      c = prev.get(hexKey(c[0], c[1]))
+    ) {
+      if (!passable(terrains[c[1] * width + c[0]])) {
+        terrains[c[1] * width + c[0]] = r() < 0.5 ? 1 : 3;
+      }
+    }
+    connected = flood();
+  }
+
+  // Generate hex-edge rivers flowing downhill toward coastlines
+  const riverEdges = generateRiverEdges(width, height, terrains, elev, config.water, r);
+
+  // Build tiles array
+  const tiles: HexTile[] = [];
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      tiles.push({
+        x,
+        y,
+        terrain: terrains[y * width + x],
+        owner: -1,
+        regionCityId: null,
+        road: 0,
+        deposit: null,
+        ruins: null,
+        buildings: [],
+        buildingProjects: [],
+        roadProject: null,
+      });
+    }
+  }
+
+  // Cities (spawn on ruins!)
+  const cities: City[] = [];
+  const citySet = new Set<string>();
+  activeCaps.forEach(([cx, cy], idx) => {
+    const capId = `cap-${idx}`;
+    citySet.add(hexKey(cx, cy));
+    const capTile = tiles[cy * width + cx];
+    capTile.owner = idx;
+    capTile.regionCityId = capId;
+    capTile.road = 2; // Capitals start with highway hub
+    capTile.ruins = makeRuins(r, 'capital');
+    // Capital starts with public Recyclers owned by the player
+    capTile.buildings.push({
+      id: `init-cap-rec-${idx}`,
+      type: 'recycler',
+      level: 1,
+      builtTurn: 1,
+      ownership: 'public',
+    });
+
+    const nbs = getNeighbors(cx, cy, width, height);
+    for (const [nx, ny] of nbs) {
+      tiles[ny * width + nx].owner = idx;
+      tiles[ny * width + nx].regionCityId = capId;
+    }
+
+    // Starter Sawmill on adjacent forest + dirt road
+    const forestNb = nbs.find(([nx, ny]) => tiles[ny * width + nx].terrain === 2);
+    if (forestNb) {
+      const ft = tiles[forestNb[1] * width + forestNb[0]];
+      ft.buildings.push({
+        id: `init-saw-${idx}`,
+        type: 'sawmill',
+        level: 1,
+        builtTurn: 1,
+        ownership: 'public',
+      });
+      ft.road = 1;
+    }
+
+    // Starter Private Farm on best adjacent open tile + dirt road
+    const farmNb = nbs
+      .filter(([nx, ny]) => {
+        const nt = tiles[ny * width + nx];
+        return nt.buildings.length === 0 && TERRAIN_FERTILITY[nt.terrain] > 0;
+      })
+      .sort(
+        (a, b) =>
+          TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
+          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
+      )[0];
+    if (farmNb) {
+      const fmt = tiles[farmNb[1] * width + farmNb[0]];
+      fmt.buildings.push({
+        id: `init-farm-${idx}`,
+        type: 'farm',
+        level: 1,
+        builtTurn: 1,
+        ownership: 'private',
+      });
+      fmt.road = 1;
+    }
+
+    cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true));
+  });
+
+  neutralSpots.forEach(([nx, ny], idx) => {
+    citySet.add(hexKey(nx, ny));
+    tiles[ny * width + nx].ruins = makeRuins(r, 'city');
+    tiles[ny * width + nx].road = 1;
+    cities.push(makeInitialCity(`neu-${idx}`, generateCityName(r, idx, false), nx, ny, -1, false));
+  });
+
+  // Free Villages outside faction control (sources of labor migration)
+  const villages: Village[] = [];
+  const villageSet = new Set<string>();
+  const targetVillages = Math.max(5, Math.round(9 * scale));
+  let vTries = 0;
+  while (villages.length < targetVillages && vTries++ < 800) {
+    const vx = Math.floor(r() * width);
+    const vy = Math.floor(r() * height);
+    const t = tiles[vy * width + vx];
+    if (TERRAIN_MOVE_COST[t.terrain] > 9 || t.terrain === 4 || t.terrain === 7) continue;
+    if (t.owner !== -1) continue;
+    const vk = hexKey(vx, vy);
+    if (citySet.has(vk) || villageSet.has(vk)) continue;
+    if (cities.some((c) => hexDistance(c.x, c.y, vx, vy) < 3)) continue;
+    if (villages.some((v) => hexDistance(v.x, v.y, vx, vy) < 3)) continue;
+
+    const pop = Math.round(750 + r() * 1850);
+    const qol = Math.round(12 + r() * 7);
+    villageSet.add(vk);
+    villages.push({
+      id: `vil-${villages.length}`,
+      name: generateVillageName(r),
+      x: vx,
+      y: vy,
+      pop,
+      maxPop: Math.round(pop * (1.35 + r() * 0.3)),
+      qol,
+      lastMigrationOut: 0,
+      lastTargetCityName: null,
+    });
+  }
+
+  // Guarantee at least 1 village within distance 3..6 of each capital
+  for (const [cx, cy] of activeCaps) {
+    const hasNear = villages.some((v) => hexDistance(v.x, v.y, cx, cy) <= 6);
+    if (!hasNear) {
+      const candidates: [number, number][] = [];
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const d = hexDistance(cx, cy, x, y);
+          const t = tiles[y * width + x];
+          const k = hexKey(x, y);
+          if (
+            d >= 3 &&
+            d <= 6 &&
+            TERRAIN_MOVE_COST[t.terrain] < 9 &&
+            t.owner === -1 &&
+            !citySet.has(k) &&
+            !villageSet.has(k)
+          ) {
+            candidates.push([x, y]);
+          }
+        }
+      }
+      if (candidates.length > 0) {
+        const [vx, vy] = candidates[Math.floor(r() * candidates.length)];
+        const pop = Math.round(950 + r() * 1450);
+        villageSet.add(hexKey(vx, vy));
+        villages.push({
+          id: `vil-${villages.length}`,
+          name: generateVillageName(r),
+          x: vx,
+          y: vy,
+          pop,
+          maxPop: Math.round(pop * 1.45),
+          qol: Math.round(12 + r() * 7),
+          lastMigrationOut: 0,
+          lastTargetCityName: null,
+        });
+      }
+    }
+  }
+
+  // Scatter ancient Ruins across the map (with at least 1 within dist 2..5 of each capital)
+  const canPlaceWildRuins = (x: number, y: number) => {
+    const t = tiles[y * width + x];
+    const k = hexKey(x, y);
+    return (
+      t.terrain !== 0 &&
+      t.terrain !== 6 &&
+      t.terrain !== 7 &&
+      t.buildings.length === 0 &&
+      !t.ruins &&
+      !t.deposit &&
+      !citySet.has(k) &&
+      !villageSet.has(k)
+    );
+  };
+
+  for (const [cx, cy] of activeCaps) {
+    const nearSpots: [number, number][] = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const d = hexDistance(cx, cy, x, y);
+        if (d >= 2 && d <= 5 && canPlaceWildRuins(x, y)) {
+          nearSpots.push([x, y]);
+        }
+      }
+    }
+    if (nearSpots.length > 0) {
+      const [rx, ry] = nearSpots[Math.floor(r() * nearSpots.length)];
+      tiles[ry * width + rx].ruins = makeRuins(r, 'wild');
+    }
+  }
+
+  const targetWildRuins = Math.max(5, Math.round(8 * scale));
+  let rPlaced = 0;
+  let rAttempts = 0;
+  while (rPlaced < targetWildRuins && rAttempts++ < 450) {
+    const x = Math.floor(r() * width);
+    const y = Math.floor(r() * height);
+    if (!canPlaceWildRuins(x, y)) continue;
+    tiles[y * width + x].ruins = makeRuins(r, 'wild');
+    rPlaced++;
+  }
+
+  // Procedural deposit placement for 6 mineral/fluid deposits (Timber comes from Forest terrain!)
+  const canPlaceDeposit = (x: number, y: number) => {
+    const t = tiles[y * width + x];
+    const k = hexKey(x, y);
+    return (
+      t.terrain !== 0 &&
+      t.terrain !== 6 &&
+      t.terrain !== 7 &&
+      !t.deposit &&
+      !t.ruins &&
+      t.buildings.length === 0 &&
+      !citySet.has(k) &&
+      !villageSet.has(k)
+    );
+  };
+
+  // Guarantee core starter deposits near each capital (radius 1..3)
+  const starterResources: RawResourceType[] = ['iron', 'water', 'coal'];
+  for (const [cx, cy] of activeCaps) {
+    const ring: [number, number][] = [];
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const d = hexDistance(cx, cy, x, y);
+        if (d >= 1 && d <= 3 && canPlaceDeposit(x, y)) {
+          ring.push([x, y]);
+        }
+      }
+    }
+    for (let i = ring.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1));
+      [ring[i], ring[j]] = [ring[j], ring[i]];
+    }
+    starterResources.forEach((resType, idx) => {
+      const spot = ring[idx];
+      if (spot) {
+        const tile = tiles[spot[1] * width + spot[0]];
+        tile.deposit = makeDeposit(resType, tile.terrain, r, 2);
+      }
+    });
+  }
+
+  const spawnCount = (base: number) => Math.max(2, Math.round(base * scale));
+  const specs: { type: RawResourceType; target: number; score: (t: HexTile) => number }[] = [
+    {
+      type: 'water',
+      target: spawnCount(8),
+      score: (t) => {
+        const nearWater = getNeighbors(t.x, t.y, width, height).some(
+          ([nx, ny]) => tiles[ny * width + nx].terrain === 0
+        );
+        if (nearWater) return 6;
+        return t.terrain === 1 ? 2.2 : t.terrain === 2 ? 2.5 : t.terrain === 5 ? 0.8 : 0.4;
+      },
+    },
+    {
+      type: 'iron',
+      target: spawnCount(8),
+      score: (t) => (t.terrain === 3 ? 5 : t.terrain === 4 ? 6 : t.terrain === 1 ? 1 : 0.4),
+    },
+    {
+      type: 'coal',
+      target: spawnCount(7),
+      score: (t) => (t.terrain === 3 ? 4.5 : t.terrain === 1 ? 2.2 : t.terrain === 2 ? 1.5 : 0.4),
+    },
+    {
+      type: 'oil',
+      target: spawnCount(6),
+      score: (t) => (t.terrain === 5 ? 6 : t.terrain === 1 ? 2 : t.terrain === 3 ? 1 : 0.3),
+    },
+    {
+      type: 'rare',
+      target: spawnCount(4),
+      score: (t) => {
+        const nearCrater = getNeighbors(t.x, t.y, width, height).some(
+          ([nx, ny]) => tiles[ny * width + nx].terrain === 6
+        );
+        return (t.terrain === 4 ? 5 : t.terrain === 3 ? 3 : 0.5) + (nearCrater ? 4 : 0);
+      },
+    },
+    {
+      type: 'uranium',
+      target: spawnCount(3),
+      score: (t) => {
+        const nearCrater = getNeighbors(t.x, t.y, width, height).some(
+          ([nx, ny]) => tiles[ny * width + nx].terrain === 6
+        );
+        return (t.terrain === 4 ? 4 : t.terrain === 5 ? 3 : 0.3) + (nearCrater ? 4 : 0);
+      },
+    },
+  ];
+
+  for (const spec of specs) {
+    let placed = 0;
+    let attempts = 0;
+    while (placed < spec.target && attempts++ < 450) {
+      const x = Math.floor(r() * width);
+      const y = Math.floor(r() * height);
+      if (!canPlaceDeposit(x, y)) continue;
+      const tile = tiles[y * width + x];
+      const w = spec.score(tile);
+      if (w <= 0) continue;
+      if (r() < w / 7) {
+        tile.deposit = makeDeposit(spec.type, tile.terrain, r);
+        placed++;
+      }
+    }
+  }
+
+  return { width, height, tiles, riverEdges, cities, villages, capitals };
+}
