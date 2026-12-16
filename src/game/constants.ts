@@ -16,7 +16,7 @@ import type {
   UnitType,
 } from './types';
 
-export const STATE_VERSION = 11;
+export const STATE_VERSION = 12;
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 
@@ -131,6 +131,7 @@ export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
   'steel_mill',
   'refinery',
   'biofuel_plant',
+  'ammo_plant',
   'deep_extractor',
 ];
 
@@ -199,8 +200,23 @@ export const WATER_LABELS = ['Сухая', 'Умеренная', 'Океаны']
 export const CLIMATE_LABELS = ['Засушливый', 'Умеренный', 'Влажный'];
 export const RUGGED_LABELS = ['Мало', 'Средне', 'Много'];
 
+export const RAIDER_FACTION = -1;
+export const RAIDER_COLOR = '#F43F5E';
+export const RAIDER_FILL_COLOR = '#3B0A18';
+export const RAIDER_FACTION_NAME = 'Бандиты и мародёры';
+
 export const FACTION_COLORS = ['#E05A47', '#3B82F6', '#22C55E', '#EAB308'];
 export const FACTION_NAMES = ['Красный Синдикат', 'Синий Альянс', 'Изумрудный Союз', 'Золотой Протекторат'];
+
+export function getFactionColor(owner: number): string {
+  if (owner === RAIDER_FACTION) return RAIDER_COLOR;
+  return FACTION_COLORS[owner] ?? '#94A3B8';
+}
+
+export function getFactionName(owner: number): string {
+  if (owner === RAIDER_FACTION) return RAIDER_FACTION_NAME;
+  return FACTION_NAMES[owner] ?? '?';
+}
 
 export const TERRAIN_NAMES: Record<TerrainType, string> = {
   0: 'Вода',
@@ -370,6 +386,7 @@ export const DERIVED_RESOURCE_LIST: DerivedResourceType[] = [
   'food',
   'steel',
   'fuel',
+  'ammo',
   'hitech',
   'credits',
 ];
@@ -379,6 +396,7 @@ export const TRADABLE_RESOURCE_KEYS: TradableResourceKey[] = [
   'food',
   'steel',
   'fuel',
+  'ammo',
   'hitech',
 ];
 
@@ -389,6 +407,7 @@ export const DERIVED_RESOURCE_META: Record<
   food: { name: 'Продовольствие', short: 'Еда', color: '#4ADE80' },
   steel: { name: 'Сталь и конструкции', short: 'Сталь', color: '#CBD5E1' },
   fuel: { name: 'Топливо', short: 'Топл', color: '#FB923C' },
+  ammo: { name: 'Боеприпасы', short: 'Боепр', color: '#F87171' },
   hitech: { name: 'Электроника Hi-Tech', short: 'HiTech', color: '#C084FC' },
   credits: { name: 'Кредиты', short: 'Кред', color: '#FACC15' },
 };
@@ -407,6 +426,7 @@ export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits
   food: 1.5,
   steel: 2.2,
   fuel: 2.3,
+  ammo: 2.0,
   hitech: 3.8,
 };
 
@@ -758,6 +778,18 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     lisDemand: 10,
     baseOutput: 12,
   },
+  ammo_plant: {
+    name: 'Оружейный завод',
+    short: 'БП',
+    category: 'industry',
+    description: 'Перерабатывает 8 Стали + Энергию → 12 Боеприпасов в ход для снабжения армии.',
+    buildTurns: 2,
+    cost: { derived: { steel: 55, credits: 150 } },
+    woodCost: { raw: { timber: 105 }, derived: { credits: 150 } },
+    energyNeed: 3,
+    lisDemand: 10,
+    baseOutput: 12,
+  },
   outpost: {
     name: 'Пограничный форпост',
     short: 'Фрп',
@@ -928,6 +960,18 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
     cost: { raw: { uranium: 40 }, derived: { steel: 90, hitech: 70, credits: 280 } },
     description: 'Тактическое ядерное вооружение. Огромный урон на дистанции 2 (200 чел.).',
   },
+  recon: {
+    name: 'Развед-багги',
+    short: 'Р',
+    mv: 5,
+    atk: 2,
+    def: 2,
+    range: 1,
+    popCost: 200,
+    fuelUpkeep: 1,
+    cost: { raw: { iron: 30 }, derived: { steel: 35, fuel: 20, credits: 90 } },
+    description: 'Лёгкая разведтехника с дальним обзором и высокой скоростью (40 машин).',
+  },
 };
 
 export const PRIVATE_POOL_BUILD_COST: Record<HexBuildingType, number> = {
@@ -952,6 +996,7 @@ export const PRIVATE_POOL_BUILD_COST: Record<HexBuildingType, number> = {
   steel_mill: 320,
   refinery: 380,
   biofuel_plant: 280,
+  ammo_plant: 300,
   outpost: 180,
 };
 
@@ -1119,3 +1164,481 @@ export function getCityBuildingDemolishRefund(
   const base = idx >= 0 && arr ? arr[idx] : CITY_BUILDING_DEFS[type].cost;
   return getHalfResourceCost(base);
 }
+
+// ============================================================
+// Combat, Organization, Design, Recon, Supply & HQ Constants
+// ============================================================
+
+export interface ChassisOrgSpec {
+  kind: 'personnel' | 'vehicle';
+  fullSize: number;
+  step: number;
+  minFormSize: number;
+  crewPerVehicle: number;
+  cargoPerVehicle: number;
+  softness: number;
+  softDef: number;
+  hardDef: number;
+  recon: number;
+  concealment: number;
+  mv: number;
+  range: number;
+  foodPerTurn: number;
+  fuelPerMove: number;
+  ammoPerAttack: number;
+  supplyCapacity: number;
+  baseStepCost: ResourceCost;
+}
+
+export const UNIT_CHASSIS_LIST: UnitType[] = ['inf', 'eng', 'tank', 'art', 'mech', 'atomic', 'recon'];
+
+export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
+  inf: {
+    kind: 'personnel',
+    fullSize: 500,
+    step: 100,
+    minFormSize: 300,
+    crewPerVehicle: 0,
+    cargoPerVehicle: 0,
+    softness: 1.0,
+    softDef: 4,
+    hardDef: 3,
+    recon: 1,
+    concealment: 3,
+    mv: 2,
+    range: 1,
+    foodPerTurn: 2,
+    fuelPerMove: 0,
+    ammoPerAttack: 4,
+    supplyCapacity: 8,
+    baseStepCost: { raw: { iron: 9 }, derived: { steel: 5, credits: 14 } },
+  },
+  eng: {
+    kind: 'personnel',
+    fullSize: 500,
+    step: 100,
+    minFormSize: 300,
+    crewPerVehicle: 0,
+    cargoPerVehicle: 0,
+    softness: 1.0,
+    softDef: 3,
+    hardDef: 2,
+    recon: 1,
+    concealment: 2,
+    mv: 2,
+    range: 1,
+    foodPerTurn: 2,
+    fuelPerMove: 1,
+    ammoPerAttack: 3,
+    supplyCapacity: 8,
+    baseStepCost: { raw: { timber: 9, iron: 7 }, derived: { steel: 5, credits: 18 } },
+  },
+  tank: {
+    kind: 'vehicle',
+    fullSize: 50,
+    step: 10,
+    minFormSize: 30,
+    crewPerVehicle: 6,
+    cargoPerVehicle: 0,
+    softness: 0.15,
+    softDef: 3,
+    hardDef: 5,
+    recon: 1,
+    concealment: 1,
+    mv: 4,
+    range: 1,
+    foodPerTurn: 2,
+    fuelPerMove: 3,
+    ammoPerAttack: 6,
+    supplyCapacity: 18,
+    baseStepCost: { raw: { iron: 14 }, derived: { steel: 14, fuel: 8, credits: 28 } },
+  },
+  art: {
+    kind: 'vehicle',
+    fullSize: 50,
+    step: 10,
+    minFormSize: 30,
+    crewPerVehicle: 6,
+    cargoPerVehicle: 0,
+    softness: 0.9,
+    softDef: 1,
+    hardDef: 1,
+    recon: 0,
+    concealment: 1,
+    mv: 2,
+    range: 2,
+    foodPerTurn: 2,
+    fuelPerMove: 2,
+    ammoPerAttack: 8,
+    supplyCapacity: 16,
+    baseStepCost: { raw: { iron: 12 }, derived: { steel: 12, fuel: 5, credits: 24 } },
+  },
+  mech: {
+    kind: 'vehicle',
+    fullSize: 50,
+    step: 10,
+    minFormSize: 30,
+    crewPerVehicle: 5,
+    cargoPerVehicle: 10,
+    softness: 0.5,
+    softDef: 5,
+    hardDef: 6,
+    recon: 2,
+    concealment: 1,
+    mv: 3,
+    range: 1,
+    foodPerTurn: 2,
+    fuelPerMove: 3,
+    ammoPerAttack: 6,
+    supplyCapacity: 18,
+    baseStepCost: { derived: { steel: 18, fuel: 9, hitech: 11, credits: 40 } },
+  },
+  atomic: {
+    kind: 'vehicle',
+    fullSize: 20,
+    step: 5,
+    minFormSize: 10,
+    crewPerVehicle: 10,
+    cargoPerVehicle: 0,
+    softness: 0.5,
+    softDef: 3,
+    hardDef: 4,
+    recon: 0,
+    concealment: 1,
+    mv: 2,
+    range: 2,
+    foodPerTurn: 2,
+    fuelPerMove: 2,
+    ammoPerAttack: 10,
+    supplyCapacity: 20,
+    baseStepCost: { raw: { uranium: 10 }, derived: { steel: 22, hitech: 17, credits: 70 } },
+  },
+  recon: {
+    kind: 'vehicle',
+    fullSize: 40,
+    step: 10,
+    minFormSize: 20,
+    crewPerVehicle: 5,
+    cargoPerVehicle: 0,
+    softness: 0.8,
+    softDef: 2,
+    hardDef: 2,
+    recon: 5,
+    concealment: 2,
+    mv: 5,
+    range: 1,
+    foodPerTurn: 1,
+    fuelPerMove: 2,
+    ammoPerAttack: 3,
+    supplyCapacity: 14,
+    baseStepCost: { raw: { iron: 7 }, derived: { steel: 9, fuel: 5, credits: 22 } },
+  },
+};
+
+export interface VehicleWeaponSpec {
+  tier: number;
+  name: string;
+  softAtk: number;
+  hardAtk: number;
+  penetration: number;
+  extraCost: ResourceCost;
+}
+
+export const VEHICLE_WEAPON_TIERS: VehicleWeaponSpec[] = [
+  { tier: 1, name: 'Автопушка 30 мм', softAtk: 4, hardAtk: 2, penetration: 15, extraCost: {} },
+  {
+    tier: 2,
+    name: 'Средняя пушка 75 мм',
+    softAtk: 5,
+    hardAtk: 4,
+    penetration: 30,
+    extraCost: { derived: { steel: 4, credits: 8 } },
+  },
+  {
+    tier: 3,
+    name: 'Тяжёлое орудие 105 мм',
+    softAtk: 6,
+    hardAtk: 6,
+    penetration: 55,
+    extraCost: { derived: { steel: 8, hitech: 3, credits: 16 } },
+  },
+  {
+    tier: 4,
+    name: 'Гладкоствол 125 мм',
+    softAtk: 7,
+    hardAtk: 8,
+    penetration: 85,
+    extraCost: { derived: { steel: 13, hitech: 7, credits: 26 } },
+  },
+  {
+    tier: 5,
+    name: 'Рельсотрон / плазма',
+    softAtk: 9,
+    hardAtk: 11,
+    penetration: 130,
+    extraCost: { derived: { steel: 18, hitech: 14, credits: 40 } },
+  },
+];
+
+export interface VehicleArmorSpec {
+  tier: number;
+  name: string;
+  armor: number;
+  hardDefBonus: number;
+  softDefBonus: number;
+  extraCost: ResourceCost;
+}
+
+export const VEHICLE_ARMOR_TIERS: VehicleArmorSpec[] = [
+  { tier: 1, name: 'Лёгкая броня (10 мм)', armor: 10, hardDefBonus: 0, softDefBonus: 0, extraCost: {} },
+  {
+    tier: 2,
+    name: 'Стальная броня (25 мм)',
+    armor: 25,
+    hardDefBonus: 1,
+    softDefBonus: 0,
+    extraCost: { derived: { steel: 5, credits: 6 } },
+  },
+  {
+    tier: 3,
+    name: 'Усиленная броня (50 мм)',
+    armor: 50,
+    hardDefBonus: 2,
+    softDefBonus: 1,
+    extraCost: { derived: { steel: 10, credits: 14 } },
+  },
+  {
+    tier: 4,
+    name: 'Композитная броня (90 мм)',
+    armor: 90,
+    hardDefBonus: 3,
+    softDefBonus: 1,
+    extraCost: { derived: { steel: 15, hitech: 5, credits: 24 } },
+  },
+  {
+    tier: 5,
+    name: 'Титано-керамика (140 мм)',
+    armor: 140,
+    hardDefBonus: 4,
+    softDefBonus: 2,
+    extraCost: { derived: { steel: 22, hitech: 10, credits: 36 } },
+  },
+];
+
+export interface VehicleMobilitySpec {
+  tier: number;
+  name: string;
+  mvBonus: number;
+  fuelBonus: number;
+  extraCost: ResourceCost;
+}
+
+export const VEHICLE_MOBILITY_TIERS: VehicleMobilitySpec[] = [
+  { tier: 1, name: 'Базовый привод', mvBonus: 0, fuelBonus: 0, extraCost: {} },
+  {
+    tier: 2,
+    name: 'Форсированный дизель',
+    mvBonus: 1,
+    fuelBonus: 1,
+    extraCost: { derived: { fuel: 3, steel: 3, credits: 10 } },
+  },
+  {
+    tier: 3,
+    name: 'Газотурбинный ход',
+    mvBonus: 2,
+    fuelBonus: 2,
+    extraCost: { derived: { fuel: 6, hitech: 5, credits: 20 } },
+  },
+];
+
+export interface InfantryWeaponSpec {
+  tier: number;
+  name: string;
+  softAtk: number;
+  hardAtk: number;
+  penetration: number;
+  extraCost: ResourceCost;
+}
+
+export const INFANTRY_WEAPON_TIERS: InfantryWeaponSpec[] = [
+  {
+    tier: 0,
+    name: 'Лёгкое стрелковое (ополчение)',
+    softAtk: 3,
+    hardAtk: 1,
+    penetration: 5,
+    extraCost: { derived: { steel: -2, credits: -4 } },
+  },
+  { tier: 1, name: 'Стандартное стрелковое', softAtk: 4, hardAtk: 1, penetration: 10, extraCost: {} },
+  {
+    tier: 2,
+    name: 'Усиленное (пулемёты + РПГ)',
+    softAtk: 6,
+    hardAtk: 3,
+    penetration: 25,
+    extraCost: { derived: { steel: 3, credits: 8 } },
+  },
+  {
+    tier: 3,
+    name: 'Тяжёлое пехотное (АГС + ПТУР)',
+    softAtk: 7,
+    hardAtk: 6,
+    penetration: 55,
+    extraCost: { derived: { steel: 6, hitech: 4, credits: 16 } },
+  },
+  {
+    tier: 4,
+    name: 'Гаусс / плазменное пехотное',
+    softAtk: 9,
+    hardAtk: 8,
+    penetration: 85,
+    extraCost: { derived: { steel: 9, hitech: 9, credits: 26 } },
+  },
+];
+
+export interface InfantryArmorSpec {
+  tier: number;
+  name: string;
+  softArmor: number;
+  softDefBonus: number;
+  armor: number;
+  softnessDelta: number;
+  extraCost: ResourceCost;
+}
+
+export const INFANTRY_ARMOR_TIERS: InfantryArmorSpec[] = [
+  { tier: 0, name: 'Без брони', softArmor: 0, softDefBonus: 0, armor: 0, softnessDelta: 0, extraCost: {} },
+  {
+    tier: 1,
+    name: 'Каска и кираса',
+    softArmor: 0.1,
+    softDefBonus: 1,
+    armor: 0,
+    softnessDelta: 0,
+    extraCost: { derived: { steel: 2, credits: 4 } },
+  },
+  {
+    tier: 2,
+    name: 'Бронежилет',
+    softArmor: 0.2,
+    softDefBonus: 2,
+    armor: 0,
+    softnessDelta: 0,
+    extraCost: { derived: { steel: 4, credits: 8 } },
+  },
+  {
+    tier: 3,
+    name: 'Тяжёлый штурмовой комплект',
+    softArmor: 0.3,
+    softDefBonus: 4,
+    armor: 5,
+    softnessDelta: -0.05,
+    extraCost: { derived: { steel: 7, hitech: 3, credits: 15 } },
+  },
+  {
+    tier: 4,
+    name: 'Экзоскелет / силовая броня',
+    softArmor: 0.4,
+    softDefBonus: 6,
+    armor: 15,
+    softnessDelta: -0.15,
+    extraCost: { derived: { steel: 10, hitech: 8, credits: 24 } },
+  },
+];
+
+export const STAGES_AT_FULL_AP = 4.5;
+export const STAGE_LOSS_DEF = 0.1;
+export const STAGE_LOSS_ATK = 0.07;
+export const BREAK_REF_STAGES = 4;
+export const BREAKTHROUGH_PENALTY = 0.35;
+
+export const WOUNDED_RANGE: readonly [number, number] = [0.15, 0.35];
+export const REPAIR_RANGE: readonly [number, number] = [0.25, 0.55];
+export const CREW_SURVIVAL_RANGE: readonly [number, number] = [0.35, 0.65];
+
+export const RESERVE_FOOD_MULT = 1.0;
+export const RESERVE_MAX_POP_RATIO = 0.25;
+
+export const HQ_LIMIT = 6;
+export const HQ_MAX_ATTACHED = 6;
+export const HQ_SURCHARGE: ResourceCost = { derived: { hitech: 15, credits: 120 } };
+
+export const MORALE_CFG = {
+  start: 60,
+  max: 100,
+  baseAtkDrop: 3,
+  baseDefDrop: 2,
+  lossScale: 25,
+  failedAssaultPenalty: 3,
+  routPenalty: 10,
+  organizedWithdrawPenalty: 5,
+  hqLossPenalty: 15,
+  restSupply: 3,
+  restCity: 6,
+  hqAura: 5,
+  emptyBufferPenalty: 2,
+  recruitStepPenalty: 3,
+  hungryReservePenalty: 5,
+};
+
+export const READINESS_CFG = {
+  start: 50,
+  max: 100,
+  baseAtkDrop: 8,
+  baseDefDrop: 4,
+  lossScale: 20,
+  failedAssaultPenalty: 5,
+  routPenalty: 10,
+  organizedWithdrawPenalty: 5,
+  moveDropPerMv: 1.5,
+  moveFloor: 10,
+  disembarkPenalty: 10,
+  restSupply: 5,
+  restCity: 10,
+  emptyBufferPenalty: 3,
+  recruitStepPenalty: 3,
+  refitPenalty: 15,
+};
+
+export const RECON_RADIUS: Record<UnitType, number> = {
+  recon: 3,
+  inf: 1,
+  eng: 1,
+  tank: 1,
+  mech: 1,
+  art: 0,
+  atomic: 0,
+};
+
+export const TERRAIN_CONCEAL_MULT: Record<TerrainType, number> = {
+  0: 0.7,
+  1: 0.85,
+  2: 1.45,
+  3: 1.25,
+  4: 1.4,
+  5: 0.75,
+  6: 1.3,
+  7: 0.9,
+};
+
+export const TERRAIN_ENTRENCH_BASE: Record<TerrainType, number> = {
+  0: 0,
+  1: 2,
+  2: 4,
+  3: 3,
+  4: 2,
+  5: 1,
+  6: 2,
+  7: 1,
+};
+
+export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
+  inf: 1.0,
+  eng: 0.8,
+  art: 0.5,
+  tank: 0.25,
+  mech: 0.25,
+  recon: 0.25,
+  atomic: 0.25,
+};
+

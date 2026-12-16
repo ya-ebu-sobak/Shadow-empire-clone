@@ -78,6 +78,7 @@ const GENERAL_BUILDINGS: HexBuildingType[] = [
   'nuclear_plant',
   'solar_panel',
   'steel_mill',
+  'ammo_plant',
   'refinery',
   'biofuel_plant',
   'outpost',

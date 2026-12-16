@@ -1,41 +1,82 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Compass, Download, RotateCcw, Route, X } from 'lucide-react';
+import { BattleReportModal } from './components/BattleReportModal';
+import { CombatPreviewTooltip } from './components/CombatPreviewTooltip';
 import { EconomyLedgerModal } from './components/EconomyLedgerModal';
 import { HexContextMenu } from './components/HexContextMenu';
 import { HexInspector } from './components/HexInspector';
 import { HexMapCanvas } from './components/HexMapCanvas';
+import { ModelDesignPanel } from './components/ModelDesignPanel';
 import { PlanetSetupPanel } from './components/PlanetSetupPanel';
+import { ReservesPanel } from './components/ReservesPanel';
 import { ResourceStrip } from './components/ResourceStrip';
-import { FACTION_COLORS, FACTION_NAMES, ROAD_META, STATE_VERSION } from './game/constants';
+import {
+  FACTION_COLORS,
+  FACTION_NAMES,
+  MORALE_CFG,
+  READINESS_CFG,
+  ROAD_META,
+  STATE_VERSION,
+  UNIT_DEFS,
+} from './game/constants';
+import { computeCombatPreview, computeDetection } from './game/combat';
+import { createStarterModelsForFaction, getUnitModel, roundToStep } from './game/design';
 import {
   computeAdvisor,
   computeFactionEconomy,
   createEmptyPrivateStockpile,
+  createStarterStockpile,
   getAutoTradeRules,
   getPrivateStockpile,
   isAutoProcureEnabled,
 } from './game/economy';
 import { findRoadPath, hexKey } from './game/hexMath';
 import { computeFactionLogistics } from './game/logistics';
+import { ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
   computeUnitTargets,
   computeVisibility,
   createSetupState,
   gameReducer,
+  syncHqInvariants,
 } from './game/reducer';
-import type { BuildMaterial, GameAction, GameState, MapLayerMode, RoadTier } from './game/types';
+import type {
+  BuildMaterial,
+  GameAction,
+  GameState,
+  MapLayerMode,
+  RoadTier,
+  Unit,
+  UnitModel,
+} from './game/types';
 
 const SAVE_KEY = 'shadow_colony_save_v10';
 
 function normalizeGameState(parsed: GameState): GameState {
   const count = parsed.players?.length ?? parsed.stockpiles?.length ?? 2;
+  const starterStock = createStarterStockpile();
+  const emptyPriv = createEmptyPrivateStockpile();
+
+  const stockpiles = Array.from({ length: count }, (_, i) => {
+    const existing = parsed.stockpiles?.[i];
+    if (!existing) return createStarterStockpile();
+    return {
+      raw: { ...starterStock.raw, ...existing.raw },
+      derived: {
+        ...starterStock.derived,
+        ...existing.derived,
+        ammo: existing.derived?.ammo ?? 80,
+      },
+    };
+  });
+
   const privateStockpiles = Array.from({ length: count }, (_, i) => {
     const existing = parsed.privateStockpiles?.[i];
     if (!existing) return createEmptyPrivateStockpile();
     return {
-      raw: { ...createEmptyPrivateStockpile().raw, ...existing.raw },
-      derived: { ...createEmptyPrivateStockpile().derived, ...existing.derived },
+      raw: { ...emptyPriv.raw, ...existing.raw },
+      derived: { ...emptyPriv.derived, ...existing.derived },
     };
   });
   const autoProcurePrivate = Array.from({ length: count }, (_, i) =>
@@ -76,13 +117,85 @@ function normalizeGameState(parsed: GameState): GameState {
         };
       })
     : parsed.tiles;
-  return {
+
+  let models: UnitModel[] = Array.isArray(parsed.models) ? [...parsed.models] : [];
+  let nextModelId = parsed.nextModelId ?? 1;
+  if (models.length === 0) {
+    for (let f = 0; f < count; f++) {
+      const starter = createStarterModelsForFaction(f, nextModelId);
+      models.push(...starter.models);
+      nextModelId = starter.nextModelId;
+    }
+  }
+
+  const migratedUnits: Unit[] = Array.isArray(parsed.units)
+    ? parsed.units.map((u) => {
+        const model =
+          (u.modelId ? models.find((m) => m.id === u.modelId) : undefined) ??
+          models.find((m) => m.faction === u.owner && m.chassis === u.type) ??
+          models[0];
+        const size =
+          u.size ??
+          roundToStep(
+            ((u.hp ?? 10) / 10) * model.fullSize,
+            model.step,
+            model.step,
+            model.fullSize
+          );
+        const cap = Number((model.supplyCapacity * (size / Math.max(1, model.fullSize))).toFixed(2));
+        return {
+          ...u,
+          modelId: u.modelId ?? model.id,
+          size,
+          morale: u.morale ?? MORALE_CFG.start,
+          readiness: u.readiness ?? READINESS_CFG.start,
+          experience: u.experience ?? 0,
+          entrenchment: u.entrenchment ?? 0,
+          fuel: u.fuel ?? cap,
+          ammo: u.ammo ?? cap,
+          food: u.food ?? cap,
+          breakthrough: u.breakthrough ?? 0,
+          suppression: u.suppression ?? 0,
+          recentLossFrac: u.recentLossFrac ?? 0,
+          carriedBy: u.carriedBy ?? null,
+          cargoUnitId: u.cargoUnitId ?? null,
+          isHq: u.isHq ?? false,
+          hqId: u.hqId ?? null,
+          attachedIds: Array.isArray(u.attachedIds) ? u.attachedIds : [],
+        };
+      })
+    : [];
+
+  // Ensure each surviving faction has at least one HQ if migrating from v11
+  for (let f = 0; f < count; f++) {
+    const fUnits = migratedUnits.filter((u) => u.owner === f && u.carriedBy === null);
+    if (fUnits.length > 0 && !fUnits.some((u) => u.isHq)) {
+      const candidate = fUnits.find((u) => u.type === 'inf') ?? fUnits[0];
+      candidate.isHq = true;
+    }
+  }
+
+  const normalized: GameState = {
     ...parsed,
+    version: STATE_VERSION,
     tiles,
+    models,
+    nextModelId,
+    units: migratedUnits,
+    reserves: Array.isArray(parsed.reserves) ? parsed.reserves : [],
+    trainingQueue: Array.isArray(parsed.trainingQueue) ? parsed.trainingQueue : [],
+    nextOrderId: parsed.nextOrderId ?? 1,
+    returnQueue: Array.isArray(parsed.returnQueue) ? parsed.returnQueue : [],
+    lastBattleReport: parsed.lastBattleReport ?? null,
+    nextReportId: parsed.nextReportId ?? 1,
+    stockpiles,
     privateStockpiles,
     autoProcurePrivate,
     autoTradeRules,
   };
+  ensureRaiderModels(normalized);
+  syncHqInvariants(normalized);
+  return normalized;
 }
 
 function loadSavedState(): GameState | null {
@@ -92,7 +205,8 @@ function loadSavedState(): GameState | null {
     const parsed = JSON.parse(raw) as GameState;
     if (
       parsed &&
-      parsed.version === STATE_VERSION &&
+      (parsed.version ?? 0) >= 11 &&
+      (parsed.version ?? 0) <= STATE_VERSION &&
       parsed.phase === 'play' &&
       Array.isArray(parsed.villages)
     ) {
@@ -110,8 +224,12 @@ export default function App() {
   const [layer, setLayer] = useState<MapLayerMode>('terrain');
   const [godMode, setGodMode] = useState(false);
   const [selectedHex, setSelectedHex] = useState<[number, number] | null>(null);
-  const [selectedUnitId, setSelectedUnitId] = useState<number | null>(null);
+  const [selectedUnitIds, setSelectedUnitIds] = useState<number[]>([]);
   const [economyOpen, setEconomyOpen] = useState(false);
+  const [reservesOpen, setReservesOpen] = useState(false);
+  const [designOpen, setDesignOpen] = useState(false);
+  const [battleReportOpen, setBattleReportOpen] = useState(false);
+  const lastSeenReportIdRef = useRef<number | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [buildMaterial, setBuildMaterial] = useState<BuildMaterial>('steel');
 
@@ -132,6 +250,19 @@ export default function App() {
   const [focusHex, setFocusHex] = useState<{ x: number; y: number; seq: number } | null>(null);
 
   useEffect(() => {
+    const rep = state.lastBattleReport;
+    if (rep && rep.id !== lastSeenReportIdRef.current) {
+      lastSeenReportIdRef.current = rep.id;
+      const isPlayerTurnOrViewer =
+        rep.attackerOwner === (godMode ? state.currentFaction : state.players.findIndex((p) => !p.isAI)) ||
+        rep.defenderOwner === (godMode ? state.currentFaction : state.players.findIndex((p) => !p.isAI));
+      if (isPlayerTurnOrViewer) {
+        setBattleReportOpen(true);
+      }
+    }
+  }, [state.lastBattleReport, godMode, state.currentFaction, state.players]);
+
+  useEffect(() => {
     if (state.phase === 'play') {
       try {
         localStorage.setItem(SAVE_KEY, JSON.stringify(state));
@@ -143,10 +274,24 @@ export default function App() {
   }, [state]);
 
   useEffect(() => {
+    setSelectedUnitIds((prev) => {
+      if (prev.length === 0) return prev;
+      const aliveIds = new Set(
+        state.units.filter((u) => u.carriedBy === null).map((u) => u.id)
+      );
+      const filtered = prev.filter((id) => aliveIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [state.units]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setRoadTool(null);
         setContextMenu(null);
+        setReservesOpen(false);
+        setDesignOpen(false);
+        setBattleReportOpen(false);
         return;
       }
       if ((e.code === 'Space' || e.key === ' ') && !e.repeat) {
@@ -160,7 +305,14 @@ export default function App() {
         ) {
           return;
         }
-        if (state.phase === 'play' && state.winner === null && !economyOpen) {
+        if (
+          state.phase === 'play' &&
+          state.winner === null &&
+          !economyOpen &&
+          !reservesOpen &&
+          !designOpen &&
+          !battleReportOpen
+        ) {
           e.preventDefault();
           dispatch({ type: 'END_TURN' });
         }
@@ -168,19 +320,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.phase, state.winner, economyOpen, godMode]);
+  }, [state.phase, state.winner, economyOpen, reservesOpen, designOpen, battleReportOpen, godMode]);
 
   const dispatch = (action: GameAction) => {
-    setState((prev) => {
-      const next = gameReducer(prev, action, godMode);
-      if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
-        setSelectedUnitId(null);
-        setRoadTool(null);
-        setContextMenu(null);
-        if (action.type !== 'END_TURN') setSelectedHex(null);
-      }
-      return next;
-    });
+    if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
+      setSelectedUnitIds([]);
+      setRoadTool(null);
+      setContextMenu(null);
+      if (action.type !== 'END_TURN') setSelectedHex(null);
+    }
+    setState((prev) => gameReducer(prev, action, godMode));
   };
 
   const viewerFaction = useMemo(() => {
@@ -215,24 +364,91 @@ export default function App() {
     [state, viewerFaction, economy]
   );
 
-  const selectedUnit = useMemo(
-    () => (selectedUnitId ? state.units.find((u) => u.id === selectedUnitId) ?? null : null),
-    [state.units, selectedUnitId]
+  const detectionMap = useMemo(
+    () => computeDetection(state, viewerFaction),
+    [state, viewerFaction]
+  );
+
+  const selectedUnits = useMemo(() => {
+    if (selectedUnitIds.length === 0) return [];
+    const idSet = new Set(selectedUnitIds);
+    return state.units.filter((u) => idSet.has(u.id) && u.carriedBy === null);
+  }, [state.units, selectedUnitIds]);
+
+  const selectedOwnUnits = useMemo(
+    () => selectedUnits.filter((u) => u.owner === state.currentFaction),
+    [selectedUnits, state.currentFaction]
   );
 
   const reachable = useMemo(() => {
-    if (!selectedUnit || !canAct || selectedUnit.owner !== state.currentFaction || selectedUnit.mv <= 0 || selectedUnit.attacked) {
-      return null;
+    if (!canAct || selectedOwnUnits.length === 0) return null;
+    const moving = selectedOwnUnits.filter((u) => u.mv > 0);
+    if (moving.length === 0) return null;
+    if (moving.length === 1) return computeUnitReach(state, moving[0], detectionMap);
+
+    const combined = new Map<string, number>();
+    for (const u of moving) {
+      const r = computeUnitReach(state, u, detectionMap);
+      for (const [k, rem] of r.entries()) {
+        const prev = combined.get(k);
+        if (prev === undefined || rem > prev) combined.set(k, rem);
+      }
     }
-    return computeUnitReach(state, selectedUnit);
-  }, [state, selectedUnit, canAct]);
+    return combined;
+  }, [state, selectedOwnUnits, canAct, detectionMap]);
 
   const targets = useMemo(() => {
-    if (!selectedUnit || !canAct || selectedUnit.owner !== state.currentFaction || selectedUnit.attacked) {
+    if (!canAct || selectedOwnUnits.length === 0) return null;
+    if (selectedOwnUnits.length === 1) {
+      return computeUnitTargets(state, selectedOwnUnits[0], visible, detectionMap);
+    }
+    const combined = new Set<number>();
+    for (const u of selectedOwnUnits) {
+      const t = computeUnitTargets(state, u, visible, detectionMap);
+      for (const id of t) combined.add(id);
+    }
+    return combined;
+  }, [state, selectedOwnUnits, canAct, visible, detectionMap]);
+
+  const hoveredCombat = useMemo(() => {
+    if (
+      state.phase !== 'play' ||
+      !canAct ||
+      selectedOwnUnits.length === 0 ||
+      !hoveredHex
+    ) {
       return null;
     }
-    return computeUnitTargets(state, selectedUnit, visible);
-  }, [state, selectedUnit, canAct, visible]);
+    const [hx, hy] = hoveredHex;
+    const enemy = state.units.find(
+      (u) =>
+        u.carriedBy === null &&
+        u.owner !== state.currentFaction &&
+        u.x === hx &&
+        u.y === hy &&
+        (detectionMap.get(u.id)?.level ?? 0) >= 1
+    );
+    if (!enemy) return null;
+    const attacker =
+      selectedOwnUnits.find((u) =>
+        computeUnitTargets(state, u, visible, detectionMap).has(enemy.id)
+      ) ?? selectedOwnUnits[0];
+    const defSupply = enemy.owner >= 0 ? computeFactionLogistics(state, enemy.owner) : undefined;
+    const preview = computeCombatPreview(
+      state,
+      attacker.id,
+      enemy.id,
+      viewerFaction,
+      logistics,
+      defSupply
+    );
+    const attackerName = getUnitModel(state, attacker).name;
+    const defenderLabel =
+      preview.detection === 2
+        ? getUnitModel(state, enemy).name
+        : `${UNIT_DEFS[enemy.type].name} [?]`;
+    return { attackerName, defenderLabel, preview };
+  }, [state, canAct, selectedOwnUnits, hoveredHex, visible, detectionMap, viewerFaction, logistics]);
 
   const roadPreviewPath = useMemo(() => {
     if (!roadTool || !hoveredHex || state.phase !== 'play') return null;
@@ -257,8 +473,8 @@ export default function App() {
     return count;
   }, [roadPreviewPath, roadTool, state.tiles, state.width]);
 
-  // LMB: ONLY selection (or committing a road segment when roadTool is active)
-  const handleHexLeftClick = (x: number, y: number) => {
+  // LMB: selection (single, Shift+LMB multi-toggle, or committing road segment when roadTool is active)
+  const handleHexLeftClick = (x: number, y: number, shiftKey = false) => {
     if (state.phase !== 'play') return;
     setContextMenu(null);
 
@@ -285,15 +501,61 @@ export default function App() {
       return;
     }
 
-    const k = hexKey(x, y);
     const unitHere = state.units.find(
-      (u) => u.x === x && u.y === y && (u.owner === viewerFaction || visible.has(k))
+      (u) =>
+        u.carriedBy === null &&
+        u.x === x &&
+        u.y === y &&
+        (u.owner === viewerFaction || (detectionMap.get(u.id)?.level ?? 0) >= 1)
     );
+
+    if (shiftKey) {
+      if (unitHere && unitHere.owner === viewerFaction) {
+        const ownUnitIds = new Set(
+          state.units
+            .filter((u) => u.carriedBy === null && u.owner === viewerFaction)
+            .map((u) => u.id)
+        );
+        setSelectedUnitIds((prev) => {
+          const ownPrev = prev.filter((id) => ownUnitIds.has(id));
+          if (ownPrev.includes(unitHere.id)) {
+            return ownPrev.filter((id) => id !== unitHere.id);
+          }
+          return [...ownPrev, unitHere.id];
+        });
+        setSelectedHex([x, y]);
+      }
+      return;
+    }
+
     setSelectedHex([x, y]);
-    setSelectedUnitId(unitHere ? unitHere.id : null);
+    setSelectedUnitIds(unitHere ? [unitHere.id] : []);
   };
 
-  // RMB: Move/Attack selected unit OR open context build menu on empty hex (or cancel roadTool)
+  const handleBoxSelect = (unitIds: number[], append: boolean) => {
+    if (state.phase !== 'play') return;
+    setContextMenu(null);
+    const ownUnitIds = new Set(
+      state.units
+        .filter((u) => u.carriedBy === null && u.owner === viewerFaction)
+        .map((u) => u.id)
+    );
+    const nextIds = append
+      ? Array.from(
+          new Set([
+            ...selectedUnitIds.filter((id) => ownUnitIds.has(id)),
+            ...unitIds,
+          ])
+        )
+      : unitIds;
+    setSelectedUnitIds(nextIds);
+    if (nextIds.length > 0) {
+      const first = state.units.find((u) => u.id === nextIds[0]);
+      if (first) setSelectedHex([first.x, first.y]);
+    }
+  };
+
+  // RMB: Move/Attack selected unit(s) OR open context build menu on empty hex (or cancel roadTool)
   const handleHexRightClick = (x: number, y: number, clientX: number, clientY: number) => {
     if (state.phase !== 'play') return;
 
@@ -305,22 +567,49 @@ export default function App() {
     if (!canAct) return;
 
     const k = hexKey(x, y);
-    if (selectedUnit && selectedUnit.owner === state.currentFaction) {
+    if (selectedOwnUnits.length > 0) {
       const enemy = state.units.find(
-        (u) => u.owner !== selectedUnit.owner && u.x === x && u.y === y && visible.has(k)
+        (u) =>
+          u.carriedBy === null &&
+          u.owner !== state.currentFaction &&
+          u.x === x &&
+          u.y === y &&
+          (detectionMap.get(u.id)?.level ?? 0) >= 1
       );
       if (enemy && targets?.has(enemy.id)) {
-        dispatch({ type: 'ATTACK_UNIT', attackerId: selectedUnit.id, defenderId: enemy.id });
+        if (selectedOwnUnits.length === 1) {
+          dispatch({ type: 'ATTACK_UNIT', attackerId: selectedOwnUnits[0].id, defenderId: enemy.id });
+        } else {
+          dispatch({
+            type: 'GROUP_ATTACK',
+            unitIds: selectedOwnUnits.map((u) => u.id),
+            defenderId: enemy.id,
+          });
+        }
         setSelectedHex([x, y]);
         setContextMenu(null);
         return;
       }
-      if (reachable?.has(k)) {
+      if (selectedOwnUnits.length === 1 && reachable?.has(k)) {
         const rem = reachable.get(k) ?? 0;
-        dispatch({ type: 'MOVE_UNIT', unitId: selectedUnit.id, x, y, remainingMv: rem });
+        dispatch({ type: 'MOVE_UNIT', unitId: selectedOwnUnits[0].id, x, y, remainingMv: rem });
         setSelectedHex([x, y]);
         setContextMenu(null);
         return;
+      }
+      if (selectedOwnUnits.length > 1) {
+        const tile = state.tiles[y * state.width + x];
+        if (tile && tile.terrain !== 0 && tile.terrain !== 6 && selectedOwnUnits.some((u) => u.mv > 0)) {
+          dispatch({
+            type: 'GROUP_MOVE',
+            unitIds: selectedOwnUnits.map((u) => u.id),
+            x,
+            y,
+          });
+          setSelectedHex([x, y]);
+          setContextMenu(null);
+          return;
+        }
       }
     }
 
@@ -336,7 +625,7 @@ export default function App() {
       tile.terrain !== 6
     ) {
       setSelectedHex([x, y]);
-      setSelectedUnitId(null);
+      setSelectedUnitIds([]);
       setContextMenu({ x, y, clientX, clientY });
     }
   };
@@ -364,10 +653,15 @@ export default function App() {
   const handleImportJson = (raw: string) => {
     try {
       const parsed = JSON.parse(raw) as GameState;
-      if (parsed && parsed.version === STATE_VERSION && Array.isArray(parsed.tiles)) {
+      if (
+        parsed &&
+        (parsed.version ?? 0) >= 11 &&
+        (parsed.version ?? 0) <= STATE_VERSION &&
+        Array.isArray(parsed.tiles)
+      ) {
         setState(normalizeGameState(parsed));
         setSelectedHex(null);
-        setSelectedUnitId(null);
+        setSelectedUnitIds([]);
         setRoadTool(null);
       }
     } catch {
@@ -416,13 +710,38 @@ export default function App() {
             </button>
           ))}
           {state.phase === 'play' && (
-            <button
-              type="button"
-              onClick={() => setEconomyOpen(true)}
-              className="px-3 py-1.5 text-xs font-medium rounded text-[#E08A3C] hover:bg-[#E08A3C]/10 transition-colors whitespace-nowrap shrink-0"
-            >
-              Экономика
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setEconomyOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium rounded text-[#E08A3C] hover:bg-[#E08A3C]/10 transition-colors whitespace-nowrap shrink-0"
+              >
+                Экономика
+              </button>
+              <button
+                type="button"
+                onClick={() => setReservesOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium rounded text-[#E08A3C] hover:bg-[#E08A3C]/10 transition-colors whitespace-nowrap shrink-0"
+              >
+                Резервы
+              </button>
+              <button
+                type="button"
+                onClick={() => setDesignOpen(true)}
+                className="px-3 py-1.5 text-xs font-medium rounded text-[#E08A3C] hover:bg-[#E08A3C]/10 transition-colors whitespace-nowrap shrink-0"
+              >
+                Проектирование
+              </button>
+              {state.lastBattleReport && (
+                <button
+                  type="button"
+                  onClick={() => setBattleReportOpen(true)}
+                  className="px-3 py-1.5 text-xs font-medium rounded text-[#F87171] hover:bg-[#EF4444]/10 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Последний бой
+                </button>
+              )}
+            </>
           )}
         </nav>
 
@@ -518,18 +837,32 @@ export default function App() {
             state={state}
             layer={layer}
             viewerFaction={viewerFaction}
+            canAct={canAct}
             visible={visible}
             logistics={logistics}
             selectedHex={selectedHex}
-            selectedUnitId={selectedUnitId}
+            selectedUnitIds={selectedUnitIds}
             reachable={reachable}
             targets={targets}
             roadPreviewPath={roadPreviewPath}
+            disableBoxSelect={Boolean(roadTool)}
             focusHex={focusHex}
             onHexClick={handleHexLeftClick}
+            onBoxSelect={handleBoxSelect}
             onHexRightClick={handleHexRightClick}
             onHexHover={setHoveredHex}
+            onAttachUnit={(unitId, hqId) =>
+              dispatch({ type: 'ATTACH_UNIT', unitId, hqId })
+            }
           />
+
+          {hoveredCombat && (
+            <CombatPreviewTooltip
+              attackerName={hoveredCombat.attackerName}
+              defenderLabel={hoveredCombat.defenderLabel}
+              preview={hoveredCombat.preview}
+            />
+          )}
 
           {/* Advisor Panel */}
           {state.phase === 'play' && advisorNotes.length > 0 && (
@@ -572,7 +905,7 @@ export default function App() {
                           onClick={() => {
                             if (note.x !== undefined && note.y !== undefined) {
                               setSelectedHex([note.x, note.y]);
-                              setSelectedUnitId(null);
+                              setSelectedUnitIds([]);
                               setFocusHex((prev) => ({
                                 x: note.x!,
                                 y: note.y!,
@@ -649,7 +982,7 @@ export default function App() {
           <HexInspector
             state={state}
             selectedHex={selectedHex}
-            selectedUnitId={selectedUnitId}
+            selectedUnitIds={selectedUnitIds}
             viewerFaction={viewerFaction}
             canAct={canAct}
             logistics={logistics}
@@ -657,6 +990,10 @@ export default function App() {
             visible={visible}
             buildMaterial={buildMaterial}
             onChangeBuildMaterial={setBuildMaterial}
+            onSelectUnits={(ids, hex) => {
+              setSelectedUnitIds(ids);
+              if (hex) setSelectedHex(hex);
+            }}
             onDispatch={dispatch}
             onStartRoadDrag={handleStartRoadDrag}
           />
@@ -694,21 +1031,47 @@ export default function App() {
 
       {/* Economy Ledger Modal */}
       {state.phase === 'play' && (
-        <EconomyLedgerModal
-          open={economyOpen}
-          onClose={() => setEconomyOpen(false)}
-          stockpile={state.stockpiles[viewerFaction]}
-          privateStockpile={getPrivateStockpile(state, viewerFaction)}
-          autoProcure={isAutoProcureEnabled(state, viewerFaction)}
-          autoTradeRules={getAutoTradeRules(state, viewerFaction)}
-          canAct={canAct}
-          onDispatch={dispatch}
-          economy={economy}
-          cities={state.cities.filter((c) => c.owner === viewerFaction)}
-          villages={state.villages}
-          factionName={FACTION_NAMES[viewerFaction]}
-          turn={state.turn}
-        />
+        <>
+          <EconomyLedgerModal
+            open={economyOpen}
+            onClose={() => setEconomyOpen(false)}
+            stockpile={state.stockpiles[viewerFaction]}
+            privateStockpile={getPrivateStockpile(state, viewerFaction)}
+            autoProcure={isAutoProcureEnabled(state, viewerFaction)}
+            autoTradeRules={getAutoTradeRules(state, viewerFaction)}
+            canAct={canAct}
+            onDispatch={dispatch}
+            economy={economy}
+            cities={state.cities.filter((c) => c.owner === viewerFaction)}
+            villages={state.villages}
+            factionName={FACTION_NAMES[viewerFaction]}
+            turn={state.turn}
+          />
+
+          <ReservesPanel
+            open={reservesOpen}
+            onClose={() => setReservesOpen(false)}
+            state={state}
+            viewerFaction={viewerFaction}
+            canAct={canAct}
+            onDispatch={dispatch}
+          />
+
+          <ModelDesignPanel
+            open={designOpen}
+            onClose={() => setDesignOpen(false)}
+            state={state}
+            viewerFaction={viewerFaction}
+            canAct={canAct}
+            onDispatch={dispatch}
+          />
+
+          <BattleReportModal
+            open={battleReportOpen}
+            report={state.lastBattleReport ?? null}
+            onClose={() => setBattleReportOpen(false)}
+          />
+        </>
       )}
 
       {/* Victory Modal */}

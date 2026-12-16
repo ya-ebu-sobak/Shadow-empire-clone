@@ -3,24 +3,50 @@ import {
   FACTION_COLORS,
   FACTION_NAMES,
   HEX_BUILDING_DEFS,
+  HQ_LIMIT,
+  HQ_MAX_ATTACHED,
+  HQ_SURCHARGE,
   MAX_HEX_LEVEL,
-  MIN_CITY_POP_RECRUIT,
+  MORALE_CFG,
   PRIVATE_POOL_BUILD_COST,
+  RAIDER_FACTION,
   RAW_RESOURCE_META,
+  READINESS_CFG,
   ROAD_META,
+  STAGES_AT_FULL_AP,
   STATE_VERSION,
-  TERRAIN_DEFENSE,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
-  UNIT_DEFS,
   addResourceCosts,
   getHexBuildingInvestedCost,
   getHexBuildingRate,
   getMaterialBuildSpec,
   getResourceMarketPrice,
   getRoadBuildSpec,
+  getHalfResourceCost,
 } from './constants';
+import {
+  type DetectionInfo,
+  computeCombatPreview,
+  computeDetection,
+  getEntrenchCap,
+  isUnitExposed,
+  resolveCombat,
+} from './combat';
+import {
+  createStarterModelsForFaction,
+  designNewModel,
+  getLatestFactionModels,
+  getModelById,
+  getModelStepsCost,
+  getPopulationForSize,
+  getRefitCost,
+  getTrainingTurns,
+  getUnitMaxAp,
+  getUnitModel,
+  redesignExistingModel,
+} from './design';
 import {
   advanceConstructionTurn,
   applyEconomyTurn,
@@ -47,9 +73,23 @@ import {
   canClaimOrControl,
   computeFactionLogistics,
   findAutoRoadPlan,
+  getUnitHeadcount,
   reclaimTerritory,
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
+import {
+  maybeSpawnWildRaider,
+  runRaidersTurn,
+  spawnInitialRaiders,
+} from './raiders';
+import {
+  addToReserve,
+  autoReinforceUnits,
+  getMaxReservePopulation,
+  getTotalReservePopulation,
+  processTrainingAndReturns,
+  takeFromReserve,
+} from './reserves';
 import type {
   BuildMaterial,
   DerivedResourceType,
@@ -58,12 +98,112 @@ import type {
   HexBuildingType,
   HexTile,
   HexUpgradeLevel,
+  LogisticsSnapshot,
   PlanetConfig,
   RawResourceType,
   RoadTier,
   Unit,
+  UnitModel,
   UnitType,
 } from './types';
+
+export function createUnitFromModel(
+  id: number,
+  owner: number,
+  model: UnitModel,
+  x: number,
+  y: number,
+  opts?: {
+    size?: number;
+    mv?: number;
+    isHq?: boolean;
+    experience?: number;
+    morale?: number;
+    readiness?: number;
+  }
+): Unit {
+  const size = opts?.size ?? model.fullSize;
+  const ratio = size / Math.max(1, model.fullSize);
+  const cap = Number((model.supplyCapacity * ratio).toFixed(2));
+  return {
+    id,
+    modelId: model.id,
+    type: model.chassis,
+    x,
+    y,
+    owner,
+    size,
+    mv: opts?.mv ?? 0,
+    attacked: false,
+    morale: opts?.morale ?? MORALE_CFG.start,
+    readiness: opts?.readiness ?? READINESS_CFG.start,
+    experience: opts?.experience ?? 0,
+    entrenchment: 0,
+    fuel: cap,
+    ammo: cap,
+    food: cap,
+    breakthrough: 0,
+    suppression: 0,
+    recentLossFrac: 0,
+    carriedBy: null,
+    cargoUnitId: null,
+    isHq: opts?.isHq ?? false,
+    hqId: null,
+    attachedIds: [],
+    movedThisTurn: false,
+    disembarkedThisTurn: false,
+  };
+}
+
+export function syncHqInvariants(state: GameState): void {
+  const unitMap = new Map<number, Unit>();
+  for (const u of state.units) {
+    if (!Array.isArray(u.attachedIds)) u.attachedIds = [];
+    unitMap.set(u.id, u);
+  }
+  // Reset attachedIds cleanly and rebuild from valid hqId links
+  for (const u of state.units) {
+    if (u.isHq) {
+      u.hqId = null;
+    }
+    u.attachedIds = [];
+  }
+  for (const u of state.units) {
+    if (u.isHq || u.hqId === null || u.carriedBy !== null) {
+      if (u.carriedBy !== null) u.hqId = null;
+      continue;
+    }
+    const hq = unitMap.get(u.hqId);
+    if (!hq || !hq.isHq || hq.owner !== u.owner || hq.attachedIds.length >= HQ_MAX_ATTACHED) {
+      u.hqId = null;
+    } else {
+      hq.attachedIds.push(u.id);
+    }
+  }
+}
+
+function handleRemovedUnits(state: GameState, removedIds: Set<number>): void {
+  if (removedIds.size === 0) return;
+  for (const u of state.units) {
+    if (removedIds.has(u.id)) continue;
+    if (u.hqId !== null && removedIds.has(u.hqId)) {
+      u.hqId = null;
+      u.morale = Math.max(1, Number((u.morale - MORALE_CFG.hqLossPenalty).toFixed(1)));
+      state.log.push(`Штаб уничтожен: отряд потерял управление (−${MORALE_CFG.hqLossPenalty} морали)`);
+    }
+    if (u.attachedIds?.length) {
+      u.attachedIds = u.attachedIds.filter((id) => !removedIds.has(id));
+    }
+    if (u.cargoUnitId !== null && removedIds.has(u.cargoUnitId)) {
+      u.cargoUnitId = null;
+    }
+    if (u.carriedBy !== null && removedIds.has(u.carriedBy)) {
+      u.carriedBy = null;
+    }
+  }
+  state.units = state.units.filter((u) => !removedIds.has(u.id));
+  syncHqInvariants(state);
+}
 
 export function createSetupState(prevConfig?: PlanetConfig): GameState {
   const config: PlanetConfig = prevConfig ?? {
@@ -98,6 +238,14 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     villages: world.villages,
     units: [],
     nextUnitId: 1,
+    models: [],
+    nextModelId: 1,
+    reserves: [],
+    trainingQueue: [],
+    nextOrderId: 1,
+    returnQueue: [],
+    lastBattleReport: null,
+    nextReportId: 1,
     stockpiles: players.map(() => createStarterStockpile()),
     privateStockpiles: players.map(() => createEmptyPrivateStockpile()),
     autoProcurePrivate: players.map(() => true),
@@ -111,30 +259,66 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
 export function startGameState(state: GameState): GameState {
   const world = generatePlanetWorld(state.config);
   const units: Unit[] = [];
+  const models: UnitModel[] = [];
+  const reserves: GameState['reserves'] = [];
   let nextUnitId = 1;
+  let nextModelId = 1;
 
   for (let i = 0; i < state.config.players; i++) {
+    const starter = createStarterModelsForFaction(i, nextModelId);
+    models.push(...starter.models);
+    nextModelId = starter.nextModelId;
+
+    const findModel = (chassis: UnitModel['chassis']) =>
+      starter.models.find((m) => m.chassis === chassis)!;
+
+    const infModel = findModel('inf');
+
+    // Small starting reserve (1 step infantry per faction)
+    reserves.push({ faction: i, modelId: infModel.id, amount: infModel.step });
+
     const cap = world.capitals[i];
-    const adj = getNeighbors(cap[0], cap[1], world.width, world.height);
-    const add = (type: UnitType, x: number, y: number) => {
-      units.push({
-        id: nextUnitId++,
-        type,
-        x,
-        y,
-        owner: i,
-        hp: 10,
-        mv: i === 0 ? UNIT_DEFS[type].mv : 0,
-        attacked: false,
+    const passableAdj = getNeighbors(cap[0], cap[1], world.width, world.height).filter(
+      ([nx, ny]) => TERRAIN_MOVE_COST[world.tiles[ny * world.width + nx].terrain] < 9
+    );
+    if (passableAdj.length < 2) {
+      for (let y = 0; y < world.height && passableAdj.length < 2; y++) {
+        for (let x = 0; x < world.width && passableAdj.length < 2; x++) {
+          if (hexDistance(cap[0], cap[1], x, y) === 2) {
+            const tile = world.tiles[y * world.width + x];
+            if (
+              tile &&
+              TERRAIN_MOVE_COST[tile.terrain] < 9 &&
+              !passableAdj.some(([ax, ay]) => ax === x && ay === y)
+            ) {
+              passableAdj.push([x, y]);
+            }
+          }
+        }
+      }
+    }
+
+    const hq = createUnitFromModel(nextUnitId++, i, infModel, cap[0], cap[1], {
+      isHq: true,
+      mv: i === 0 ? infModel.mv : 0,
+    });
+    units.push(hq);
+
+    for (let s = 0; s < 2; s++) {
+      const spot = passableAdj[s];
+      if (!spot) break;
+      const inf = createUnitFromModel(nextUnitId++, i, infModel, spot[0], spot[1], {
+        mv: i === 0 ? infModel.mv : 0,
       });
-    };
-    add('inf', cap[0], cap[1]);
-    if (adj[0]) add('eng', adj[0][0], adj[0][1]);
-    if (adj[1]) add('art', adj[1][0], adj[1][1]);
+      inf.hqId = hq.id;
+      hq.attachedIds.push(inf.id);
+      units.push(inf);
+    }
   }
 
   const next: GameState = {
     ...state,
+    version: STATE_VERSION,
     phase: 'play',
     planetName: planetName(state.config.seed),
     width: world.width,
@@ -147,17 +331,27 @@ export function startGameState(state: GameState): GameState {
     villages: world.villages,
     units,
     nextUnitId,
+    models,
+    nextModelId,
+    reserves,
+    trainingQueue: [],
+    nextOrderId: 1,
+    returnQueue: [],
+    lastBattleReport: null,
+    nextReportId: 1,
     stockpiles: state.players.map(() => createStarterStockpile()),
     privateStockpiles: state.players.map(() => createEmptyPrivateStockpile()),
     autoProcurePrivate: state.players.map(() => true),
     autoTradeRules: state.players.map(() => ({})),
     research: state.players.map(() => []),
     log: [
-      `Высадка на планете ${planetName(state.config.seed)} завершена. Разбирайте руины, развивайте городские службы и осваивайте речные долины.`,
+      `Высадка на планете ${planetName(state.config.seed)} завершена. Разбирайте руины, проектируйте войска и формируйте штабы.`,
     ],
     winner: null,
   };
+  spawnInitialRaiders(next);
   reclaimTerritory(next);
+  syncHqInvariants(next);
   return next;
 }
 
@@ -319,8 +513,30 @@ export function computeVisibility(state: GameState, viewerFaction: number): Set<
   return vis;
 }
 
-export function computeUnitReach(state: GameState, unit: Unit): Map<string, number> {
-  const occ = new Set(state.units.map((u) => hexKey(u.x, u.y)));
+export function computeUnitReach(
+  state: GameState,
+  unit: Unit,
+  detectionMap?: Map<number, DetectionInfo>
+): Map<string, number> {
+  if (unit.carriedBy !== null) return new Map();
+  if (unit.owner === RAIDER_FACTION && unit.raiderResupplying) return new Map();
+  const model = getUnitModel(state, unit);
+  if (model.fuelPerMove > 0 && unit.fuel <= 0.01) return new Map();
+  if (unit.mv <= 0) return new Map();
+
+  const detMap = detectionMap ?? computeDetection(state, unit.owner);
+  const occ = new Set<string>();
+  for (const u of state.units) {
+    if (u.carriedBy !== null) continue;
+    if (u.owner === unit.owner || (detMap.get(u.id)?.level ?? 0) >= 1) {
+      occ.add(hexKey(u.x, u.y));
+    }
+  }
+  const raiderCityBlocks =
+    unit.owner === RAIDER_FACTION
+      ? new Set(state.cities.map((c) => hexKey(c.x, c.y)))
+      : null;
+
   const startKey = hexKey(unit.x, unit.y);
   const best = new Map<string, number>([[startKey, unit.mv]]);
   const queue: [number, number, number][] = [[unit.x, unit.y, unit.mv]];
@@ -335,7 +551,8 @@ export function computeUnitReach(state: GameState, unit: Unit): Map<string, numb
       const nKey = hexKey(nx, ny);
       const toTile = state.tiles[ny * state.width + nx];
       if (TERRAIN_MOVE_COST[toTile.terrain] > 9 || occ.has(nKey)) continue;
-      if ((unit.type === 'tank' || unit.type === 'mech') && toTile.terrain === 4) continue;
+      if (raiderCityBlocks?.has(nKey)) continue;
+      if (model.kind === 'vehicle' && toTile.terrain === 4) continue;
 
       let stepCost = TERRAIN_MOVE_COST[toTile.terrain];
       const linkRoad = Math.min(fromTile.road, toTile.road) as RoadTier;
@@ -343,7 +560,7 @@ export function computeUnitReach(state: GameState, unit: Unit): Map<string, numb
       else if (linkRoad === 1) stepCost = Math.min(stepCost, 1);
 
       const rem = mv - stepCost;
-      if (rem < 0 && mv !== unit.mv) continue;
+      if (rem < -0.001 && mv !== unit.mv) continue;
       const clampedRem = Math.max(0, Number(rem.toFixed(2)));
       if ((best.get(nKey) ?? -1) < clampedRem) {
         best.set(nKey, clampedRem);
@@ -358,17 +575,21 @@ export function computeUnitReach(state: GameState, unit: Unit): Map<string, numb
 export function computeUnitTargets(
   state: GameState,
   unit: Unit,
-  visible: Set<string>
+  visible: Set<string>,
+  detectionMap?: Map<number, DetectionInfo>
 ): Set<number> {
-  if (unit.attacked) return new Set();
-  const range = UNIT_DEFS[unit.type].range;
+  if (unit.carriedBy !== null) return new Set();
+  if (unit.mv <= 0.001 || unit.ammo <= 0.01 || unit.readiness < 15) return new Set();
+
+  const detMap = detectionMap ?? computeDetection(state, unit.owner);
+  const model = getUnitModel(state, unit);
+  const range = model.range;
   const targets = new Set<number>();
   for (const other of state.units) {
-    if (
-      other.owner !== unit.owner &&
-      visible.has(hexKey(other.x, other.y)) &&
-      hexDistance(unit.x, unit.y, other.x, other.y) <= range
-    ) {
+    if (other.owner === unit.owner || other.carriedBy !== null) continue;
+    const det = detMap.get(other.id);
+    const detected = det ? det.level >= 1 : visible.has(hexKey(other.x, other.y));
+    if (detected && hexDistance(unit.x, unit.y, other.x, other.y) <= range) {
       targets.add(other.id);
     }
   }
@@ -502,11 +723,596 @@ function refundProjectWithWages(
   );
 }
 
+function applyResolvedBattle(
+  next: GameState,
+  atkId: number,
+  defId: number,
+  isAmbush: boolean
+): {
+  attackerSurvived: boolean;
+  defenderCleared: boolean;
+  winner: 'attacker' | 'defender';
+  exploitGranted: boolean;
+} {
+  const atk = next.units.find((u) => u.id === atkId);
+  const def = next.units.find((u) => u.id === defId);
+  if (!atk || !def) {
+    return {
+      attackerSurvived: Boolean(atk),
+      defenderCleared: !def,
+      winner: 'defender',
+      exploitGranted: false,
+    };
+  }
+
+  const atkModel = getUnitModel(next, atk);
+  const defModel = getUnitModel(next, def);
+  const atkSupply = computeFactionLogistics(next, atk.owner);
+  const defSupply = computeFactionLogistics(next, def.owner);
+  const res = resolveCombat(next, atk, def, {
+    atkSupply,
+    defSupply,
+    isAmbush,
+  });
+
+  // Write updated stats back onto the cloned state
+  const applyUpdated = (target: Unit, src: Unit) => {
+    target.size = src.size;
+    target.mv = src.mv;
+    target.attacked = src.attacked;
+    target.morale = src.morale;
+    target.readiness = src.readiness;
+    target.experience = src.experience;
+    target.entrenchment = src.entrenchment;
+    target.fuel = src.fuel;
+    target.ammo = src.ammo;
+    target.food = src.food;
+    target.breakthrough = src.breakthrough;
+    target.suppression = src.suppression;
+    target.recentLossFrac = src.recentLossFrac;
+  };
+
+  applyUpdated(atk, res.attackerAfter);
+  applyUpdated(def, res.defenderAfter);
+
+  const defTile = next.tiles[def.y * next.width + def.x];
+  if (defTile && res.breachedHex) {
+    defTile.breachTurn = next.turn;
+  }
+
+  const removed = new Set<number>();
+
+  if (res.passengerAfter && def.cargoUnitId !== null) {
+    const passUnit = next.units.find((u) => u.id === def.cargoUnitId);
+    if (passUnit) {
+      applyUpdated(passUnit, res.passengerAfter);
+      passUnit.carriedBy = res.passengerAfter.carriedBy;
+      passUnit.x = res.passengerAfter.x;
+      passUnit.y = res.passengerAfter.y;
+      if (passUnit.size <= 0) {
+        removed.add(passUnit.id);
+      }
+      if (res.defenderDisbanded) {
+        def.cargoUnitId = null;
+      }
+    }
+  }
+
+  if (res.attackerDisbanded && atk.cargoUnitId !== null) {
+    const atkPass = next.units.find((u) => u.id === atk.cargoUnitId);
+    if (atkPass) {
+      const atkPassModel = getUnitModel(next, atkPass);
+      const survivors = Math.max(0, Math.round(atkPass.size * 0.3));
+      atkPass.size = survivors < atkPassModel.step ? 0 : survivors;
+      atkPass.morale = Math.max(1, Number((atkPass.morale - 30).toFixed(1)));
+      atkPass.carriedBy = null;
+      atkPass.x = atk.x;
+      atkPass.y = atk.y;
+      const occupiedByOther = next.units.some(
+        (u) => u.id !== atk.id && u.id !== atkPass.id && u.carriedBy === null && u.x === atk.x && u.y === atk.y
+      );
+      if (atkPass.size <= 0 || occupiedByOther) {
+        removed.add(atkPass.id);
+      }
+      atk.cargoUnitId = null;
+    }
+  }
+
+  // Retreat placement
+  if (!res.defenderDisbanded && res.defenderRetreatedTo) {
+    def.x = res.defenderRetreatedTo[0];
+    def.y = res.defenderRetreatedTo[1];
+    if (def.cargoUnitId !== null) {
+      const p = next.units.find((u) => u.id === def.cargoUnitId);
+      if (p) {
+        p.x = def.x;
+        p.y = def.y;
+      }
+    }
+  }
+  if (!res.attackerDisbanded && res.attackerRetreatedTo) {
+    atk.x = res.attackerRetreatedTo[0];
+    atk.y = res.attackerRetreatedTo[1];
+    if (atk.cargoUnitId !== null) {
+      const p = next.units.find((u) => u.id === atk.cargoUnitId);
+      if (p) {
+        p.x = atk.x;
+        p.y = atk.y;
+      }
+    }
+  }
+
+  // Update model fieldXp
+  const mAtk = next.models.find((m) => m.id === atkModel.id);
+  if (mAtk) mAtk.fieldXp += res.xpGainAtk;
+  const mDef = next.models.find((m) => m.id === defModel.id);
+  if (mDef) mDef.fieldXp += res.xpGainDef;
+
+  // Queue casualty returns (3 turns) for regular factions
+  if (!next.returnQueue) next.returnQueue = [];
+  if (res.woundedAtk > 0 && atk.owner >= 0) {
+    next.returnQueue.push({
+      id: next.nextOrderId++,
+      faction: atk.owner,
+      modelId: atkModel.id,
+      amount: res.woundedAtk,
+      crewAmount: 0,
+      turnsLeft: 3,
+      source: 'wounded',
+    });
+  }
+  if (res.woundedDef > 0 && def.owner >= 0) {
+    next.returnQueue.push({
+      id: next.nextOrderId++,
+      faction: def.owner,
+      modelId: defModel.id,
+      amount: res.woundedDef,
+      crewAmount: 0,
+      turnsLeft: 3,
+      source: 'wounded',
+    });
+  }
+  if (res.repairedWinner > 0) {
+    const winOwner = res.report.winner === 'attacker' ? atk.owner : def.owner;
+    const winModelId = res.report.winner === 'attacker' ? atkModel.id : defModel.id;
+    if (winOwner >= 0) {
+      next.returnQueue.push({
+        id: next.nextOrderId++,
+        faction: winOwner,
+        modelId: winModelId,
+        amount: res.repairedWinner,
+        crewAmount: 0,
+        turnsLeft: 3,
+        source: 'repair',
+      });
+    }
+  }
+  if (res.crewAtk > 0 && atk.owner >= 0) {
+    next.returnQueue.push({
+      id: next.nextOrderId++,
+      faction: atk.owner,
+      modelId: atkModel.id,
+      amount: 0,
+      crewAmount: res.crewAtk,
+      turnsLeft: 3,
+      source: 'crew',
+    });
+  }
+  if (res.crewDef > 0 && def.owner >= 0) {
+    next.returnQueue.push({
+      id: next.nextOrderId++,
+      faction: def.owner,
+      modelId: defModel.id,
+      amount: 0,
+      crewAmount: res.crewDef,
+      turnsLeft: 3,
+      source: 'crew',
+    });
+  }
+
+  // Handle disbanded units
+  if (res.attackerDisbanded) removed.add(atk.id);
+  if (res.defenderDisbanded) removed.add(def.id);
+  handleRemovedUnits(next, removed);
+
+  next.lastBattleReport = res.report;
+  next.nextReportId = (next.nextReportId ?? 1) + 1;
+
+  const ambushPrefix = isAmbush ? 'Засада! ' : '';
+  const winLabel = res.report.winner === 'attacker' ? 'победа ат.' : 'отражено';
+  next.log.push(
+    `${ambushPrefix}${atkModel.name} → ${defModel.name} (${res.report.stages.length} ст., ${winLabel}): −${res.report.defStartSize - res.report.defEndSize} / −${res.report.atkStartSize - res.report.atkEndSize}`
+  );
+  next.log = next.log.slice(-10);
+
+  const defenderCleared =
+    res.defenderDisbanded || Boolean(res.defenderRetreatedTo);
+  return {
+    attackerSurvived: !res.attackerDisbanded,
+    defenderCleared,
+    winner: res.report.winner,
+    exploitGranted: res.report.exploitGranted,
+  };
+}
+
+function moveUnitStepToTile(
+  next: GameState,
+  unit: Unit,
+  targetX: number,
+  targetY: number,
+  remainingMv: number
+): boolean {
+  const model = getUnitModel(next, unit);
+  const preMoveMv = unit.mv;
+  const mvSpent = Math.max(0, preMoveMv - remainingMv);
+  if (unit.owner >= 0 && model.fuelPerMove > 0) {
+    const fuelCost = model.fuelPerMove * (unit.size / Math.max(1, model.fullSize)) * mvSpent;
+    unit.fuel = Math.max(0, Number((unit.fuel - fuelCost).toFixed(2)));
+  }
+
+  // Ambush check: is there an enemy unit on target hex?
+  const hiddenEnemy = next.units.find(
+    (other) => other.owner !== unit.owner && other.carriedBy === null && other.x === targetX && other.y === targetY
+  );
+  let ambushExploit = false;
+  if (hiddenEnemy) {
+    const stageCost = Math.max(0.1, getUnitMaxAp(unit, model) / STAGES_AT_FULL_AP);
+    unit.mv = Math.max(Math.min(Math.max(0.1, preMoveMv), stageCost), remainingMv);
+    const outcome = applyResolvedBattle(next, unit.id, hiddenEnemy.id, true);
+    ambushExploit = outcome.exploitGranted;
+    if (!outcome.attackerSurvived || !outcome.defenderCleared || outcome.winner !== 'attacker') {
+      unit.mv = 0;
+      unit.movedThisTurn = true;
+      unit.entrenchment = 0;
+      reclaimTerritory(next);
+      return false;
+    }
+  }
+
+  unit.x = targetX;
+  unit.y = targetY;
+  unit.mv = hiddenEnemy
+    ? Math.max(0, Math.min(unit.mv, ambushExploit ? remainingMv + 2 : remainingMv))
+    : remainingMv;
+  unit.entrenchment = 0;
+  unit.movedThisTurn = true;
+  if (mvSpent > 0 && !hiddenEnemy) {
+    unit.readiness = Math.max(
+      READINESS_CFG.moveFloor,
+      Number((unit.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * mvSpent)).toFixed(1))
+    );
+  }
+
+  if (unit.cargoUnitId !== null) {
+    const pass = next.units.find((u) => u.id === unit.cargoUnitId);
+    if (pass) {
+      pass.x = targetX;
+      pass.y = targetY;
+      pass.entrenchment = 0;
+      pass.movedThisTurn = true;
+      if (mvSpent > 0) {
+        pass.readiness = Math.max(
+          READINESS_CFG.moveFloor,
+          Number(
+            (pass.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * 0.5 * mvSpent)).toFixed(1)
+          )
+        );
+      }
+    }
+  }
+
+  reclaimTerritory(next);
+
+  const tile = next.tiles[targetY * next.width + targetX];
+  if (tile && unit.owner >= 0) {
+    const canCapture = getUnitHeadcount(next, unit) > 300;
+    const city = next.cities.find((c) => c.x === targetX && c.y === targetY);
+    if (
+      canCapture &&
+      tile.owner === unit.owner &&
+      city &&
+      city.owner !== unit.owner &&
+      unit.type !== 'art' &&
+      unit.type !== 'atomic'
+    ) {
+      city.owner = unit.owner;
+      city.pendingDemolishes = {};
+      city.pop = Math.max(500, Math.round(city.pop * 0.85));
+      tile.road = Math.max(1, tile.road) as RoadTier;
+      next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
+    }
+  }
+  const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
+  if (alive.length === 1) next.winner = alive[0];
+  next.log = next.log.slice(-10);
+  return true;
+}
+
+function tryRecruitUnitInternal(
+  next: GameState,
+  faction: number,
+  cityId: string,
+  modelId?: string,
+  unitType?: UnitType,
+  asHq = false
+): { ok: boolean; reason?: string; unit?: Unit } {
+  const city = next.cities.find((c) => c.id === cityId);
+  if (!city || city.owner !== faction) {
+    return { ok: false, reason: 'Город не принадлежит фракции' };
+  }
+  if (city.builtUnitTurn === next.turn) {
+    return { ok: false, reason: 'В этом городе уже сформирован отряд на этом ходу' };
+  }
+  const latestModels = getLatestFactionModels(next, faction);
+  const model =
+    (modelId ? next.models.find((m) => m.id === modelId && m.faction === faction) : undefined) ??
+    latestModels.find((m) => m.chassis === (unitType ?? 'inf')) ??
+    getModelById(next, modelId ?? '', unitType ?? 'inf', faction);
+
+  if (!model) return { ok: false, reason: 'Модель не найдена' };
+
+  if (asHq) {
+    const hqCount = next.units.filter((u) => u.owner === faction && u.isHq).length;
+    if (hqCount >= HQ_LIMIT) {
+      return { ok: false, reason: `Лимит штабов достигнут (${hqCount}/${HQ_LIMIT})` };
+    }
+  }
+
+  const occ = new Set(next.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y)));
+  const spot = [
+    [city.x, city.y],
+    ...getNeighbors(city.x, city.y, next.width, next.height),
+  ].find(
+    ([sx, sy]) =>
+      TERRAIN_MOVE_COST[next.tiles[sy * next.width + sx].terrain] < 9 &&
+      !(model.kind === 'vehicle' && next.tiles[sy * next.width + sx].terrain === 4) &&
+      !occ.has(hexKey(sx, sy))
+  );
+  if (!spot) {
+    return { ok: false, reason: 'Нет свободной клетки около города для формирования' };
+  }
+
+  ensurePrivateMarketFields(next);
+  const privStock = next.privateStockpiles[faction];
+  const autoProc = isAutoProcureEnabled(next, faction);
+
+  const reserveAvail =
+    next.reserves
+      .filter((r) => r.faction === faction && r.modelId === model.id)
+      .reduce((s, r) => s + r.amount, 0) ?? 0;
+
+  const minSteps = Math.max(1, Math.ceil(model.minFormSize / model.step));
+  const fullSteps = Math.max(minSteps, Math.round(model.fullSize / model.step));
+  const availPop = Math.max(0, city.pop - 500);
+
+  let chosenSteps = 0;
+  let chosenReserveUsed = 0;
+  let chosenFreshSteps = 0;
+  let chosenFreshPop = 0;
+  let chosenCost: ReturnType<typeof addResourceCosts> = {};
+
+  for (let steps = fullSteps; steps >= minSteps; steps--) {
+    const targetSize = steps * model.step;
+    const fromRes = Math.min(targetSize, Math.floor(reserveAvail / model.step) * model.step);
+    const freshSize = Math.max(0, targetSize - fromRes);
+    const freshSteps = Math.ceil(freshSize / model.step);
+    const freshPop = getPopulationForSize(model, freshSize);
+    if (freshPop > availPop) continue;
+
+    let totalCost = getModelStepsCost(model, freshSteps);
+    if (asHq) totalCost = addResourceCosts(totalCost, HQ_SURCHARGE);
+
+    const check = resolveCostWithProcurement(
+      next.stockpiles[faction],
+      privStock,
+      totalCost,
+      autoProc
+    );
+    if (check.affordable) {
+      chosenSteps = steps;
+      chosenReserveUsed = fromRes;
+      chosenFreshSteps = freshSteps;
+      chosenFreshPop = freshPop;
+      chosenCost = totalCost;
+      break;
+    }
+  }
+
+  if (chosenSteps < minSteps) {
+    // Diagnose clear reason
+    const minFromRes = Math.min(model.minFormSize, Math.floor(reserveAvail / model.step) * model.step);
+    const minFreshSize = Math.max(0, model.minFormSize - minFromRes);
+    const minFreshPop = getPopulationForSize(model, minFreshSize);
+    if (minFreshPop > availPop) {
+      return {
+        ok: false,
+        reason: `Мало населения (нужно ещё ${minFreshPop} чел., свободно ${availPop})`,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'Недостаточно ресурсов для минимального состава (60%)',
+    };
+  }
+
+  // Deduct reserve, resources, and population
+  const takenInfo = takeFromReserve(next, faction, model.id, chosenReserveUsed);
+  const proc = applyProcurementCost(next, faction, chosenCost, city.x, city.y, city.id);
+  if (!proc) {
+    addToReserve(next, faction, model.id, takenInfo.taken, takenInfo.hungryPenalty);
+    return { ok: false, reason: 'Недостаточно ресурсов' };
+  }
+  city.pop = Math.max(500, city.pop - chosenFreshPop);
+  city.builtUnitTurn = next.turn;
+
+  const finalSize = chosenSteps * model.step;
+  const reserveShare = takenInfo.taken / Math.max(1, finalSize);
+  const resBonusExp = Math.min(15, Math.round(model.fieldXp * 0.15));
+  const startExp = Number((resBonusExp * reserveShare).toFixed(1));
+  const startMorale = takenInfo.hungryPenalty
+    ? Math.max(1, MORALE_CFG.start - MORALE_CFG.hungryReservePenalty)
+    : MORALE_CFG.start;
+
+  const unit = createUnitFromModel(next.nextUnitId++, faction, model, spot[0], spot[1], {
+    size: finalSize,
+    mv: 0,
+    isHq: asHq,
+    experience: startExp,
+    morale: startMorale,
+  });
+  next.units.push(unit);
+
+  const label = asHq ? `Штаб · ${model.name}` : model.name;
+  const resNote = takenInfo.taken > 0 ? `, из резерва ${takenInfo.taken}` : '';
+  const freshNote = chosenFreshPop > 0 ? `, −${chosenFreshPop} чел.` : '';
+  next.log.push(`${city.name}: сформирован ${label} (${finalSize}${resNote}${freshNote})`);
+  next.log = next.log.slice(-10);
+  return { ok: true, unit };
+}
+
+function refillUnitSupplies(
+  next: GameState,
+  faction: number,
+  logistics: LogisticsSnapshot
+): void {
+  const sp = next.stockpiles[faction];
+  for (const u of next.units) {
+    if (u.owner !== faction) continue;
+    const hex = hexKey(u.x, u.y);
+    const inSupply =
+      (logistics.hexes[hex]?.inSupply ?? false) ||
+      next.cities.some((c) => c.x === u.x && c.y === u.y && c.owner === faction);
+    if (!inSupply) continue;
+
+    const model = getUnitModel(next, u);
+    const cap = model.supplyCapacity * (u.size / Math.max(1, model.fullSize));
+
+    const needFood = Math.max(0, cap - u.food);
+    if (needFood > 0 && sp.derived.food > 0) {
+      const give = Math.min(needFood, sp.derived.food);
+      sp.derived.food = Number((sp.derived.food - give).toFixed(2));
+      u.food = Number((u.food + give).toFixed(2));
+    }
+
+    const needAmmo = Math.max(0, cap - u.ammo);
+    if (needAmmo > 0 && sp.derived.ammo > 0) {
+      const give = Math.min(needAmmo, sp.derived.ammo);
+      sp.derived.ammo = Number((sp.derived.ammo - give).toFixed(2));
+      u.ammo = Number((u.ammo + give).toFixed(2));
+    }
+
+    if (model.fuelPerMove > 0) {
+      const needFuel = Math.max(0, cap - u.fuel);
+      if (needFuel > 0 && sp.derived.fuel > 0) {
+        const give = Math.min(needFuel, sp.derived.fuel);
+        sp.derived.fuel = Number((sp.derived.fuel - give).toFixed(2));
+        u.fuel = Number((u.fuel + give).toFixed(2));
+      }
+    }
+  }
+}
+
+function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): void {
+  const supLogi = computeFactionLogistics(next, finishedFaction);
+  const collapsed = new Set<number>();
+
+  for (const u of next.units) {
+    if (u.owner !== finishedFaction) continue;
+    const model = getUnitModel(next, u);
+    const tile = next.tiles[u.y * next.width + u.x];
+    const inSupply = supLogi.hexes[hexKey(u.x, u.y)]?.inSupply ?? false;
+    const inCity = next.cities.some((c) => c.x === u.x && c.y === u.y && c.owner === finishedFaction);
+
+    // 1. Food consumption from internal buffer
+    const foodNeed = model.foodPerTurn * (u.size / Math.max(1, model.fullSize));
+    u.food = Math.max(0, Number((u.food - foodNeed).toFixed(2)));
+
+    // 2. Empty supply buffer penalties
+    const foodEmpty = u.food <= 0.01;
+    const ammoEmpty = u.ammo <= 0.01;
+    const fuelEmpty = model.fuelPerMove > 0 && u.fuel <= 0.01;
+    const emptyCount = (foodEmpty ? 1 : 0) + (ammoEmpty ? 1 : 0) + (fuelEmpty ? 1 : 0);
+    if (emptyCount > 0) {
+      u.morale = Math.max(0, Number((u.morale - MORALE_CFG.emptyBufferPenalty * emptyCount).toFixed(1)));
+      u.readiness = Math.max(
+        0,
+        Number((u.readiness - READINESS_CFG.emptyBufferPenalty * emptyCount).toFixed(1))
+      );
+    }
+    if (foodEmpty) {
+      const lost = Math.max(1, Math.round(u.size * 0.02));
+      u.size = Math.max(0, u.size - lost);
+    }
+
+    // 3. Rest & HQ recovery (only for units that didn't fight this turn)
+    if (!u.attacked && (inSupply || inCity)) {
+      let mRec = inCity ? MORALE_CFG.restCity : MORALE_CFG.restSupply;
+      let rRec = inCity ? READINESS_CFG.restCity : READINESS_CFG.restSupply;
+      if (u.movedThisTurn) {
+        mRec *= 0.5;
+        rRec = 0;
+      }
+      if (u.hqId !== null) {
+        const hq = next.units.find((h) => h.id === u.hqId && h.owner === finishedFaction && h.isHq);
+        if (hq && hexDistance(u.x, u.y, hq.x, hq.y) <= 6) {
+          mRec += MORALE_CFG.hqAura;
+        }
+      }
+      u.morale = Math.min(MORALE_CFG.max, Number((u.morale + mRec).toFixed(1)));
+      u.readiness = Math.min(READINESS_CFG.max, Number((u.readiness + rRec).toFixed(1)));
+    }
+
+    // 4. Entrenchment growth
+    if (!u.attacked && !u.movedThisTurn && u.carriedBy === null && tile) {
+      const cap = getEntrenchCap(tile, model);
+      if (u.entrenchment < cap) {
+        u.entrenchment = Math.min(cap, u.entrenchment + 1);
+      }
+    }
+
+    // 5. Reset suppression / pressure / breakthrough flags
+    u.suppression = 0;
+    u.recentLossFrac = 0;
+    if (u.breakthrough === 2) {
+      if (!isUnitExposed(next, u, inSupply)) {
+        u.breakthrough = 0;
+      }
+    } else {
+      u.breakthrough = 0;
+    }
+
+    if (u.size < model.step || u.morale <= 0.01 || u.readiness <= 0.01) {
+      collapsed.add(u.id);
+    }
+  }
+
+  handleRemovedUnits(next, collapsed);
+}
+
+function beginActiveFactionTurn(next: GameState, active: number): void {
+  processTrainingAndReturns(next, active);
+  advanceConstructionTurn(next, active);
+  applyEconomyTurn(next, active);
+  const supLogi = computeFactionLogistics(next, active);
+  autoReinforceUnits(next, active, supLogi);
+  refillUnitSupplies(next, active, supLogi);
+
+  for (const u of next.units) {
+    if (u.owner !== active) continue;
+    const model = getUnitModel(next, u);
+    u.mv = getUnitMaxAp(u, model);
+    u.attacked = false;
+    u.movedThisTurn = false;
+    u.disembarkedThisTurn = false;
+  }
+}
+
 function runBasicAI(state: GameState, faction: number): void {
   const sp = state.stockpiles[faction];
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   if (ownedCities.length === 0) return;
 
+  // 1. Economic building construction
   const depositBuildingType = (t: HexTile): HexBuildingType =>
     t.deposit!.type === 'iron'
       ? 'iron_mine'
@@ -588,33 +1394,183 @@ function runBasicAI(state: GameState, faction: number): void {
     }
   }
 
-  const myUnits = state.units.filter((u) => u.owner === faction);
+  // 2. Maintain reserves for infantry/mech/tank
+  const latestModels = getLatestFactionModels(state, faction);
+  const infModel = latestModels.find((m) => m.chassis === 'inf');
+  const tankModel = latestModels.find((m) => m.chassis === 'tank');
+  const mechModel = latestModels.find((m) => m.chassis === 'mech');
+  const reconModel = latestModels.find((m) => m.chassis === 'recon');
+
+  const factionOrders = state.trainingQueue.filter((o) => o.faction === faction).length;
+  if (infModel && factionOrders < 2) {
+    const infReserve = state.reserves
+      .filter((r) => r.faction === faction && r.modelId === infModel.id)
+      .reduce((s, r) => s + r.amount, 0);
+    const maxResPop = getMaxReservePopulation(state, faction);
+    const curResPop = getTotalReservePopulation(state, faction);
+    if (infReserve < infModel.step * 2 && curResPop + infModel.step <= maxResPop) {
+      const stepCost = getModelStepsCost(infModel, 1);
+      if (canAffordCost(sp, stepCost) && ownedCities[0].pop - infModel.step >= 800) {
+        deductCost(sp, stepCost);
+        ownedCities[0].pop -= infModel.step;
+        state.trainingQueue.push({
+          id: state.nextOrderId++,
+          faction,
+          modelId: infModel.id,
+          amount: infModel.step,
+          turnsLeft: getTrainingTurns(infModel),
+          cost: stepCost,
+          popReserved: infModel.step,
+        });
+      }
+    }
+  }
+
+  // 3. Ensure at least one HQ & recruit forces
   const cap = ownedCities[0];
-  if (
-    myUnits.length < 4 &&
-    cap.pop >= MIN_CITY_POP_RECRUIT &&
-    cap.builtUnitTurn !== state.turn &&
-    canAffordCost(sp, UNIT_DEFS.inf.cost)
-  ) {
-    const occ = new Set(state.units.map((u) => hexKey(u.x, u.y)));
-    const spot = [[cap.x, cap.y], ...getNeighbors(cap.x, cap.y, state.width, state.height)].find(
-      ([sx, sy]) =>
-        TERRAIN_MOVE_COST[state.tiles[sy * state.width + sx].terrain] < 9 && !occ.has(hexKey(sx, sy))
+  const myUnits = state.units.filter((u) => u.owner === faction);
+  const myHqs = myUnits.filter((u) => u.isHq);
+  if (myHqs.length === 0 && infModel && cap.builtUnitTurn !== state.turn) {
+    tryRecruitUnitInternal(state, faction, cap.id, infModel.id, 'inf', true);
+  } else if (myUnits.length < 6 && cap.builtUnitTurn !== state.turn) {
+    const want =
+      myUnits.length === 3 && reconModel
+        ? reconModel
+        : myUnits.length === 4 && mechModel
+          ? mechModel
+          : myUnits.length === 5 && tankModel
+            ? tankModel
+            : infModel;
+    if (want) {
+      tryRecruitUnitInternal(state, faction, cap.id, want.id, want.chassis, false);
+    }
+  }
+
+  // 4. Auto-attach unattached units to HQ (max 6)
+  syncHqInvariants(state);
+  const hqsWithSlots = state.units.filter(
+    (u) => u.owner === faction && u.isHq && u.attachedIds.length < HQ_MAX_ATTACHED
+  );
+  if (hqsWithSlots.length > 0) {
+    for (const u of state.units) {
+      if (u.owner !== faction || u.isHq || u.hqId !== null || u.carriedBy !== null) continue;
+      const bestHq = hqsWithSlots
+        .filter((h) => h.attachedIds.length < HQ_MAX_ATTACHED)
+        .sort((a, b) => hexDistance(u.x, u.y, a.x, a.y) - hexDistance(u.x, u.y, b.x, b.y))[0];
+      if (bestHq) {
+        u.hqId = bestHq.id;
+        bestHq.attachedIds.push(u.id);
+      }
+    }
+  }
+
+  // 5. Embark infantry onto adjacent empty mech when marching
+  for (const mech of state.units) {
+    if (
+      mech.owner !== faction ||
+      mech.type !== 'mech' ||
+      mech.cargoUnitId !== null ||
+      mech.mv < 1
+    ) {
+      continue;
+    }
+    const mechModel = getUnitModel(state, mech);
+    const passenger = state.units.find(
+      (p) =>
+        p.owner === faction &&
+        !p.isHq &&
+        (p.type === 'inf' || p.type === 'eng') &&
+        p.carriedBy === null &&
+        p.mv >= 1 &&
+        hexDistance(mech.x, mech.y, p.x, p.y) <= 1 &&
+        p.size <= mech.size * mechModel.cargoPerVehicle
     );
-    if (spot) {
-      deductCost(sp, UNIT_DEFS.inf.cost);
-      cap.pop = Math.max(500, cap.pop - UNIT_DEFS.inf.popCost);
-      cap.builtUnitTurn = state.turn;
-      state.units.push({
-        id: state.nextUnitId++,
-        type: 'inf',
-        x: spot[0],
-        y: spot[1],
-        owner: faction,
-        hp: 10,
-        mv: 0,
-        attacked: false,
-      });
+    if (passenger) {
+      passenger.carriedBy = mech.id;
+      passenger.hqId = null;
+      passenger.entrenchment = 0;
+      passenger.mv = Math.max(0, passenger.mv - 1);
+      mech.mv = Math.max(0, mech.mv - 1);
+      mech.cargoUnitId = passenger.id;
+      passenger.x = mech.x;
+      passenger.y = mech.y;
+      syncHqInvariants(state);
+    }
+  }
+
+  // 6. Tactical movement & AP-aware attacks
+  const detMap = computeDetection(state, faction);
+  const visibleEnemies = state.units.filter(
+    (e) => e.owner !== faction && e.carriedBy === null && (detMap.get(e.id)?.level ?? 0) >= 1
+  );
+  const enemyCities = state.cities.filter((c) => c.owner !== faction);
+
+  const actorIds = state.units
+    .filter((u) => u.owner === faction && !u.isHq && u.carriedBy === null && u.mv > 0)
+    .map((u) => u.id);
+
+  for (const uid of actorIds) {
+    const unit = state.units.find((u) => u.id === uid);
+    if (!unit || unit.mv <= 0) continue;
+    const model = getUnitModel(state, unit);
+
+    // Move toward closest enemy/objective if not in attack range
+    const targetsInRange = visibleEnemies.filter(
+      (e) => hexDistance(unit.x, unit.y, e.x, e.y) <= model.range && state.units.some((u) => u.id === e.id)
+    );
+    if (targetsInRange.length === 0 && (visibleEnemies.length > 0 || enemyCities.length > 0)) {
+      const reach = computeUnitReach(state, unit, detMap);
+      if (reach.size > 0) {
+        const goalX = visibleEnemies[0]?.x ?? enemyCities[0].x;
+        const goalY = visibleEnemies[0]?.y ?? enemyCities[0].y;
+        let bestPos: [number, number, number] | null = null;
+        let bestDist = hexDistance(unit.x, unit.y, goalX, goalY);
+        for (const [k, rem] of reach.entries()) {
+          const [rx, ry] = k.split(',').map(Number);
+          const d = hexDistance(rx, ry, goalX, goalY);
+          if (d < bestDist) {
+            bestDist = d;
+            bestPos = [rx, ry, rem];
+          }
+        }
+        if (bestPos) {
+          moveUnitStepToTile(state, unit, bestPos[0], bestPos[1], bestPos[2]);
+        }
+      }
+    }
+
+    // Attack if AP and preview are favorable
+    if (unit.mv > 0 && unit.ammo > 0 && unit.readiness >= 15) {
+      const curTargets = visibleEnemies.filter(
+        (e) =>
+          state.units.some((u) => u.id === e.id) &&
+          hexDistance(unit.x, unit.y, e.x, e.y) <= model.range
+      );
+      if (curTargets.length > 0) {
+        const target = curTargets[0];
+        const preview = computeCombatPreview(state, unit.id, target.id, faction);
+        const tModel = getUnitModel(state, target);
+        const finishingWeak = target.size <= tModel.fullSize * 0.4;
+        if (
+          preview.canAttack &&
+          (!preview.notEnoughAp || finishingWeak) &&
+          preview.probableOutcome !== 'atk_retreat'
+        ) {
+          const tx = target.x;
+          const ty = target.y;
+          const res = applyResolvedBattle(state, unit.id, target.id, false);
+          // Advance into cleared hex if melee and attacker still has AP
+          if (
+            res.attackerSurvived &&
+            res.defenderCleared &&
+            model.range === 1 &&
+            unit.mv >= 1 &&
+            !state.units.some((u) => u.carriedBy === null && u.x === tx && u.y === ty)
+          ) {
+            moveUnitStepToTile(state, unit, tx, ty, Math.max(0, Number((unit.mv - 1).toFixed(2))));
+          }
+        }
+      }
     }
   }
 }
@@ -1442,122 +2398,465 @@ export function gameReducer(
       next.log = next.log.slice(-10);
       return next;
     }
-    case 'RECRUIT_UNIT': {
+    case 'DESIGN_MODEL': {
       const next = structuredClone(state);
       const faction = next.currentFaction;
-      const city = next.cities.find((c) => c.id === action.cityId);
-      const uDef = UNIT_DEFS[action.unitType];
-      if (
-        !city ||
-        city.owner !== faction ||
-        city.builtUnitTurn === next.turn ||
-        city.pop < MIN_CITY_POP_RECRUIT
-      ) {
-        return state;
-      }
-      const recruitCheck = resolveCostWithProcurement(
-        next.stockpiles[faction],
-        getPrivateStockpile(next, faction),
-        uDef.cost,
-        isAutoProcureEnabled(next, faction)
-      );
-      if (!recruitCheck.affordable) return state;
-      const occ = new Set(next.units.map((u) => hexKey(u.x, u.y)));
-      const spot = [
-        [city.x, city.y],
-        ...getNeighbors(city.x, city.y, next.width, next.height),
-      ].find(
-        ([sx, sy]) =>
-          TERRAIN_MOVE_COST[next.tiles[sy * next.width + sx].terrain] < 9 && !occ.has(hexKey(sx, sy))
-      );
-      if (!spot) {
-        next.log.push('Нет свободной клетки около города для формирования юнита');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      const proc = applyProcurementCost(next, faction, uDef.cost, city.x, city.y, city.id);
-      if (!proc) return state;
-      city.pop = Math.max(500, city.pop - uDef.popCost);
-      city.builtUnitTurn = next.turn;
-      next.units.push({
-        id: next.nextUnitId++,
-        type: action.unitType,
-        x: spot[0],
-        y: spot[1],
-        owner: faction,
-        hp: 10,
-        mv: 0,
-        attacked: false,
+      const model = designNewModel(next, faction, {
+        chassis: action.chassis,
+        name: action.name,
+        weaponTier: action.weaponTier,
+        armorTier: action.armorTier,
+        mobilityTier: action.mobilityTier,
       });
-      next.log.push(`${city.name}: сформирован отряд «${uDef.name}» (−${uDef.popCost} чел.)`);
+      next.log.push(`Спроектирована модель «${model.name}»`);
       next.log = next.log.slice(-10);
       return next;
     }
-    case 'MOVE_UNIT': {
+    case 'REDESIGN_MODEL': {
       const next = structuredClone(state);
-      const unit = next.units.find((u) => u.id === action.unitId);
-      if (!unit || unit.owner !== next.currentFaction) return state;
+      const faction = next.currentFaction;
+      const model = redesignExistingModel(next, faction, action.modelId, {
+        name: action.name,
+        weaponTier: action.weaponTier,
+        armorTier: action.armorTier,
+        mobilityTier: action.mobilityTier,
+      });
+      if (!model) return state;
+      next.log.push(`Модификация модели: «${model.name}» (вер. ${model.designVersion})`);
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'REFIT_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
+      if (!unit || unit.carriedBy !== null || unit.attacked) return state;
+      const inOwnCity = next.cities.some(
+        (c) => c.x === unit.x && c.y === unit.y && c.owner === faction
+      );
+      if (!inOwnCity) return state;
+      const newModel = next.models.find(
+        (m) => m.id === action.newModelId && m.faction === faction && m.chassis === unit.type
+      );
+      if (!newModel || unit.modelId === newModel.id) return state;
+
+      const oldModel = getUnitModel(next, unit);
+      const refitCost = getRefitCost(oldModel, newModel, unit.size);
+      const city = next.cities.find((c) => c.x === unit.x && c.y === unit.y && c.owner === faction);
+      const proc = applyProcurementCost(next, faction, refitCost, unit.x, unit.y, city?.id);
+      if (!proc) return state;
+
+      unit.modelId = newModel.id;
+      unit.readiness = Math.max(10, Number((unit.readiness - READINESS_CFG.refitPenalty).toFixed(1)));
+      unit.mv = Math.min(unit.mv, getUnitMaxAp(unit, newModel));
+      next.log.push(
+        `${oldModel.name} переоснащён на «${newModel.name}» (−${READINESS_CFG.refitPenalty} боегот.)`
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'RECRUIT_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const res = tryRecruitUnitInternal(
+        next,
+        faction,
+        action.cityId,
+        action.modelId,
+        action.unitType,
+        Boolean(action.asHq)
+      );
+      if (!res.ok) {
+        if (res.reason) {
+          next.log.push(`Набор невозможен: ${res.reason}`);
+          next.log = next.log.slice(-10);
+          return next;
+        }
+        return state;
+      }
+      return next;
+    }
+    case 'TRAIN_RESERVE': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const model = next.models.find((m) => m.id === action.modelId && m.faction === faction);
+      if (!model) return state;
+      const amount = Math.round(action.amount);
+      if (amount < model.step || amount % model.step !== 0) return state;
+
+      const addPop = getPopulationForSize(model, amount);
+      const maxResPop = getMaxReservePopulation(next, faction);
+      const curResPop = getTotalReservePopulation(next, faction);
+      if (curResPop + addPop > maxResPop) {
+        next.log.push(`Превышен лимит резервов (${curResPop + addPop} > ${maxResPop} чел.)`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
+
+      const ownedCities = next.cities
+        .filter((c) => c.owner === faction)
+        .sort((a, b) => b.pop - a.pop);
+      const availPop = ownedCities.reduce((s, c) => s + Math.max(0, c.pop - 500), 0);
+      if (availPop < addPop) {
+        next.log.push(`Недостаточно свободного населения (${availPop} < ${addPop})`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
+
+      const steps = amount / model.step;
+      const cost = getModelStepsCost(model, steps);
+      const hostCity = ownedCities[0];
+      const proc = applyProcurementCost(
+        next,
+        faction,
+        cost,
+        hostCity?.x ?? 0,
+        hostCity?.y ?? 0,
+        hostCity?.id
+      );
+      if (!proc) return state;
+
+      let leftPop = addPop;
+      for (const c of ownedCities) {
+        if (leftPop <= 0) break;
+        const take = Math.min(leftPop, Math.max(0, c.pop - 500));
+        c.pop -= take;
+        leftPop -= take;
+      }
+
+      const turnsLeft = getTrainingTurns(model);
+      next.trainingQueue.push({
+        id: next.nextOrderId++,
+        faction,
+        modelId: model.id,
+        amount,
+        turnsLeft,
+        cost,
+        popReserved: addPop,
+      });
+      next.log.push(
+        `Обучение резерва: ${model.name} (+${amount}, ${turnsLeft} ход., −${addPop} чел.)`
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'CANCEL_TRAINING': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const idx = next.trainingQueue.findIndex(
+        (o) => o.id === action.orderId && o.faction === faction
+      );
+      if (idx < 0) return state;
+      const order = next.trainingQueue[idx];
+      refundCost(next.stockpiles[faction], getHalfResourceCost(order.cost));
+      const targetCity =
+        next.cities.find((c) => c.owner === faction && c.isCapital) ??
+        next.cities.find((c) => c.owner === faction);
+      if (targetCity) {
+        targetCity.pop += order.popReserved;
+      }
+      next.trainingQueue.splice(idx, 1);
+      next.log.push(`Заказ резерва отменён (возврат 50% ресурсов и ${order.popReserved} чел.)`);
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'MERGE_UNITS': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const from = next.units.find((u) => u.id === action.fromId && u.owner === faction);
+      const to = next.units.find((u) => u.id === action.toId && u.owner === faction);
+      if (
+        !from ||
+        !to ||
+        from.id === to.id ||
+        from.isHq ||
+        from.modelId !== to.modelId ||
+        from.carriedBy !== null ||
+        to.carriedBy !== null ||
+        from.cargoUnitId !== null ||
+        hexDistance(from.x, from.y, to.x, to.y) > 1
+      ) {
+        return state;
+      }
+      const model = getUnitModel(next, to);
+      const space = Math.max(0, model.fullSize - to.size);
+      const transfer = Math.min(from.size, space);
+      if (transfer <= 0) return state;
+
+      const oldToSize = to.size;
+      const newToSize = oldToSize + transfer;
+      const wAvg = (a: number, b: number) =>
+        Number(((a * oldToSize + b * transfer) / Math.max(1, newToSize)).toFixed(1));
+
+      to.size = newToSize;
+      to.experience = wAvg(to.experience, from.experience);
+      to.morale = wAvg(to.morale, from.morale);
+      to.readiness = wAvg(to.readiness, from.readiness);
+
+      const takeFrac = transfer / Math.max(1, from.size);
+      const capTo = model.supplyCapacity * (to.size / Math.max(1, model.fullSize));
+      to.fuel = Math.min(capTo, Number((to.fuel + from.fuel * takeFrac).toFixed(2)));
+      to.ammo = Math.min(capTo, Number((to.ammo + from.ammo * takeFrac).toFixed(2)));
+      to.food = Math.min(capTo, Number((to.food + from.food * takeFrac).toFixed(2)));
+
+      from.size -= transfer;
+      from.fuel = Number((from.fuel * (1 - takeFrac)).toFixed(2));
+      from.ammo = Number((from.ammo * (1 - takeFrac)).toFixed(2));
+      from.food = Number((from.food * (1 - takeFrac)).toFixed(2));
+
+      if (from.size < model.step) {
+        if (from.size > 0) {
+          addToReserve(next, faction, model.id, Math.round(from.size * 0.5));
+        }
+        handleRemovedUnits(next, new Set([from.id]));
+      }
+      next.log.push(`Слияние отрядов ${model.name}: +${transfer} в отряд #${to.id}`);
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'ATTACH_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
+      const hq = next.units.find((h) => h.id === action.hqId && h.owner === faction && h.isHq);
+      if (!unit || !hq || unit.isHq || unit.carriedBy !== null) return state;
+
+      syncHqInvariants(next);
+      if (unit.hqId === hq.id) return state;
+      if (hq.attachedIds.length >= HQ_MAX_ATTACHED) {
+        next.log.push(`Штаб переполнен (${hq.attachedIds.length}/${HQ_MAX_ATTACHED})`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
+
+      unit.hqId = hq.id;
+      syncHqInvariants(next);
+      next.log.push(
+        `${getUnitModel(next, unit).name} привязан к штабу (${hq.attachedIds.length}/${HQ_MAX_ATTACHED})`
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'DETACH_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
+      if (!unit || unit.hqId === null) return state;
+      unit.hqId = null;
+      syncHqInvariants(next);
+      next.log.push(`${getUnitModel(next, unit).name} откреплён от штаба`);
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'EMBARK_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
+      const carrier = next.units.find((c) => c.id === action.carrierId && c.owner === faction);
+      if (
+        !unit ||
+        !carrier ||
+        unit.id === carrier.id ||
+        unit.carriedBy !== null ||
+        carrier.cargoUnitId !== null ||
+        (unit.type !== 'inf' && unit.type !== 'eng') ||
+        carrier.type !== 'mech' ||
+        unit.mv < 1 ||
+        carrier.mv < 1 ||
+        hexDistance(unit.x, unit.y, carrier.x, carrier.y) > 1
+      ) {
+        return state;
+      }
+      const carrierModel = getUnitModel(next, carrier);
+      if (unit.size > carrier.size * carrierModel.cargoPerVehicle) {
+        next.log.push('Отряд слишком велик для вместимости БМП');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      unit.carriedBy = carrier.id;
+      unit.hqId = null;
+      unit.entrenchment = 0;
+      unit.mv = Math.max(0, Number((unit.mv - 1).toFixed(2)));
+      unit.x = carrier.x;
+      unit.y = carrier.y;
+      carrier.cargoUnitId = unit.id;
+      carrier.mv = Math.max(0, Number((carrier.mv - 1).toFixed(2)));
+      syncHqInvariants(next);
+      next.log.push(
+        `${getUnitModel(next, unit).name} погружен в ${carrierModel.name}`
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'DISEMBARK_UNIT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
+      if (!unit || unit.carriedBy === null) return state;
+      const carrier = next.units.find((c) => c.id === unit.carriedBy && c.owner === faction);
+      if (!carrier) return state;
+      if (unit.mv < 1 && carrier.mv < 1) return state;
+
+      const tile = next.tiles[action.y * next.width + action.x];
+      if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) return state;
+      if (hexDistance(carrier.x, carrier.y, action.x, action.y) !== 1) return state;
+      const occupied = next.units.some(
+        (u) => u.carriedBy === null && u.x === action.x && u.y === action.y
+      );
+      if (occupied) return state;
+
+      unit.carriedBy = null;
+      carrier.cargoUnitId = null;
       unit.x = action.x;
       unit.y = action.y;
-      unit.mv = action.remainingMv;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (tile.owner !== unit.owner) {
-        for (const b of tile.buildings) b.demolishPending = false;
+      unit.mv = Math.max(0, Number((unit.mv - 1).toFixed(2)));
+      if (carrier.mv >= 1) {
+        carrier.mv = Math.max(0, Number((carrier.mv - 1).toFixed(2)));
       }
-      tile.owner = unit.owner;
+      unit.readiness = Math.max(1, Number((unit.readiness - READINESS_CFG.disembarkPenalty).toFixed(1)));
+      unit.disembarkedThisTurn = true;
+      unit.entrenchment = 0;
+
+      reclaimTerritory(next);
       const city = next.cities.find((c) => c.x === action.x && c.y === action.y);
-      if (city && city.owner !== unit.owner && unit.type !== 'art' && unit.type !== 'atomic') {
+      if (
+        getUnitHeadcount(next, unit) > 300 &&
+        tile.owner === unit.owner &&
+        city &&
+        city.owner !== unit.owner &&
+        unit.type !== 'art' &&
+        unit.type !== 'atomic'
+      ) {
         city.owner = unit.owner;
         city.pendingDemolishes = {};
         city.pop = Math.max(500, Math.round(city.pop * 0.85));
         tile.road = Math.max(1, tile.road) as RoadTier;
         next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
       }
-      reclaimTerritory(next);
-      const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
-      if (alive.length === 1) next.winner = alive[0];
+      next.log.push(`${getUnitModel(next, unit).name} высадился на (${action.x}, ${action.y})`);
       next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'MOVE_UNIT': {
+      const next = structuredClone(state);
+      const unit = next.units.find((u) => u.id === action.unitId);
+      if (!unit || unit.owner !== next.currentFaction || unit.carriedBy !== null) return state;
+      const model = getUnitModel(next, unit);
+      if (model.fuelPerMove > 0 && unit.fuel <= 0.01) return state;
+      moveUnitStepToTile(next, unit, action.x, action.y, action.remainingMv);
       return next;
     }
     case 'ATTACK_UNIT': {
       const next = structuredClone(state);
       const atk = next.units.find((u) => u.id === action.attackerId);
       const def = next.units.find((u) => u.id === action.defenderId);
-      if (!atk || !def || atk.owner !== next.currentFaction || atk.attacked) return state;
-      const atkSup = computeFactionLogistics(next, atk.owner).hexes[hexKey(atk.x, atk.y)]?.inSupply ?? false;
-      const defSup = computeFactionLogistics(next, def.owner).hexes[hexKey(def.x, def.y)]?.inSupply ?? false;
-      const defTile = next.tiles[def.y * next.width + def.x];
-      const defCity = next.cities.some((c) => c.x === def.x && c.y === def.y);
-      const outpostBonus = defTile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)
-        ? 1.25
-        : 1;
+      if (
+        !atk ||
+        !def ||
+        atk.owner !== next.currentFaction ||
+        atk.carriedBy !== null ||
+        def.carriedBy !== null ||
+        atk.mv <= 0.001 ||
+        atk.ammo <= 0.01 ||
+        atk.readiness < 15
+      ) {
+        return state;
+      }
+      const atkModel = getUnitModel(next, atk);
+      if (hexDistance(atk.x, atk.y, def.x, def.y) > atkModel.range) return state;
+      const detMap = computeDetection(next, atk.owner);
+      if ((detMap.get(def.id)?.level ?? 0) < 1) return state;
 
-      const A = UNIT_DEFS[atk.type].atk * (atk.hp / 10) * (atkSup ? 1 : 0.55);
-      const F =
-        UNIT_DEFS[def.type].def *
-        (def.hp / 10) *
-        TERRAIN_DEFENSE[defTile.terrain] *
-        (defCity ? 1.3 : 1) *
-        outpostBonus *
-        (defSup ? 1 : 0.55);
-
-      const dmgToDef = Math.max(1, Math.round((10 * A) / (A + F)));
-      const dmgToAtk =
-        hexDistance(atk.x, atk.y, def.x, def.y) <= UNIT_DEFS[def.type].range
-          ? Math.round((6 * F) / (A + F))
-          : 0;
-
-      def.hp -= dmgToDef;
-      atk.hp -= dmgToAtk;
-      atk.mv = 0;
-      atk.attacked = true;
-
-      next.log.push(
-        `${UNIT_DEFS[atk.type].name} → ${UNIT_DEFS[def.type].name}: урон −${dmgToDef} / ответ −${dmgToAtk}`
-      );
-      next.units = next.units.filter((u) => u.hp > 0);
-      next.log = next.log.slice(-10);
+      applyResolvedBattle(next, atk.id, def.id, false);
+      reclaimTerritory(next);
       return next;
+    }
+    case 'GROUP_MOVE': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const uniqueIds = Array.from(new Set(action.unitIds));
+      const candidates = uniqueIds
+        .map((id) => next.units.find((u) => u.id === id))
+        .filter((u): u is Unit => {
+          if (!u || u.owner !== faction || u.carriedBy !== null || u.mv <= 0) return false;
+          const m = getUnitModel(next, u);
+          return m.fuelPerMove <= 0 || u.fuel > 0.01;
+        })
+        .sort(
+          (a, b) =>
+            hexDistance(a.x, a.y, action.x, action.y) - hexDistance(b.x, b.y, action.x, action.y)
+        );
+      if (candidates.length === 0) return state;
+
+      const detMap = computeDetection(next, faction);
+      const targetKey = hexKey(action.x, action.y);
+      let movedAny = false;
+
+      for (const orig of candidates) {
+        const unit = next.units.find((u) => u.id === orig.id);
+        if (!unit || unit.carriedBy !== null || unit.mv <= 0) continue;
+        const reach = computeUnitReach(next, unit, detMap);
+        if (reach.size === 0) continue;
+
+        let chosen: [number, number, number] | null = null;
+        if (reach.has(targetKey)) {
+          chosen = [action.x, action.y, reach.get(targetKey)!];
+        } else {
+          const curDist = hexDistance(unit.x, unit.y, action.x, action.y);
+          let bestDist = curDist;
+          let bestRem = -1;
+          for (const [k, rem] of reach.entries()) {
+            const [rx, ry] = k.split(',').map(Number);
+            const d = hexDistance(rx, ry, action.x, action.y);
+            if (d < bestDist || (d === bestDist && d < curDist && rem > bestRem)) {
+              bestDist = d;
+              bestRem = rem;
+              chosen = [rx, ry, rem];
+            }
+          }
+        }
+        if (chosen) {
+          moveUnitStepToTile(next, unit, chosen[0], chosen[1], chosen[2]);
+          movedAny = true;
+        }
+      }
+      return movedAny ? next : state;
+    }
+    case 'GROUP_ATTACK': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const def = next.units.find((u) => u.id === action.defenderId && u.carriedBy === null);
+      if (!def || def.owner === faction) return state;
+      const detMap = computeDetection(next, faction);
+      if ((detMap.get(def.id)?.level ?? 0) < 1) return state;
+
+      const uniqueIds = Array.from(new Set(action.unitIds));
+      let attackedAny = false;
+      for (const atkId of uniqueIds) {
+        const liveDef = next.units.find((u) => u.id === action.defenderId && u.carriedBy === null);
+        if (!liveDef) break;
+        const atk = next.units.find((u) => u.id === atkId);
+        if (
+          !atk ||
+          atk.owner !== faction ||
+          atk.carriedBy !== null ||
+          atk.mv <= 0.001 ||
+          atk.ammo <= 0.01 ||
+          atk.readiness < 15
+        ) {
+          continue;
+        }
+        const atkModel = getUnitModel(next, atk);
+        if (hexDistance(atk.x, atk.y, liveDef.x, liveDef.y) > atkModel.range) continue;
+        applyResolvedBattle(next, atk.id, liveDef.id, false);
+        attackedAny = true;
+      }
+      if (!attackedAny) return state;
+      reclaimTerritory(next);
+      return next;
+    }
+    case 'CLEAR_BATTLE_REPORT': {
+      return { ...state, lastBattleReport: null };
     }
     case 'UPDATE_REGION_POLICY': {
       const next = structuredClone(state);
@@ -1735,59 +3034,48 @@ export function gameReducer(
     case 'END_TURN': {
       const next = structuredClone(state);
       const finishedFaction = next.currentFaction;
-      const supLogi = computeFactionLogistics(next, finishedFaction);
-      for (const u of next.units) {
-        if (u.owner === finishedFaction && !supLogi.hexes[hexKey(u.x, u.y)]?.inSupply) {
-          u.hp = Math.max(1, u.hp - 1);
+      finalizeFinishedFactionTurn(next, finishedFaction);
+
+      const advanceFactionAndRaiders = () => {
+        const turnBefore = next.turn;
+        let guard = 0;
+        do {
+          next.currentFaction = (next.currentFaction + 1) % next.players.length;
+          if (next.currentFaction === 0) next.turn++;
+          guard++;
+        } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
+
+        if (next.turn > turnBefore && next.winner === null) {
+          runRaidersTurn(next, {
+            computeReach: computeUnitReach,
+            moveUnit: moveUnitStepToTile,
+            resolveAttack: (s, atkId, defId) => {
+              applyResolvedBattle(s, atkId, defId, false);
+            },
+          });
+          maybeSpawnWildRaider(next);
         }
-      }
+      };
 
-      let guard = 0;
-      do {
-        next.currentFaction = (next.currentFaction + 1) % next.players.length;
-        if (next.currentFaction === 0) next.turn++;
-        guard++;
-      } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
-
+      advanceFactionAndRaiders();
       const active = next.currentFaction;
-      advanceConstructionTurn(next, active);
-      applyEconomyTurn(next, active);
-      for (const u of next.units) {
-        if (u.owner === active) {
-          u.mv = UNIT_DEFS[u.type].mv;
-          u.attacked = false;
-          if (next.cities.some((c) => c.x === u.x && c.y === u.y && c.owner === active)) {
-            u.hp = Math.min(10, u.hp + 2);
-          }
-        }
-      }
+      beginActiveFactionTurn(next, active);
 
       if (!godMode && next.players[active]?.isAI && next.winner === null) {
         let safety = 0;
         while (next.players[next.currentFaction]?.isAI && next.winner === null && safety++ < 6) {
-          runBasicAI(next, next.currentFaction);
-          let g2 = 0;
-          do {
-            next.currentFaction = (next.currentFaction + 1) % next.players.length;
-            if (next.currentFaction === 0) next.turn++;
-            g2++;
-          } while (!isFactionAlive(next, next.currentFaction) && g2 < 10);
-
+          const aiFaction = next.currentFaction;
+          runBasicAI(next, aiFaction);
+          finalizeFinishedFactionTurn(next, aiFaction);
+          advanceFactionAndRaiders();
           const cur = next.currentFaction;
-          advanceConstructionTurn(next, cur);
-          applyEconomyTurn(next, cur);
-          for (const u of next.units) {
-            if (u.owner === cur) {
-              u.mv = UNIT_DEFS[u.type].mv;
-              u.attacked = false;
-              if (next.cities.some((c) => c.x === u.x && c.y === u.y && c.owner === cur)) {
-                u.hp = Math.min(10, u.hp + 2);
-              }
-            }
-          }
+          beginActiveFactionTurn(next, cur);
         }
       }
 
+      const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
+      if (alive.length === 1) next.winner = alive[0];
+      next.log = next.log.slice(-10);
       return next;
     }
     default:

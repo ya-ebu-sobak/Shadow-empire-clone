@@ -24,20 +24,45 @@ import {
   DIFFICULTY_LABELS,
   FACTION_NAMES,
   HEX_BUILDING_DEFS,
+  HQ_LIMIT,
+  HQ_MAX_ATTACHED,
+  HQ_SURCHARGE,
   INCOME_TAX_STEPS,
   MAX_HEX_LEVEL,
-  MIN_CITY_POP_RECRUIT,
   PUBLIC_WAGE_STEPS,
+  RAIDER_FACTION,
   RAW_RESOURCE_META,
   ROAD_META,
   SALES_TAX_STEPS,
+  STAGES_AT_FULL_AP,
   SUBSIDY_PER_TURN_STEPS,
   TERRAIN_FERTILITY,
+  TERRAIN_MOVE_COST,
   TERRAIN_NAMES,
+  UNIT_CHASSIS_LIST,
   UNIT_DEFS,
+  addResourceCosts,
   getCityBuildingDemolishRefund,
   getCityBuildingRate,
+  getFactionName,
 } from '../game/constants';
+import {
+  computeDetection,
+  deterministicUnitHash,
+  getEntrenchCap,
+  getUnitCmdEff,
+  isUnitExposed,
+} from '../game/combat';
+import {
+  getAllFactionModels,
+  getLatestFactionModels,
+  getModelStepsCost,
+  getPopulationForSize,
+  getRefitCost,
+  getUnitMaxAp,
+  getUnitModel,
+  roundToStep,
+} from '../game/design';
 import {
   formatPop,
   getActiveCityBuildings,
@@ -56,12 +81,19 @@ import {
 } from '../game/economy';
 import {
   getNeighbors,
+  hexDistance,
   hexKey,
   tileHasRiver,
   tileHasSeaNeighbor,
 } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
+import {
+  getRaiderResupplyTurnsLeft,
+  getRaiderSupplyCap,
+  getRaiderSupplyFrac,
+} from '../game/raiders';
 import { validateBuildOnHex, validateBuildRoad } from '../game/reducer';
+import { getReserveAmount } from '../game/reserves';
 import type {
   BuildMaterial,
   CityBuildingType,
@@ -72,7 +104,6 @@ import type {
   LogisticsSnapshot,
   RawResourceType,
   RoadTier,
-  UnitType,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
 import { HexBuildingCard } from './HexBuildingCard';
@@ -80,7 +111,7 @@ import { HexBuildingCard } from './HexBuildingCard';
 interface HexInspectorProps {
   state: GameState;
   selectedHex: [number, number] | null;
-  selectedUnitId: number | null;
+  selectedUnitIds: number[];
   viewerFaction: number;
   canAct: boolean;
   logistics: LogisticsSnapshot;
@@ -88,6 +119,7 @@ interface HexInspectorProps {
   visible: Set<string>;
   buildMaterial: BuildMaterial;
   onChangeBuildMaterial: (m: BuildMaterial) => void;
+  onSelectUnits?: (unitIds: number[], focusHex?: [number, number]) => void;
   onDispatch: (action: GameAction) => void;
   onStartRoadDrag?: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
 }
@@ -102,6 +134,7 @@ const INFRA_BUILD_LIST: HexBuildingType[] = [
   'nuclear_plant',
   'solar_panel',
   'steel_mill',
+  'ammo_plant',
   'refinery',
   'biofuel_plant',
   'outpost',
@@ -126,7 +159,7 @@ function statBarColor(val: number): string {
 export const HexInspector: React.FC<HexInspectorProps> = ({
   state,
   selectedHex,
-  selectedUnitId,
+  selectedUnitIds,
   viewerFaction,
   canAct,
   logistics,
@@ -134,18 +167,25 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   visible,
   buildMaterial,
   onChangeBuildMaterial,
+  onSelectUnits,
   onDispatch,
   onStartRoadDrag,
 }) => {
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
+  const [recruitAsHq, setRecruitAsHq] = useState(false);
+
+  const selectedUnitsList = state.units.filter(
+    (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
+  );
+
   if (!selectedHex) {
     return (
       <aside className="w-[352px] lg:w-[376px] shrink-0 bg-[#182028] border-l border-[#2A3441] flex flex-col h-full overflow-y-auto">
         <div className="p-4 border-b border-[#2A3441]">
           <h2 className="text-sm font-semibold text-[#E6EDF3]">Тактический инспектор</h2>
           <p className="text-xs text-[#8B98A8] mt-1 leading-relaxed">
-            ЛКМ — выбор гекса, города, деревни или отряда. ПКМ по карте — движение/атака либо меню застройки.
+            ЛКМ (или рамка / Shift+ЛКМ) — выбор гекса или нескольких отрядов. ПКМ — движение/атака, меню застройки или перетягивание карты (когда отряды не выбраны).
           </p>
         </div>
 
@@ -189,12 +229,31 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const regionCity = tile.regionCityId
     ? state.cities.find((c) => c.id === tile.regionCityId) ?? null
     : null;
+  const detMap = computeDetection(state, viewerFaction);
   const unitOnTile = state.units.find(
-    (u) => u.x === hx && u.y === hy && (u.owner === viewerFaction || isVisible)
+    (u) =>
+      u.carriedBy === null &&
+      u.x === hx &&
+      u.y === hy &&
+      (u.owner === viewerFaction || (detMap.get(u.id)?.level ?? 0) >= 1)
   );
-  const activeUnit = selectedUnitId
-    ? state.units.find((u) => u.id === selectedUnitId)
-    : unitOnTile;
+  const activeUnit =
+    (selectedUnitIds.length > 0
+      ? state.units.find(
+          (u) =>
+            selectedUnitIds.includes(u.id) &&
+            u.carriedBy === null &&
+            u.x === hx &&
+            u.y === hy &&
+            (u.owner === viewerFaction || (detMap.get(u.id)?.level ?? 0) >= 1)
+        ) ??
+        state.units.find(
+          (u) =>
+            u.id === selectedUnitIds[0] &&
+            u.carriedBy === null &&
+            (u.owner === viewerFaction || (detMap.get(u.id)?.level ?? 0) >= 1)
+        )
+      : undefined) ?? unitOnTile;
 
   const logi = logistics.hexes[k];
   const stockpile = state.stockpiles[state.currentFaction];
@@ -276,6 +335,49 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
   return (
     <aside className="w-[352px] lg:w-[376px] shrink-0 bg-[#182028] border-l border-[#2A3441] flex flex-col h-full overflow-y-auto">
+      {selectedUnitsList.length > 1 && (
+        <div className="p-3.5 border-b border-[#2A3441] bg-[#16202A] space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-[#38BDF8]">
+              Выбрано отрядов: {selectedUnitsList.length}
+            </span>
+            {onSelectUnits && (
+              <button
+                type="button"
+                onClick={() => onSelectUnits([])}
+                className="text-[11px] text-[#8B98A8] hover:text-[#E6EDF3]"
+              >
+                Снять выбор
+              </button>
+            )}
+          </div>
+          <div className="text-[10.5px] text-[#8B98A8]">
+            ПКМ по гексу или врагу — общий приказ группе. Shift+ЛКМ — добавить/убрать отряд.
+          </div>
+          <div className="space-y-1 max-h-36 overflow-y-auto">
+            {selectedUnitsList.map((su) => {
+              const sm = getUnitModel(state, su);
+              return (
+                <button
+                  key={su.id}
+                  type="button"
+                  onClick={() => onSelectUnits?.([su.id], [su.x, su.y])}
+                  className="w-full px-2 py-1 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#38BDF8] flex items-center justify-between gap-2 text-[11px] text-left"
+                >
+                  <span className="text-[#E6EDF3] truncate">
+                    {su.isHq ? '★ ' : ''}
+                    {sm.name} #{su.id}
+                  </span>
+                  <span className="font-mono-tabular text-[#8B98A8] shrink-0">
+                    {su.size}/{sm.fullSize} · ОД {su.mv.toFixed(1)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Hex Header */}
       <div className="p-4 border-b border-[#2A3441]">
         <div className="flex items-center justify-between gap-2">
@@ -383,97 +485,639 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Unit Block */}
-          {activeUnit && activeUnit.x === hx && activeUnit.y === hy && (
-            <div className="p-4 border-b border-[#2A3441] space-y-2.5 bg-[#1B242E]">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#E6EDF3]">
-                  Отряд: {UNIT_DEFS[activeUnit.type].name}
-                </span>
-                <span className="font-mono-tabular text-xs text-[#E6EDF3]">
-                  HP {activeUnit.hp}/10 · Ход {activeUnit.mv}
-                </span>
-              </div>
-              <div className="text-xs text-[#8B98A8] flex items-center justify-between">
-                <span>
-                  Атака {UNIT_DEFS[activeUnit.type].atk} · Защ {UNIT_DEFS[activeUnit.type].def} · Дальн{' '}
-                  {UNIT_DEFS[activeUnit.type].range}
-                </span>
-                <span
-                  className={
-                    logistics.hexes[k]?.inSupply ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                  }
-                >
-                  {logistics.hexes[k]?.inSupply ? 'Снабжение OK' : 'Нет снабжения'}
-                </span>
-              </div>
+          {activeUnit && activeUnit.x === hx && activeUnit.y === hy && (() => {
+            const detInfo = detMap.get(activeUnit.id);
+            const isMaskedIntel =
+              activeUnit.owner !== viewerFaction && (detInfo?.level ?? 0) === 1;
+            const model = getUnitModel(state, activeUnit);
 
-              {canAct && activeUnit.owner === state.currentFaction && activeUnit.type === 'eng' && (
-                <div className="pt-1 space-y-1.5">
-                  <div className="text-[11px] text-[#8B98A8]">Инженерная прокладка дороги:</div>
-                  {renderMaterialSelector(true)}
-                  <div className="grid grid-cols-1 gap-1.5">
-                    {([1, 2, 3] as RoadTier[]).map((tier) => {
-                      const check = validateBuildRoad(
-                        state,
-                        tile,
-                        tier,
-                        activeUnit.owner,
-                        true,
-                        buildMaterial
+            if (isMaskedIntel) {
+              const h = deterministicUnitHash(activeUnit.id, state.turn, viewerFaction);
+              const lo = roundToStep(
+                activeUnit.size * (0.65 + h * 0.15),
+                model.step,
+                model.step,
+                model.fullSize
+              );
+              const hi = roundToStep(
+                Math.max(lo + model.step, activeUnit.size * (1.15 + h * 0.2)),
+                model.step,
+                model.step,
+                model.fullSize
+              );
+              return (
+                <div className="p-4 border-b border-[#2A3441] space-y-2 bg-[#1B242E]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#E6EDF3]">
+                      Контакт [?]: {UNIT_DEFS[activeUnit.type].name}
+                    </span>
+                    <span className="font-mono-tabular text-xs text-[#F59E0B]">
+                      ~{lo}–{hi}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#8B98A8]">
+                    Принадлежность: {getFactionName(activeUnit.owner)}
+                  </div>
+                  <div className="text-[11px] text-[#8B98A8] leading-relaxed">
+                    Частичная разведка ({detInfo?.reconScore ?? 0} / маскир. {detInfo?.conceal ?? 1}). Подведите разведчиков или штаб ближе для раскрытия точной численности и модели.
+                  </div>
+                </div>
+              );
+            }
+
+            const isRaider = activeUnit.owner === RAIDER_FACTION;
+            const maxAp = getUnitMaxAp(activeUnit, model);
+            const stageCost = maxAp / STAGES_AT_FULL_AP;
+            const estStages = activeUnit.mv > 0.01 ? Math.ceil(activeUnit.mv / stageCost) : 0;
+            const entrenchCap = getEntrenchCap(tile, model);
+            const cmdEff = getUnitCmdEff(state, activeUnit);
+            const inSupply = isRaider
+              ? activeUnit.food > 0.01 && (model.fuelPerMove <= 0 || activeUnit.fuel > 0.01)
+              : (logistics.hexes[k]?.inSupply ?? false);
+            const exposed = isUnitExposed(state, activeUnit, inSupply);
+            const supCap = isRaider
+              ? getRaiderSupplyCap(model, activeUnit)
+              : Number(
+                  (model.supplyCapacity * (activeUnit.size / Math.max(1, model.fullSize))).toFixed(1)
+                );
+            const raiderSupplyPct = isRaider
+              ? Math.round(getRaiderSupplyFrac(model, activeUnit) * 100)
+              : 0;
+            const raiderTurnsLeft =
+              isRaider && activeUnit.raiderResupplying
+                ? getRaiderResupplyTurnsLeft(model, activeUnit)
+                : 0;
+            const stepsNow = Math.round(activeUnit.size / Math.max(1, model.step));
+            const stepsFull = Math.round(model.fullSize / Math.max(1, model.step));
+
+            const isOwnActive = canAct && activeUnit.owner === state.currentFaction;
+            const linkedHq =
+              activeUnit.hqId !== null
+                ? state.units.find((h) => h.id === activeUnit.hqId && h.isHq) ?? null
+                : null;
+            const attachedSubs = activeUnit.isHq
+              ? state.units.filter((u) => activeUnit.attachedIds.includes(u.id))
+              : [];
+            const availableHqs =
+              isOwnActive && !activeUnit.isHq
+                ? state.units.filter(
+                    (h) =>
+                      h.isHq &&
+                      h.owner === activeUnit.owner &&
+                      h.carriedBy === null &&
+                      h.id !== activeUnit.hqId &&
+                      h.attachedIds.length < HQ_MAX_ATTACHED
+                  )
+                : [];
+
+            const adjacentCarriers =
+              isOwnActive && (activeUnit.type === 'inf' || activeUnit.type === 'eng') && activeUnit.mv >= 1
+                ? state.units.filter((c) => {
+                    if (
+                      c.owner !== activeUnit.owner ||
+                      c.type !== 'mech' ||
+                      c.cargoUnitId !== null ||
+                      c.carriedBy !== null ||
+                      c.mv < 1
+                    ) {
+                      return false;
+                    }
+                    const cm = getUnitModel(state, c);
+                    return (
+                      hexDistance(activeUnit.x, activeUnit.y, c.x, c.y) <= 1 &&
+                      c.size * cm.cargoPerVehicle >= activeUnit.size
+                    );
+                  })
+                : [];
+
+            const passengerUnit =
+              activeUnit.cargoUnitId !== null
+                ? state.units.find((u) => u.id === activeUnit.cargoUnitId) ?? null
+                : null;
+            const passengerModel = passengerUnit ? getUnitModel(state, passengerUnit) : null;
+            const disembarkSpots =
+              isOwnActive && passengerUnit && (passengerUnit.mv >= 1 || activeUnit.mv >= 1)
+                ? getNeighbors(activeUnit.x, activeUnit.y, state.width, state.height).filter(
+                    ([nx, ny]) => {
+                      const t = state.tiles[ny * state.width + nx];
+                      if (!t || TERRAIN_MOVE_COST[t.terrain] > 9) return false;
+                      return !state.units.some(
+                        (u) => u.carriedBy === null && u.x === nx && u.y === ny
                       );
-                      const resolvedRoad = resolveRoadMaterial(
-                        stockpile,
-                        tier,
-                        buildMaterial,
-                        privStock,
-                        autoProcure
-                      );
+                    }
+                  )
+                : [];
+
+            const mergeTargets =
+              isOwnActive && !activeUnit.isHq && activeUnit.cargoUnitId === null
+                ? state.units.filter((t) => {
+                    if (
+                      t.id === activeUnit.id ||
+                      t.owner !== activeUnit.owner ||
+                      t.carriedBy !== null ||
+                      t.modelId !== activeUnit.modelId ||
+                      hexDistance(activeUnit.x, activeUnit.y, t.x, t.y) > 1
+                    ) {
+                      return false;
+                    }
+                    return t.size < model.fullSize;
+                  })
+                : [];
+
+            const inOwnCity = state.cities.some(
+              (c) => c.x === activeUnit.x && c.y === activeUnit.y && c.owner === activeUnit.owner
+            );
+            const refitCandidates =
+              isOwnActive && inOwnCity && !activeUnit.attacked
+                ? getAllFactionModels(state, activeUnit.owner).filter(
+                    (m) => m.chassis === activeUnit.type && m.id !== activeUnit.modelId
+                  )
+                : [];
+
+            return (
+              <div className="p-4 border-b border-[#2A3441] space-y-2.5 bg-[#1B242E]">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#E6EDF3] truncate">
+                      {activeUnit.isHq ? '★ Штаб · ' : ''}
+                      {model.name}{' '}
+                      <span className="font-mono-tabular text-[10.5px] text-[#8B98A8] font-normal">
+                        Mk.{model.designVersion}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] font-mono-tabular text-[#8B98A8] mt-0.5">
+                      Состав: <span className="text-[#E6EDF3] font-semibold">{activeUnit.size}/{model.fullSize}</span> ({stepsNow}/{stepsFull} ш.)
+                      {activeUnit.owner !== viewerFaction && (
+                        <span className={isRaider ? ' text-[#F43F5E]' : ' text-[#8B98A8]'}>
+                          {' · '}
+                          {getFactionName(activeUnit.owner)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-right font-mono-tabular shrink-0">
+                    <div className="text-xs font-semibold text-[#E6EDF3]">
+                      ОД {activeUnit.mv.toFixed(1)}/{maxAp}
+                    </div>
+                    <div className="text-[10px] text-[#64748B]">
+                      {estStages} ст. ({stageCost.toFixed(1)}/ст.)
+                    </div>
+                  </div>
+                </div>
+
+                {/* Morale / Readiness / Experience / Entrenchment */}
+                <div className="grid grid-cols-4 gap-1.5 text-[10.5px] font-mono-tabular">
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                    <div className="text-[#64748B] text-[9.5px]">Мораль</div>
+                    <div className={activeUnit.morale < 40 ? 'text-[#EF4444] font-semibold' : 'text-[#22C55E] font-semibold'}>
+                      {Math.round(activeUnit.morale)}%
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                    <div className="text-[#64748B] text-[9.5px]">Боегот.</div>
+                    <div className={activeUnit.readiness < 15 ? 'text-[#EF4444] font-semibold' : 'text-[#E6EDF3] font-semibold'}>
+                      {Math.round(activeUnit.readiness)}%
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                    <div className="text-[#64748B] text-[9.5px]">Опыт</div>
+                    <div className="text-[#E08A3C] font-semibold">
+                      {Math.round(activeUnit.experience)}
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                    <div className="text-[#64748B] text-[9.5px]">Окопы</div>
+                    <div className="text-[#E6EDF3] font-semibold">
+                      {activeUnit.entrenchment}/{entrenchCap}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Combat stats & Supply buffers */}
+                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1 text-[10.5px] font-mono-tabular">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#8B98A8]">
+                      Атк {model.softAtk}/{model.hardAtk} · Прб {model.penetration} · Брн {model.armor > 0 ? model.armor : `${Math.round(model.softArmor * 100)}%`}
+                    </span>
+                    <span className="text-[#CBD5E1]">
+                      Дл {model.range} · Рзв {model.recon}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1 border-t border-[#2A3441]/60">
+                    <span className="text-[#CBD5E1]">
+                      Еда {activeUnit.food.toFixed(1)} · БП {activeUnit.ammo.toFixed(1)}
+                      {model.fuelPerMove > 0 ? ` · Топл ${activeUnit.fuel.toFixed(1)}` : ''} /{supCap}
+                    </span>
+                    {isRaider ? (
+                      <span
+                        className={
+                          activeUnit.raiderResupplying
+                            ? 'text-[#F59E0B]'
+                            : inSupply
+                              ? 'text-[#22C55E]'
+                              : 'text-[#EF4444]'
+                        }
+                      >
+                        {activeUnit.raiderResupplying
+                          ? `Пополнение (~${raiderTurnsLeft} х.)`
+                          : inSupply
+                            ? `Снабж. ${raiderSupplyPct}%`
+                            : 'Вне снабж.'}
+                      </span>
+                    ) : (
+                      <span className={inSupply ? 'text-[#22C55E]' : 'text-[#EF4444]'}>
+                        {inSupply ? 'Снабж. OK' : 'Вне снабж.'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Status Alerts */}
+                {(activeUnit.morale < 40 || activeUnit.readiness < 15 || activeUnit.breakthrough === 2 || exposed) && (
+                  <div className="space-y-1 text-[10.5px]">
+                    {activeUnit.morale < 40 && (
+                      <div className="text-[#F59E0B] flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Отряд подавлен (мораль &lt; 40%): штраф прорыва</span>
+                      </div>
+                    )}
+                    {activeUnit.readiness < 15 && (
+                      <div className="text-[#EF4444] flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Боеготовность &lt; 15%: не может атаковать</span>
+                      </div>
+                    )}
+                    {activeUnit.breakthrough === 2 && (
+                      <div className="text-[#22C55E]">Развитие прорыва (+2 ОД получено в бою)</div>
+                    )}
+                    {exposed && (
+                      <div className="text-[#EF4444] flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Уязвим к ПТ (броня в прорыве без пехоты/снабжения: ×1.5 урон)</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Command & HQ Block / Raider Supply Status */}
+                {isRaider ? (
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#8B98A8]">Режим отряда:</span>
+                      <span
+                        className={`font-semibold ${
+                          activeUnit.raiderResupplying ? 'text-[#F59E0B]' : 'text-[#F43F5E]'
+                        }`}
+                      >
+                        {activeUnit.raiderResupplying
+                          ? `Стоянка · пополнение (~${raiderTurnsLeft} х.)`
+                          : `В походе (${raiderSupplyPct}% запаса)`}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#64748B]">
+                      Тратит припасы при перемещении и пополняет их, оставаясь в гексе без движения.
+                    </div>
+                  </div>
+                ) : (
+                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#8B98A8]">
+                      Управление:{' '}
+                      <span className={`font-mono-tabular font-semibold ${cmdEff >= 0.85 ? 'text-[#22C55E]' : cmdEff >= 0.75 ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`}>
+                        {Math.round(cmdEff * 100)}%
+                      </span>
+                    </span>
+                    {!activeUnit.isHq && (
+                      <span className="text-[10.5px] text-[#64748B]">
+                        {linkedHq
+                          ? `Штаб #${linkedHq.id} (${hexDistance(activeUnit.x, activeUnit.y, linkedHq.x, linkedHq.y)} г.)`
+                          : 'Без штаба'}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeUnit.isHq && (
+                    <div className="space-y-1 pt-1 border-t border-[#2A3441]/60">
+                      <div className="text-[10.5px] text-[#8B98A8] flex justify-between">
+                        <span>Приписанные отряды:</span>
+                        <span className="font-mono-tabular text-[#FACC15]">
+                          {attachedSubs.length}/{HQ_MAX_ATTACHED}
+                        </span>
+                      </div>
+                      {attachedSubs.length === 0 ? (
+                        <div className="text-[10px] text-[#64748B]">
+                          Выберите отряд и нажмите «В штаб» (или перетяните Alt+ЛКМ на штаб) для привязки.
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          {attachedSubs.map((sub) => {
+                            const sm = getUnitModel(state, sub);
+                            const dist = hexDistance(activeUnit.x, activeUnit.y, sub.x, sub.y);
+                            const se = Math.round(getUnitCmdEff(state, sub) * 100);
+                            return (
+                              <div key={sub.id} className="flex items-center justify-between gap-2 text-[10.5px]">
+                                <span className="text-[#E6EDF3] truncate">
+                                  {sm.name} ({dist} г. · {se}%)
+                                </span>
+                                {isOwnActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onDispatch({ type: 'DETACH_UNIT', unitId: sub.id })}
+                                    className="px-1.5 py-0.5 rounded border border-[#2A3441] text-[#F87171] hover:border-[#EF4444] shrink-0"
+                                  >
+                                    Откреп.
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {isOwnActive && !activeUnit.isHq && (
+                    <div className="space-y-1 pt-1 border-t border-[#2A3441]/60">
+                      {linkedHq && (
+                        <button
+                          type="button"
+                          onClick={() => onDispatch({ type: 'DETACH_UNIT', unitId: activeUnit.id })}
+                          className="w-full py-1 px-2 rounded border border-[#2A3441] bg-[#182028] hover:border-[#EF4444] text-[10.5px] text-[#F87171]"
+                        >
+                          Открепиться от штаба #{linkedHq.id}
+                        </button>
+                      )}
+                      {availableHqs.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {availableHqs.map((hq) => (
+                            <button
+                              key={hq.id}
+                              type="button"
+                              onClick={() =>
+                                onDispatch({ type: 'ATTACH_UNIT', unitId: activeUnit.id, hqId: hq.id })
+                              }
+                              className="px-2 py-1 rounded border border-[#2A3441] bg-[#182028] hover:border-[#FACC15] text-[10.5px] text-[#E6EDF3]"
+                            >
+                              В штаб #{hq.id} ({hexDistance(activeUnit.x, activeUnit.y, hq.x, hq.y)} г. · {hq.attachedIds.length}/{HQ_MAX_ATTACHED})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                )}
+
+                {/* Mech Cargo / Embark / Disembark */}
+                {passengerUnit && passengerModel && (
+                  <div className="bg-[#141A21] border border-[#38BDF8]/40 rounded px-2.5 py-2 space-y-1.5 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#38BDF8] font-medium">
+                        Десант на борту: {passengerModel.name}
+                      </span>
+                      <span className="font-mono-tabular text-[#E6EDF3]">
+                        {passengerUnit.size} чел.
+                      </span>
+                    </div>
+                    {disembarkSpots.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {disembarkSpots.map(([nx, ny]) => (
+                          <button
+                            key={`${nx},${ny}`}
+                            type="button"
+                            onClick={() =>
+                              onDispatch({
+                                type: 'DISEMBARK_UNIT',
+                                unitId: passengerUnit.id,
+                                x: nx,
+                                y: ny,
+                              })
+                            }
+                            className="px-2 py-0.5 rounded border border-[#2A3441] bg-[#182028] hover:border-[#38BDF8] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
+                          >
+                            Высадить [{nx},{ny}]
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {adjacentCarriers.length > 0 && (
+                  <div className="space-y-1">
+                    {adjacentCarriers.map((car) => {
+                      const cm = getUnitModel(state, car);
                       return (
                         <button
-                          key={tier}
+                          key={car.id}
                           type="button"
-                          disabled={!check.ok || activeUnit.mv < 1}
                           onClick={() =>
                             onDispatch({
-                              type: 'ENGINEER_ROAD',
+                              type: 'EMBARK_UNIT',
                               unitId: activeUnit.id,
-                              tier,
-                              material: resolvedRoad.material,
+                              carrierId: car.id,
                             })
                           }
-                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
+                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#38BDF8] text-[11px] text-[#38BDF8] text-left"
                         >
-                          <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                            <span className="text-[11px] font-medium text-[#E6EDF3] truncate">
-                              {ROAD_META[tier].name}
-                              {resolvedRoad.autoSwitched && (
-                                <span className="text-[#F59E0B] font-mono-tabular font-normal">
-                                  {' '}
-                                  [{resolvedRoad.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                                </span>
-                              )}
-                            </span>
-                            <span className="font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-                              Спад −{ROAD_META[tier].baseDecay} Лог.
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                            <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                            <CostLabel cost={resolvedRoad.cost} stockpile={stockpile} compact />
-                            {resolvedRoad.procurementCredits > 0 && (
-                              <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                                рынок +{resolvedRoad.procurementCredits} Кр
-                              </span>
-                            )}
-                          </div>
+                          Погрузить десантом в {cm.name} #{car.id} (−1 ОД)
                         </button>
                       );
                     })}
                   </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+
+                {/* Merge Units */}
+                {mergeTargets.length > 0 && (
+                  <div className="space-y-1">
+                    {mergeTargets.map((target) => (
+                      <button
+                        key={target.id}
+                        type="button"
+                        onClick={() =>
+                          onDispatch({
+                            type: 'MERGE_UNITS',
+                            fromId: activeUnit.id,
+                            toId: target.id,
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] text-[11px] text-[#E6EDF3] text-left"
+                      >
+                        Объединить с #{target.id} ({target.size}/{model.fullSize})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Refit in Own City */}
+                {refitCandidates.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-[#2A3441]/70">
+                    <div className="text-[10.5px] text-[#8B98A8]">
+                      Переоснащение в городе (−15 боегот.):
+                    </div>
+                    {refitCandidates.map((nm) => {
+                      const rCost = getRefitCost(model, nm, activeUnit.size);
+                      const proc = resolveCostWithProcurement(
+                        stockpile,
+                        privStock,
+                        rCost,
+                        autoProcure
+                      );
+                      return (
+                        <button
+                          key={nm.id}
+                          type="button"
+                          disabled={!proc.affordable}
+                          onClick={() =>
+                            onDispatch({
+                              type: 'REFIT_UNIT',
+                              unitId: activeUnit.id,
+                              newModelId: nm.id,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-50 text-left space-y-0.5"
+                        >
+                          <div className="text-[11px] font-medium text-[#E6EDF3]">
+                            → {nm.name} (Mk.{nm.designVersion})
+                          </div>
+                          <CostLabel cost={rCost} stockpile={stockpile} compact />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {isOwnActive && activeUnit.type === 'art' && (() => {
+                  const artTargets = state.units.filter((other) => {
+                    if (other.owner === activeUnit.owner || other.carriedBy !== null) return false;
+                    const det = detMap.get(other.id);
+                    if ((det?.level ?? 0) < 1) return false;
+                    return hexDistance(activeUnit.x, activeUnit.y, other.x, other.y) <= model.range;
+                  });
+                  const canShoot = activeUnit.mv > 0.001 && activeUnit.ammo > 0.01 && activeUnit.readiness >= 15;
+                  return (
+                    <div className="pt-1 space-y-1.5 border-t border-[#2A3441]/70">
+                      <div className="text-[11px] font-medium text-[#E08A3C]">
+                        Артиллерийский обстрел (дист. ≤ {model.range}, без вступления в бой)
+                      </div>
+                      <div className="text-[10px] text-[#8B98A8]">
+                        Без ответных потерь, если у обстреливаемой цели нет артиллерии.
+                      </div>
+                      {artTargets.length === 0 ? (
+                        <div className="text-[10.5px] text-[#64748B]">
+                          В радиусе обстрела обнаруженных целей нет.
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          {artTargets.map((tgt) => {
+                            const detLevel = detMap.get(tgt.id)?.level ?? 0;
+                            const tgtModel = getUnitModel(state, tgt);
+                            const hasArt = detLevel === 2 && (tgt.type === 'art' || tgt.type === 'atomic');
+                            const d = hexDistance(activeUnit.x, activeUnit.y, tgt.x, tgt.y);
+                            return (
+                              <div
+                                key={tgt.id}
+                                className="px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] flex items-center justify-between gap-2 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-[#E6EDF3] truncate">
+                                    {detLevel === 2 ? tgtModel.name : `${UNIT_DEFS[tgt.type].name} [?]`} [{tgt.x},{tgt.y}]
+                                  </div>
+                                  <div className={`text-[10px] ${hasArt ? 'text-[#F59E0B]' : 'text-[#22C55E]'}`}>
+                                    {d} г. · {hasArt ? 'Контрбатарейный ответ!' : 'Потери 0 (нет артиллерии)'}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={!canShoot}
+                                  onClick={() =>
+                                    onDispatch({
+                                      type: 'ATTACK_UNIT',
+                                      attackerId: activeUnit.id,
+                                      defenderId: tgt.id,
+                                    })
+                                  }
+                                  className="px-2 py-1 rounded bg-[#E08A3C] text-[#0F1419] font-semibold text-[10.5px] hover:bg-[#EB9B52] disabled:opacity-40 shrink-0"
+                                >
+                                  Обстрелять
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {isOwnActive && activeUnit.type === 'eng' && (
+                  <div className="pt-1 space-y-1.5">
+                    <div className="text-[11px] text-[#8B98A8]">Инженерная прокладка дороги:</div>
+                    {renderMaterialSelector(true)}
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {([1, 2, 3] as RoadTier[]).map((tier) => {
+                        const check = validateBuildRoad(
+                          state,
+                          tile,
+                          tier,
+                          activeUnit.owner,
+                          true,
+                          buildMaterial
+                        );
+                        const resolvedRoad = resolveRoadMaterial(
+                          stockpile,
+                          tier,
+                          buildMaterial,
+                          privStock,
+                          autoProcure
+                        );
+                        return (
+                          <button
+                            key={tier}
+                            type="button"
+                            disabled={!check.ok || activeUnit.mv < 1}
+                            onClick={() =>
+                              onDispatch({
+                                type: 'ENGINEER_ROAD',
+                                unitId: activeUnit.id,
+                                tier,
+                                material: resolvedRoad.material,
+                              })
+                            }
+                            className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                              <span className="text-[11px] font-medium text-[#E6EDF3] truncate">
+                                {ROAD_META[tier].name}
+                                {resolvedRoad.autoSwitched && (
+                                  <span className="text-[#F59E0B] font-mono-tabular font-normal">
+                                    {' '}
+                                    [{resolvedRoad.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
+                                  </span>
+                                )}
+                              </span>
+                              <span className="font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
+                                Спад −{ROAD_META[tier].baseDecay} Лог.
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
+                              <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
+                              <CostLabel cost={resolvedRoad.cost} stockpile={stockpile} compact />
+                              {resolvedRoad.procurementCredits > 0 && (
+                                <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
+                                  рынок +{resolvedRoad.procurementCredits} Кр
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Logistics Hex Telemetry */}
           {tile.owner === viewerFaction && logi && (
@@ -2193,69 +2837,154 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       })()}
                     </div>
 
-                    {/* Unit Recruitment */}
-                    <div className="pt-3 border-t border-[#2A3441] space-y-1.5">
-                      <div className="text-xs font-semibold text-[#E6EDF3] flex justify-between">
-                        <span>Формирование войск</span>
-                        {city.builtUnitTurn === state.turn ? (
-                          <span className="text-[11px] text-[#F59E0B]">Лимит: 1/ход</span>
-                        ) : city.pop < MIN_CITY_POP_RECRUIT ? (
-                          <span className="text-[11px] text-[#EF4444]">Нужно ≥ 2 500 чел.</span>
-                        ) : null}
-                      </div>
-                      <div className="space-y-1.5">
-                        {(Object.keys(UNIT_DEFS) as UnitType[]).map((uKey) => {
-                          const u = UNIT_DEFS[uKey];
-                          const proc = resolveCostWithProcurement(
-                            stockpile,
-                            privStock,
-                            u.cost,
-                            autoProcure
-                          );
-                          const affordable = proc.affordable && city.pop >= MIN_CITY_POP_RECRUIT;
-                          const locked = city.builtUnitTurn === state.turn || !affordable;
-                          return (
-                            <button
-                              key={uKey}
-                              type="button"
-                              disabled={locked}
-                              title={u.description}
-                              onClick={() =>
-                                onDispatch({ type: 'RECRUIT_UNIT', cityId: city.id, unitType: uKey })
-                              }
-                              className="w-full px-3 py-2 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
-                            >
-                              <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                                <span className="text-xs font-medium text-[#E6EDF3] truncate">
-                                  {u.name}
+                    {/* Unit Recruitment (from Models + Reserves + optional HQ) */}
+                    <div className="pt-3 border-t border-[#2A3441] space-y-2">
+                      {(() => {
+                        const hqCount = state.units.filter(
+                          (u) => u.owner === state.currentFaction && u.isHq
+                        ).length;
+                        const orderIdx = new Map(UNIT_CHASSIS_LIST.map((c, i) => [c, i]));
+                        const models = getLatestFactionModels(state, state.currentFaction).sort(
+                          (a, b) =>
+                            (orderIdx.get(a.chassis) ?? 99) - (orderIdx.get(b.chassis) ?? 99)
+                        );
+                        const availPop = Math.max(0, city.pop - 500);
+                        const hqLimitReached = recruitAsHq && hqCount >= HQ_LIMIT;
+                        return (
+                          <>
+                            <div className="text-xs font-semibold text-[#E6EDF3] flex items-center justify-between gap-2">
+                              <span>Формирование войск</span>
+                              {city.builtUnitTurn === state.turn ? (
+                                <span className="text-[11px] text-[#F59E0B]">Лимит: 1/ход</span>
+                              ) : hqLimitReached ? (
+                                <span className="text-[11px] text-[#EF4444]">
+                                  Штабов {hqCount}/{HQ_LIMIT}
                                 </span>
-                                <span className="font-mono-tabular text-[10.5px] text-[#F87171] shrink-0">
-                                  −{u.popCost} чел.
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono-tabular whitespace-nowrap">
-                                <span className="text-[#8B98A8]">
-                                  АТК {u.atk} · ЗАЩ {u.def} · ХОД {u.mv} · ДЛ {u.range}
-                                </span>
-                                {u.fuelUpkeep > 0 && (
-                                  <span className="text-[#F87171]">
-                                    −{(u.fuelUpkeep * 2).toFixed(0)} Топл/х
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                                <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                                <CostLabel cost={u.cost} stockpile={stockpile} compact />
-                                {proc.procurementCredits > 0 && (
-                                  <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                                    рынок +{proc.procurementCredits} Кр
-                                  </span>
-                                )}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
+                              ) : null}
+                            </div>
+
+                            <label className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] text-[11px] cursor-pointer">
+                              <span className="flex items-center gap-1.5 text-[#E6EDF3]">
+                                <input
+                                  type="checkbox"
+                                  checked={recruitAsHq}
+                                  onChange={(e) => setRecruitAsHq(e.target.checked)}
+                                  className="accent-[#FACC15]"
+                                />
+                                <span>Сформировать как Штаб ({hqCount}/{HQ_LIMIT})</span>
+                              </span>
+                              <span className="font-mono-tabular text-[10px] text-[#FACC15]">
+                                +15 HiT, +120 Кр
+                              </span>
+                            </label>
+
+                            <div className="space-y-1.5">
+                              {models.map((m) => {
+                                const reserveAvail = getReserveAmount(state, state.currentFaction, m.id);
+                                const minSteps = Math.max(1, Math.ceil(m.minFormSize / m.step));
+                                const fullSteps = Math.max(minSteps, Math.round(m.fullSize / m.step));
+                                let chosenSize = 0;
+                                let chosenRes = 0;
+                                let chosenFreshPop = 0;
+                                let chosenCost: ReturnType<typeof addResourceCosts> = {};
+                                let chosenProcCredits = 0;
+
+                                for (let steps = fullSteps; steps >= minSteps; steps--) {
+                                  const targetSize = steps * m.step;
+                                  const fromRes = Math.min(
+                                    targetSize,
+                                    Math.floor(reserveAvail / m.step) * m.step
+                                  );
+                                  const freshSize = Math.max(0, targetSize - fromRes);
+                                  const freshSteps = Math.ceil(freshSize / m.step);
+                                  const freshPop = getPopulationForSize(m, freshSize);
+                                  if (freshPop > availPop) continue;
+
+                                  let cost = getModelStepsCost(m, freshSteps);
+                                  if (recruitAsHq) cost = addResourceCosts(cost, HQ_SURCHARGE);
+                                  const proc = resolveCostWithProcurement(
+                                    stockpile,
+                                    privStock,
+                                    cost,
+                                    autoProcure
+                                  );
+                                  if (proc.affordable) {
+                                    chosenSize = targetSize;
+                                    chosenRes = fromRes;
+                                    chosenFreshPop = freshPop;
+                                    chosenCost = cost;
+                                    chosenProcCredits = proc.procurementCredits;
+                                    break;
+                                  }
+                                }
+
+                                const fallbackCost = recruitAsHq
+                                  ? addResourceCosts(getModelStepsCost(m, fullSteps), HQ_SURCHARGE)
+                                  : getModelStepsCost(m, fullSteps);
+                                const displayCost = chosenSize > 0 ? chosenCost : fallbackCost;
+                                const canRecruit =
+                                  city.builtUnitTurn !== state.turn && !hqLimitReached && chosenSize > 0;
+
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    disabled={!canRecruit}
+                                    onClick={() =>
+                                      onDispatch({
+                                        type: 'RECRUIT_UNIT',
+                                        cityId: city.id,
+                                        modelId: m.id,
+                                        asHq: recruitAsHq,
+                                      })
+                                    }
+                                    className="w-full px-3 py-2 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                                      <span className="text-xs font-medium text-[#E6EDF3] truncate">
+                                        {m.name}{' '}
+                                        <span className="font-mono-tabular text-[10.5px] text-[#8B98A8] font-normal">
+                                          Mk.{m.designVersion}
+                                          {chosenSize > 0 && chosenSize < m.fullSize
+                                            ? ` (${chosenSize}/${m.fullSize})`
+                                            : ''}
+                                        </span>
+                                      </span>
+                                      <span className="font-mono-tabular text-[10.5px] shrink-0">
+                                        {chosenRes > 0 && (
+                                          <span className="text-[#22C55E] mr-1.5">
+                                            рез.{chosenRes}
+                                          </span>
+                                        )}
+                                        <span className="text-[#F87171]">
+                                          −{chosenSize > 0 ? chosenFreshPop : getPopulationForSize(m, m.fullSize)} чел.
+                                        </span>
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono-tabular whitespace-nowrap">
+                                      <span className="text-[#8B98A8]">
+                                        Пх/Тх {m.softAtk}/{m.hardAtk} · Прб {m.penetration} · ОД {m.mv} · Дл {m.range}
+                                      </span>
+                                      {reserveAvail > 0 && chosenRes === 0 && (
+                                        <span className="text-[#22C55E]">Рез: {reserveAvail}</span>
+                                      )}
+                                    </div>
+                                    <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
+                                      <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
+                                      <CostLabel cost={displayCost} stockpile={stockpile} compact />
+                                      {chosenProcCredits > 0 && (
+                                        <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
+                                          рынок +{chosenProcCredits} Кр
+                                        </span>
+                                      )}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                   </>
                 )}

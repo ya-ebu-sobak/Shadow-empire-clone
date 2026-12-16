@@ -19,7 +19,6 @@ import {
   RICHNESS_MULT,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
-  UNIT_DEFS,
   WORKERS_PER_CITY_BUILDING,
   WORKFORCE_PARTICIPATION,
   addResourceCosts,
@@ -70,6 +69,9 @@ import type {
   TradableResourceKey,
 } from './types';
 
+import { getUnitModel } from './design';
+import { applyReserveFoodStarvation, getReservesFoodUpkeep } from './reserves';
+
 function emptyRaw(): Record<RawResourceType, number> {
   return {
     iron: 0,
@@ -87,6 +89,7 @@ function emptyDerived(): Record<DerivedResourceType, number> {
     food: 0,
     fuel: 0,
     steel: 0,
+    ammo: 0,
     hitech: 0,
     credits: 0,
   };
@@ -107,6 +110,7 @@ export function createStarterStockpile(): FactionStockpile {
       food: 240,
       fuel: 100,
       steel: 140,
+      ammo: 80,
       hitech: 0,
       credits: 500,
     },
@@ -1487,6 +1491,18 @@ export function getHexBuildingPreview(
         ],
         workers,
       };
+    case 'ammo_plant':
+      return {
+        outputText: '+12 Боепр',
+        factorsText: 'Производство боеприпасов',
+        quality: 'good',
+        flows: [
+          { label: '+12 Боепр', direction: 'in' },
+          { label: '−8 Сталь', direction: 'out' },
+          ...energyFlow,
+        ],
+        workers,
+      };
     case 'outpost':
       return {
         outputText: '+25% Защ',
@@ -1545,6 +1561,13 @@ export function getExistingHexBuildingFlows(
     return [
       { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Топл`, direction: 'in' },
       { label: `−${fmtFlowNum(Number((36 * outMult * scale).toFixed(1)))} Еда`, direction: 'out' },
+      ...energyOut,
+    ];
+  }
+  if (b.type === 'ammo_plant') {
+    return [
+      { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Боепр`, direction: 'in' },
+      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} Сталь`, direction: 'out' },
       ...energyOut,
     ];
   }
@@ -1925,6 +1948,7 @@ function createDerivedDetailMap(): Record<DerivedResourceType, Map<string, numbe
     food: new Map(),
     fuel: new Map(),
     steel: new Map(),
+    ammo: new Map(),
     hitech: new Map(),
     credits: new Map(),
   };
@@ -2183,6 +2207,9 @@ export function computeFactionEconomy(
         } else if (b.type === 'biofuel_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
           estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'fuel') * 0.35;
+        } else if (b.type === 'ammo_plant') {
+          const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
+          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'ammo') * 0.5;
         } else if (
           b.type === 'wood_power' ||
           b.type === 'coal_power' ||
@@ -2242,7 +2269,8 @@ export function computeFactionEconomy(
     }
   }
   for (const u of ownedUnits) {
-    const w = u.type === 'inf' || u.type === 'eng' ? 6 : u.type === 'atomic' ? 12 : 10;
+    if (u.carriedBy !== null) continue;
+    const w = u.type === 'inf' || u.type === 'eng' || u.type === 'recon' ? 6 : u.type === 'atomic' ? 12 : 10;
     addFlowDetail(logisticsSinkMap, 'Войска (снабжение)', w);
   }
 
@@ -2802,6 +2830,81 @@ export function computeFactionEconomy(
     }
   }
 
+  // 5.5 Ammo Plants (consume Steel -> produce Ammo)
+  interface AmmoSpec {
+    id: string;
+    maxScale: number;
+    steelAt1: number;
+    ammoAt1: number;
+    ownership: 'public' | 'private';
+    cityId: string;
+  }
+  const pubAmmoSpecs: AmmoSpec[] = [];
+  const privAmmoSpecs: AmmoSpec[] = [];
+  let pubAmmoSteelDemand = 0;
+  let privAmmoSteelDemand = 0;
+
+  for (const { tile: t, building: b } of ownedHexEntries) {
+    if (b.type !== 'ammo_plant') continue;
+    const logi = logistics.hexes[hexKey(t.x, t.y)];
+    const lisEff = logi ? logi.efficiency : 0;
+    const wf = getBuildingWorkforceRatio(t, b);
+    const rate = getHexBuildingRate(b);
+    const maxScale = energyRatio * wf * lisEff * rate;
+    const outMult = getHexLevelOutputMult(b.level);
+    const steelAt1 = 8 * outMult;
+    const ammoAt1 = 12 * outMult;
+    const spec: AmmoSpec = {
+      id: b.id,
+      maxScale,
+      steelAt1,
+      ammoAt1,
+      ownership: b.ownership,
+      cityId: getTileRegionId(t),
+    };
+    if (b.ownership === 'private') {
+      privAmmoSteelDemand += steelAt1 * maxScale;
+      privAmmoSpecs.push(spec);
+    } else {
+      pubAmmoSteelDemand += steelAt1 * maxScale;
+      pubAmmoSpecs.push(spec);
+    }
+  }
+
+  if (pubAmmoSpecs.length > 0) {
+    const availSteel = Math.max(
+      0,
+      stockpile.derived.steel + derivedProduced.steel - derivedConsumed.steel
+    );
+    const ratio = pubAmmoSteelDemand > 0 ? Math.min(1, availSteel / pubAmmoSteelDemand) : 0;
+    for (const as of pubAmmoSpecs) {
+      const sc = as.maxScale * ratio;
+      const steelUsed = as.steelAt1 * sc;
+      const ammoMade = as.ammoAt1 * sc;
+      derivedConsumed.steel += steelUsed;
+      derivedProduced.ammo += ammoMade;
+      addFlowDetail(derivedSinkMaps.steel, HEX_BUILDING_DEFS.ammo_plant.name, steelUsed);
+      addFlowDetail(derivedSourceMaps.ammo, HEX_BUILDING_DEFS.ammo_plant.name, ammoMade);
+      buildingAllocations[as.id] = as.maxScale > 0 ? Number(ratio.toFixed(2)) : 0;
+    }
+  }
+  if (privAmmoSpecs.length > 0) {
+    const availPrivSteel = Math.max(
+      0,
+      privateStockpile.derived.steel + privateDerivedProduced.steel - privateDerivedConsumed.steel
+    );
+    const ratio = privAmmoSteelDemand > 0 ? Math.min(1, availPrivSteel / privAmmoSteelDemand) : 0;
+    for (const as of privAmmoSpecs) {
+      const sc = as.maxScale * ratio;
+      const steelUsed = as.steelAt1 * sc;
+      const ammoMade = as.ammoAt1 * sc;
+      privateDerivedConsumed.steel += steelUsed;
+      privateDerivedProduced.ammo += ammoMade;
+      addPrivateOutputVal(as.cityId, ammoMade * getResourceMarketPrice('derived', 'ammo'));
+      buildingAllocations[as.id] = as.maxScale > 0 ? Number(ratio.toFixed(2)) : 0;
+    }
+  }
+
   // 6. Causal Water Balance (AFTER power plants & refineries consumed water!) & Farms
   const cityHasRiverMap = new Map<string, boolean>();
   const waterNeedByCity = new Map<string, number>();
@@ -2887,9 +2990,27 @@ export function computeFactionEconomy(
   derivedConsumed.food += pubCivFoodNeed;
   addFlowDetail(derivedSinkMaps.food, 'Население городов', pubCivFoodNeed);
 
-  const unitFoodNeed = ownedUnits.length * 1.4;
-  derivedConsumed.food += unitFoodNeed;
-  addFlowDetail(derivedSinkMaps.food, 'Содержание войск', unitFoodNeed);
+  // Reserve food upkeep (reserves & training orders eat every turn directly from stockpile)
+  const reserveFoodNeed = getReservesFoodUpkeep(state, faction);
+  if (reserveFoodNeed > 0) {
+    derivedConsumed.food += reserveFoodNeed;
+    addFlowDetail(derivedSinkMaps.food, 'Питание резервов', reserveFoodNeed);
+  }
+  // Active units eat from their internal food buffers, refilled when inSupply (estimated here for forecast clarity)
+  let unitFoodRefillNeed = 0;
+  for (const u of ownedUnits) {
+    const model = getUnitModel(state, u);
+    const cap = model.supplyCapacity * (u.size / Math.max(1, model.fullSize));
+    const inSup = logistics.hexes[hexKey(u.x, u.y)]?.inSupply ?? false;
+    if (inSup) {
+      const dailyFood = model.foodPerTurn * (u.size / Math.max(1, model.fullSize));
+      const postEat = Math.max(0, (u.food ?? cap) - dailyFood);
+      unitFoodRefillNeed += Math.max(0, cap - postEat);
+    }
+  }
+  if (unitFoodRefillNeed > 0) {
+    addFlowDetail(derivedSinkMaps.food, 'Войска (пополнение буфера)', Number(unitFoodRefillNeed.toFixed(1)));
+  }
 
   // Biofuel plants per sector using sector food surplus
   interface BiofuelSpec {
@@ -3087,13 +3208,25 @@ export function computeFactionEconomy(
     fuelSatByCity.set(c.id, fNeed > 0 ? fuelSatRatioGlobal : 1);
   }
 
-  // Unit fuel upkeep
-  let unitFuelTotal = 0;
+  // Unit fuel & ammo buffer refill forecast details (actual stock deduction occurs in END_TURN refillUnitSupplies)
+  let unitFuelRefillEst = 0;
+  let unitAmmoRefillEst = 0;
   for (const u of ownedUnits) {
-    unitFuelTotal += UNIT_DEFS[u.type].fuelUpkeep * 2;
+    const model = getUnitModel(state, u);
+    const inSup = logistics.hexes[hexKey(u.x, u.y)]?.inSupply ?? false;
+    if (!inSup) continue;
+    const cap = model.supplyCapacity * (u.size / Math.max(1, model.fullSize));
+    if (model.fuelPerMove > 0) {
+      unitFuelRefillEst += Math.max(0, cap - (u.fuel ?? cap));
+    }
+    unitAmmoRefillEst += Math.max(0, cap - (u.ammo ?? cap));
   }
-  derivedConsumed.fuel += unitFuelTotal;
-  addFlowDetail(derivedSinkMaps.fuel, 'Содержание войск', unitFuelTotal);
+  if (unitFuelRefillEst > 0.05) {
+    addFlowDetail(derivedSinkMaps.fuel, 'Пополнение баков войск', Number(unitFuelRefillEst.toFixed(1)));
+  }
+  if (unitAmmoRefillEst > 0.05) {
+    addFlowDetail(derivedSinkMaps.ammo, 'Пополнение БК войск', Number(unitAmmoRefillEst.toFixed(1)));
+  }
 
   // 9. B2G Auto-Procurement for any remaining State Deficits (food, fuel, water, coal, timber, etc.)
   let totalB2GStateSales = b2gTradeCredits;
@@ -3668,6 +3801,7 @@ export function computeFactionEconomy(
     totalDerOut('food') * 0.85 +
     totalDerOut('steel') * 1.5 +
     totalDerOut('fuel') * 1.75 +
+    totalDerOut('ammo') * 1.6 +
     totalDerOut('hitech') * 3.0 +
     (populationTotal / 1000) * 3.5;
 
@@ -4541,10 +4675,13 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     }
   }
 
-  const foodDeficit = sp.derived.food < 0;
+  const rawFoodResult = sp.derived.food;
+  const foodDeficit = rawFoodResult < 0;
+  applyReserveFoodStarvation(state, faction, foodDeficit);
   if (sp.derived.food < 0) sp.derived.food = 0;
   if (sp.derived.fuel < 0) sp.derived.fuel = 0;
   if (sp.derived.steel < 0) sp.derived.steel = 0;
+  if (sp.derived.ammo < 0) sp.derived.ammo = 0;
   if (sp.derived.hitech < 0) sp.derived.hitech = 0;
   if (sp.derived.credits < 0) sp.derived.credits = 0;
 

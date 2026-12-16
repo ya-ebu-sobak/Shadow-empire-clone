@@ -3,10 +3,16 @@ import { LocateFixed, Minus, Plus } from 'lucide-react';
 import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
+  HQ_MAX_ATTACHED,
+  RAIDER_FACTION,
+  RAIDER_FILL_COLOR,
   RAW_RESOURCE_META,
   TERRAIN_COLORS,
   UNIT_DEFS,
+  getFactionColor,
 } from '../game/constants';
+import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
+import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
 import {
   DIRS_ODD_R,
@@ -28,17 +34,21 @@ interface HexMapCanvasProps {
   state: GameState;
   layer: MapLayerMode;
   viewerFaction: number;
+  canAct: boolean;
   visible: Set<string>;
   logistics: LogisticsSnapshot;
   selectedHex: [number, number] | null;
-  selectedUnitId: number | null;
+  selectedUnitIds: number[];
   reachable: Map<string, number> | null;
   targets: Set<number> | null;
   roadPreviewPath?: [number, number][] | null;
+  disableBoxSelect?: boolean;
   focusHex?: { x: number; y: number; seq: number } | null;
-  onHexClick: (x: number, y: number) => void;
+  onHexClick: (x: number, y: number, shiftKey?: boolean) => void;
+  onBoxSelect?: (unitIds: number[], append: boolean) => void;
   onHexRightClick?: (x: number, y: number, clientX: number, clientY: number) => void;
   onHexHover?: (hex: [number, number] | null) => void;
+  onAttachUnit?: (unitId: number, hqId: number) => void;
 }
 
 function drawHexPath(
@@ -128,17 +138,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   state,
   layer,
   viewerFaction,
+  canAct,
   visible,
   logistics,
   selectedHex,
-  selectedUnitId,
+  selectedUnitIds,
   reachable,
   targets,
   roadPreviewPath,
+  disableBoxSelect = false,
   focusHex,
   onHexClick,
+  onBoxSelect,
   onHexRightClick,
   onHexHover,
+  onAttachUnit,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const camRef = useRef({ x: 0, y: 0, z: 1 });
@@ -148,11 +162,33 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     cx: number;
     cy: number;
     button: number;
+    canPan: boolean;
+    moved: boolean;
+  } | null>(null);
+  const boxSelectRef = useRef<{
+    startPx: number;
+    startPy: number;
+    curPx: number;
+    curPy: number;
+    startClientX: number;
+    startClientY: number;
+    shiftKey: boolean;
+    moved: boolean;
+  } | null>(null);
+  const hqDragRef = useRef<{
+    unitId: number;
+    fromX: number;
+    fromY: number;
+    startX: number;
+    startY: number;
+    curWx: number;
+    curWy: number;
     moved: boolean;
   } | null>(null);
   const lastDimsRef = useRef<string>('');
   const drawRef = useRef<() => void>(() => {});
   const [renderTick, setRenderTick] = useState(0);
+  const [isPanning, setIsPanning] = useState(false);
 
   const fitCamera = useCallback(() => {
     const cv = canvasRef.current;
@@ -960,36 +996,233 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 7. Units
+    // 6.8 Breach & Command Lines (drawn under unit tokens)
+    for (const tile of state.tiles) {
+      if (tile.breachTurn !== state.turn) continue;
+      const k = hexKey(tile.x, tile.y);
+      if (!visible.has(k)) continue;
+      const [cx, cy] = hexCenter(tile.x, tile.y);
+      ctx.save();
+      ctx.strokeStyle = '#EF4444';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + 10, cy - 14);
+      ctx.lineTo(cx + 16, cy - 8);
+      ctx.moveTo(cx + 16, cy - 14);
+      ctx.lineTo(cx + 10, cy - 8);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const selectedSet = new Set(selectedUnitIds);
+    const selUnits = state.units.filter(
+      (u) => selectedSet.has(u.id) && u.carriedBy === null
+    );
+
+    if (selUnits.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#E08A3C';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([4, 3]);
+      for (const selUnit of selUnits) {
+        if (selUnit.isHq) {
+          const [hx0, hy0] = hexCenter(selUnit.x, selUnit.y);
+          for (const subId of selUnit.attachedIds ?? []) {
+            const sub = state.units.find((u) => u.id === subId && u.carriedBy === null);
+            if (!sub) continue;
+            const [sx, sy] = hexCenter(sub.x, sub.y);
+            ctx.beginPath();
+            ctx.moveTo(hx0, hy0);
+            ctx.lineTo(sx, sy);
+            ctx.stroke();
+          }
+        } else if (selUnit.hqId !== null) {
+          const hq = state.units.find((u) => u.id === selUnit.hqId && u.isHq);
+          if (hq) {
+            const [hx0, hy0] = hexCenter(hq.x, hq.y);
+            const [sx, sy] = hexCenter(selUnit.x, selUnit.y);
+            ctx.beginPath();
+            ctx.moveTo(hx0, hy0);
+            ctx.lineTo(sx, sy);
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // Active LMB Unit->HQ drag line & target highlights
+    const hqDrag = hqDragRef.current;
+    if (hqDrag?.moved) {
+      ctx.save();
+      for (const hq of state.units) {
+        if (!hq.isHq || hq.owner !== state.currentFaction || hq.carriedBy !== null) continue;
+        const [hx0, hy0] = hexCenter(hq.x, hq.y);
+        ctx.strokeStyle = '#FACC15';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([3, 2]);
+        ctx.beginPath();
+        ctx.arc(hx0, hy0 - 1, 17, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      const [fx, fy] = hexCenter(hqDrag.fromX, hqDrag.fromY);
+      ctx.strokeStyle = '#FACC15';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(fx, fy);
+      ctx.lineTo(hqDrag.curWx, hqDrag.curWy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7. Units (with Detection & HQ/Cargo/Exposed Overlays)
+    const detMap = computeDetection(state, viewerFaction);
     for (const u of state.units) {
-      const k = hexKey(u.x, u.y);
-      if (u.owner !== viewerFaction && !visible.has(k)) continue;
+      if (u.carriedBy !== null) continue;
+      const det = detMap.get(u.id);
+      if (u.owner !== viewerFaction && (!det || det.level === 0)) continue;
+
       const [cx, cy] = hexCenter(u.x, u.y);
       const uDef = UNIT_DEFS[u.type];
-      const isSel = selectedUnitId === u.id;
+      const model = getUnitModel(state, u);
+      const isSel = selectedSet.has(u.id);
       const isTarget = targets?.has(u.id);
+      const k = hexKey(u.x, u.y);
+
+      if (u.owner !== viewerFaction && det?.level === 1) {
+        // Low detection contact: '?' silhouette + deterministic approximate size range
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = '#1E2732';
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.lineWidth = isTarget ? 2.5 : 2;
+        ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner);
+        ctx.stroke();
+
+        ctx.fillStyle = '#CBD5E1';
+        ctx.font = '700 11px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('?', cx, cy - 0.5);
+
+        const h = deterministicUnitHash(u.id, state.turn, viewerFaction);
+        const lo = roundToStep(u.size * (0.65 + h * 0.15), model.step, model.step, model.fullSize);
+        const hi = roundToStep(
+          Math.max(lo + model.step, u.size * (1.15 + h * 0.2)),
+          model.step,
+          model.step,
+          model.fullSize
+        );
+        ctx.fillStyle = 'rgba(15, 20, 25, 0.88)';
+        ctx.fillRect(cx - 17, cy + 10.5, 34, 9);
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = '600 6.5px "JetBrains Mono", monospace';
+        ctx.fillText(`~${lo}-${hi}`, cx, cy + 15);
+        ctx.restore();
+        continue;
+      }
+
+      const isRaider = u.owner === RAIDER_FACTION;
+      const ratio = Math.max(0, Math.min(1, u.size / Math.max(1, model.fullSize)));
+      const inSupply = isRaider
+        ? u.food > 0.01 && (model.fuelPerMove <= 0 || u.fuel > 0.01)
+        : (logistics.hexes[k]?.inSupply ?? false);
+      const exposed = isUnitExposed(state, u, inSupply);
 
       ctx.save();
-      ctx.globalAlpha = u.owner === state.currentFaction && u.mv === 0 && u.attacked ? 0.65 : 1;
-      ctx.fillStyle = FACTION_COLORS[u.owner];
+      ctx.globalAlpha =
+        u.owner === state.currentFaction && u.mv <= 0.01
+          ? 0.68
+          : isRaider && u.raiderResupplying
+            ? 0.88
+            : 1;
+
+      if (u.isHq) {
+        ctx.strokeStyle = '#FACC15';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx, cy - 1, 14.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = isRaider ? RAIDER_FILL_COLOR : getFactionColor(u.owner);
       ctx.beginPath();
       ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.lineWidth = isSel ? 3 : isTarget ? 2.5 : 1.8;
-      ctx.strokeStyle = isSel ? '#FFFFFF' : isTarget ? '#EF4444' : '#0F1419';
+      ctx.lineWidth = isSel ? 3 : isTarget ? 2.5 : isRaider ? 2.2 : 1.8;
+      ctx.strokeStyle = isSel
+        ? '#FFFFFF'
+        : isTarget
+          ? '#EF4444'
+          : isRaider
+            ? getFactionColor(u.owner)
+            : '#0F1419';
       ctx.stroke();
 
       ctx.fillStyle = '#FFFFFF';
       ctx.font = '700 11px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(uDef.short, cx, cy - 0.5);
+      ctx.fillText(isRaider && u.type === 'inf' ? 'Б' : uDef.short, cx, cy - 0.5);
 
+      // Strength bar (size / fullSize)
       ctx.fillStyle = '#0F1419';
       ctx.fillRect(cx - 11, cy + 11, 22, 3.5);
-      ctx.fillStyle = u.hp >= 6 ? '#22C55E' : u.hp >= 3 ? '#F59E0B' : '#EF4444';
-      ctx.fillRect(cx - 11, cy + 11, (22 * u.hp) / 10, 3.5);
+      ctx.fillStyle = ratio >= 0.6 ? '#22C55E' : ratio >= 0.3 ? '#F59E0B' : '#EF4444';
+      ctx.fillRect(cx - 11, cy + 11, 22 * ratio, 3.5);
+
+      // HQ attached count badge (n/6)
+      if (u.isHq) {
+        ctx.fillStyle = '#0F1419';
+        ctx.fillRect(cx + 6, cy - 15, 15, 8.5);
+        ctx.strokeStyle = '#FACC15';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(cx + 6, cy - 15, 15, 8.5);
+        ctx.fillStyle = '#FACC15';
+        ctx.font = '700 6px "JetBrains Mono", monospace';
+        ctx.fillText(`${u.attachedIds.length}/${HQ_MAX_ATTACHED}`, cx + 13.5, cy - 10.5);
+      }
+
+      // Raider stationary resupply badge
+      if (isRaider && u.raiderResupplying) {
+        ctx.fillStyle = '#0F1419';
+        ctx.fillRect(cx + 5, cy - 15, 14, 8.5);
+        ctx.strokeStyle = '#F59E0B';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(cx + 5, cy - 15, 14, 8.5);
+        ctx.fillStyle = '#F59E0B';
+        ctx.font = '700 6px "JetBrains Mono", monospace';
+        ctx.fillText('+СН', cx + 12, cy - 10.5);
+      }
+
+      // Mech passenger cargo badge
+      if (u.cargoUnitId !== null) {
+        ctx.fillStyle = '#0F1419';
+        ctx.fillRect(cx + 6, cy + 3, 12, 8);
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(cx + 6, cy + 3, 12, 8);
+        ctx.fillStyle = '#38BDF8';
+        ctx.font = '700 6px "JetBrains Mono", monospace';
+        ctx.fillText('+Д', cx + 12, cy + 7.2);
+      }
+
+      // Exposed breakthrough warning marker
+      if (exposed) {
+        ctx.fillStyle = '#EF4444';
+        ctx.beginPath();
+        ctx.arc(cx - 10, cy - 10, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 7px sans-serif';
+        ctx.fillText('!', cx - 10, cy - 9.5);
+      }
+
       ctx.restore();
     }
 
@@ -1003,6 +1236,23 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.stroke();
       ctx.restore();
     }
+
+    // 9. LMB Marquee Selection Box (screen-space)
+    const bs = boxSelectRef.current;
+    if (bs?.moved) {
+      const rx = Math.min(bs.startPx, bs.curPx);
+      const ry = Math.min(bs.startPy, bs.curPy);
+      const rw = Math.abs(bs.curPx - bs.startPx);
+      const rh = Math.abs(bs.curPy - bs.startPy);
+      ctx.save();
+      ctx.setTransform(dp, 0, 0, dp, 0, 0);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+      ctx.restore();
+    }
   }, [
     state,
     layer,
@@ -1010,7 +1260,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     visible,
     logistics,
     selectedHex,
-    selectedUnitId,
+    selectedUnitIds,
     reachable,
     targets,
     roadPreviewPath,
@@ -1115,26 +1365,108 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     <div className="relative flex-1 min-w-0 h-full bg-[#0F1419] overflow-hidden select-none">
       <canvas
         ref={canvasRef}
-        className="w-full h-full block touch-none cursor-default"
+        className={`w-full h-full block touch-none ${isPanning ? 'cursor-grabbing' : 'cursor-default'}`}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const px = e.clientX - rect.left;
+          const py = e.clientY - rect.top;
+
+          if (e.button === 0 && e.altKey && canAct && onAttachUnit && selectedUnitIds.length === 1) {
+            const selUnit = state.units.find(
+              (u) =>
+                u.id === selectedUnitIds[0] &&
+                u.owner === state.currentFaction &&
+                !u.isHq &&
+                u.carriedBy === null
+            );
+            const hasFriendlyHq = state.units.some(
+              (h) => h.owner === state.currentFaction && h.isHq
+            );
+            if (selUnit && hasFriendlyHq) {
+              const picked = pickHex(px, py);
+              if (picked && picked[0] === selUnit.x && picked[1] === selUnit.y) {
+                const cam = camRef.current;
+                hqDragRef.current = {
+                  unitId: selUnit.id,
+                  fromX: selUnit.x,
+                  fromY: selUnit.y,
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  curWx: (px - cam.x) / cam.z,
+                  curWy: (py - cam.y) / cam.z,
+                  moved: false,
+                };
+                e.currentTarget.setPointerCapture(e.pointerId);
+                return;
+              }
+            }
+          }
+
+          if (e.button === 0 && !disableBoxSelect && state.phase === 'play') {
+            boxSelectRef.current = {
+              startPx: px,
+              startPy: py,
+              curPx: px,
+              curPy: py,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              shiftKey: e.shiftKey,
+              moved: false,
+            };
+            e.currentTarget.setPointerCapture(e.pointerId);
+            return;
+          }
+
+          const canPan =
+            e.button === 1 ||
+            (e.button === 2 && selectedUnitIds.length === 0);
+
           dragRef.current = {
             x: e.clientX,
             y: e.clientY,
             cx: camRef.current.x,
             cy: camRef.current.y,
             button: e.button,
+            canPan,
             moved: false,
           };
           e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
+          const hd = hqDragRef.current;
+          if (hd) {
+            const dx = e.clientX - hd.startX;
+            const dy = e.clientY - hd.startY;
+            if (Math.hypot(dx, dy) > 8) hd.moved = true;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const cam = camRef.current;
+            hd.curWx = (e.clientX - rect.left - cam.x) / cam.z;
+            hd.curWy = (e.clientY - rect.top - cam.y) / cam.z;
+            draw();
+            return;
+          }
+
+          const bs = boxSelectRef.current;
+          if (bs) {
+            const rect = e.currentTarget.getBoundingClientRect();
+            bs.curPx = e.clientX - rect.left;
+            bs.curPy = e.clientY - rect.top;
+            if (Math.hypot(e.clientX - bs.startClientX, e.clientY - bs.startClientY) > 6) {
+              bs.moved = true;
+            }
+            if (bs.moved) draw();
+            return;
+          }
+
           const d = dragRef.current;
           if (d) {
             const dx = e.clientX - d.x;
             const dy = e.clientY - d.y;
-            if (Math.hypot(dx, dy) > 6) d.moved = true;
-            if (d.moved && d.button === 0) {
+            const threshold = d.button === 2 && !d.canPan ? 10 : 6;
+            if (Math.hypot(dx, dy) > threshold) d.moved = true;
+            if (d.moved && d.canPan) {
+              if (!isPanning) setIsPanning(true);
               camRef.current.x = d.cx + dx;
               camRef.current.y = d.cy + dy;
               draw();
@@ -1147,6 +1479,68 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           }
         }}
         onPointerUp={(e) => {
+          setIsPanning(false);
+          const hd = hqDragRef.current;
+          if (hd) {
+            hqDragRef.current = null;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const picked = pickHex(e.clientX - rect.left, e.clientY - rect.top);
+            if (hd.moved) {
+              if (picked && onAttachUnit) {
+                const targetHq = state.units.find(
+                  (u) =>
+                    u.isHq &&
+                    u.owner === state.currentFaction &&
+                    u.carriedBy === null &&
+                    u.x === picked[0] &&
+                    u.y === picked[1]
+                );
+                if (targetHq) {
+                  onAttachUnit(hd.unitId, targetHq.id);
+                }
+              }
+              draw();
+            } else if (picked) {
+              onHexClick(picked[0], picked[1], e.shiftKey);
+            }
+            return;
+          }
+
+          const bs = boxSelectRef.current;
+          if (bs) {
+            boxSelectRef.current = null;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const px = e.clientX - rect.left;
+            const py = e.clientY - rect.top;
+            if (bs.moved) {
+              const cam = camRef.current;
+              const wx1 = (bs.startPx - cam.x) / cam.z;
+              const wy1 = (bs.startPy - cam.y) / cam.z;
+              const wx2 = (bs.curPx - cam.x) / cam.z;
+              const wy2 = (bs.curPy - cam.y) / cam.z;
+              const minWx = Math.min(wx1, wx2) - 12;
+              const maxWx = Math.max(wx1, wx2) + 12;
+              const minWy = Math.min(wy1, wy2) - 12;
+              const maxWy = Math.max(wy1, wy2) + 12;
+              const ownerMatch = canAct ? state.currentFaction : viewerFaction;
+              const matched = state.units
+                .filter((u) => {
+                  if (u.carriedBy !== null || u.owner !== ownerMatch) return false;
+                  const [cx, cy] = hexCenter(u.x, u.y);
+                  return cx >= minWx && cx <= maxWx && cy >= minWy && cy <= maxWy;
+                })
+                .map((u) => u.id);
+              onBoxSelect?.(matched, e.shiftKey || bs.shiftKey);
+              draw();
+            } else {
+              const picked = pickHex(px, py);
+              if (picked) {
+                onHexClick(picked[0], picked[1], e.shiftKey || bs.shiftKey);
+              }
+            }
+            return;
+          }
+
           const d = dragRef.current;
           dragRef.current = null;
           if (d && !d.moved) {
@@ -1156,9 +1550,16 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             if (d.button === 2 && onHexRightClick) {
               onHexRightClick(picked[0], picked[1], e.clientX, e.clientY);
             } else if (d.button === 0) {
-              onHexClick(picked[0], picked[1]);
+              onHexClick(picked[0], picked[1], e.shiftKey);
             }
           }
+        }}
+        onPointerCancel={() => {
+          setIsPanning(false);
+          hqDragRef.current = null;
+          boxSelectRef.current = null;
+          dragRef.current = null;
+          draw();
         }}
         onPointerLeave={() => {
           if (onHexHover) onHexHover(null);

@@ -14,6 +14,7 @@ export type DerivedResourceType =
   | 'fuel'
   | 'steel'
   | 'hitech'
+  | 'ammo'
   | 'credits';
 
 export type RoadTier = 0 | 1 | 2 | 3; // 0:None, 1:Dirt, 2:Highway, 3:Rail
@@ -49,6 +50,7 @@ export type HexBuildingType =
   | 'steel_mill'
   | 'refinery'
   | 'biofuel_plant'
+  | 'ammo_plant'
   | 'outpost';
 
 export type CityBuildingType =
@@ -60,7 +62,7 @@ export type CityBuildingType =
   | 'hitech_fab'
   | 'power_grid';
 
-export type UnitType = 'inf' | 'eng' | 'tank' | 'art' | 'mech' | 'atomic';
+export type UnitType = 'inf' | 'eng' | 'tank' | 'art' | 'mech' | 'atomic' | 'recon';
 
 export type MapLayerMode = 'terrain' | 'resources' | 'logistics' | 'territory';
 
@@ -138,6 +140,7 @@ export interface HexTile {
   buildings: HexBuilding[];
   buildingProjects: HexConstructionProject[];
   roadProject: HexConstructionProject | null;
+  breachTurn?: number;
 }
 
 export interface RegionPolicy {
@@ -233,15 +236,177 @@ export interface Village {
   lastTargetCityName: string | null;
 }
 
+export interface UnitModel {
+  id: string;
+  lineageId: string;
+  faction: number;
+  chassis: UnitType;
+  name: string;
+  kind: 'personnel' | 'vehicle';
+  fullSize: number;
+  step: number;
+  minFormSize: number;
+  crewPerVehicle: number;
+  cargoPerVehicle: number;
+  weaponTier: number;
+  armorTier: number;
+  mobilityTier: number;
+  softAtk: number;
+  hardAtk: number;
+  penetration: number;
+  armor: number;
+  softArmor: number;
+  softDef: number;
+  hardDef: number;
+  recon: number;
+  concealment: number;
+  mv: number;
+  range: number;
+  softness: number;
+  foodPerTurn: number;
+  fuelPerMove: number;
+  ammoPerAttack: number;
+  supplyCapacity: number;
+  designRoll: number;
+  fieldXp: number;
+  designVersion: number;
+  cost: ResourceCost;
+}
+
 export interface Unit {
   id: number;
+  modelId: string;
   type: UnitType;
   x: number;
   y: number;
   owner: number;
-  hp: number;
+  size: number;
+  hp?: number; // legacy fallback only
   mv: number;
   attacked: boolean;
+  morale: number;
+  readiness: number;
+  experience: number;
+  entrenchment: number;
+  fuel: number;
+  ammo: number;
+  food: number;
+  breakthrough: 0 | 1 | 2;
+  suppression: number;
+  recentLossFrac: number;
+  carriedBy: number | null;
+  cargoUnitId: number | null;
+  isHq: boolean;
+  hqId: number | null;
+  attachedIds: number[];
+  movedThisTurn?: boolean;
+  disembarkedThisTurn?: boolean;
+  raiderResupplying?: boolean;
+  patrolTarget?: [number, number] | null;
+}
+
+export interface ReservePool {
+  faction: number;
+  modelId: string;
+  amount: number;
+  hungryPenalty?: boolean;
+}
+
+export interface TrainingOrder {
+  id: number;
+  faction: number;
+  modelId: string;
+  amount: number;
+  turnsLeft: number;
+  cost: ResourceCost;
+  popReserved: number;
+  hungryPenalty?: boolean;
+}
+
+export interface CasualtyReturnOrder {
+  id: number;
+  faction: number;
+  modelId: string;
+  amount: number;
+  crewAmount: number;
+  turnsLeft: number;
+  source: 'wounded' | 'repair' | 'crew';
+}
+
+export interface BattleStageReport {
+  stage: number;
+  apBefore: number;
+  apAfter: number;
+  intensity: number;
+  breakthroughChance?: number;
+  breakthroughSuccess?: boolean;
+  breachedNow?: boolean;
+  ambush?: boolean;
+  atkEff: number;
+  defEff: number;
+  atkLoss: number;
+  defLoss: number;
+  passLoss: number;
+  atkMoraleDrop: number;
+  defMoraleDrop: number;
+  atkReadinessDrop: number;
+  defReadinessDrop: number;
+  note?: string;
+}
+
+export interface BattleReport {
+  id: number;
+  turn: number;
+  attackerId: number;
+  defenderId: number;
+  attackerName: string;
+  defenderName: string;
+  attackerOwner: number;
+  defenderOwner: number;
+  x: number;
+  y: number;
+  winner: 'attacker' | 'defender';
+  outcome: 'destroyed' | 'routed' | 'held' | 'atk_routed' | 'atk_withdrew';
+  stages: BattleStageReport[];
+  atkStartSize: number;
+  atkEndSize: number;
+  defStartSize: number;
+  defEndSize: number;
+  passLossTotal: number;
+  atkMoraleRecovered: number;
+  breached: boolean;
+  exploitGranted: boolean;
+  apLeft: number;
+  atkAmmoSpent: number;
+  defAmmoSpent: number;
+  atkWoundedQueued: number;
+  defWoundedQueued: number;
+  winnerRepairQueued: number;
+  atkCrewQueued: number;
+  defCrewQueued: number;
+  isAmbush?: boolean;
+}
+
+export interface CombatPreview {
+  canAttack: boolean;
+  reason?: string;
+  accuracy: 'high' | 'medium' | 'low';
+  detection: 0 | 1 | 2;
+  expectedStages: number;
+  apAfterWin: number;
+  notEnoughAp: boolean;
+  defLossAvg: number;
+  defLossMin: number;
+  defLossMax: number;
+  atkLossAvg: number;
+  atkLossMin: number;
+  atkLossMax: number;
+  breakthroughChance: number | null;
+  breakthroughLabel: 'низкий' | 'средний' | 'высокий';
+  hasBreakthroughPenalty: boolean;
+  probableOutcome: 'destroyed' | 'retreat' | 'hold' | 'atk_retreat';
+  ammoCostEst: number;
+  warnings: string[];
 }
 
 export interface FactionStockpile {
@@ -421,6 +586,14 @@ export interface GameState {
   villages: Village[];
   units: Unit[];
   nextUnitId: number;
+  models: UnitModel[];
+  nextModelId: number;
+  reserves: ReservePool[];
+  trainingQueue: TrainingOrder[];
+  nextOrderId: number;
+  returnQueue?: CasualtyReturnOrder[];
+  lastBattleReport?: BattleReport | null;
+  nextReportId?: number;
   stockpiles: FactionStockpile[];
   privateStockpiles: FactionStockpile[];
   autoProcurePrivate: boolean[];
@@ -477,9 +650,22 @@ export type GameAction =
   | { type: 'DEMOLISH_CITY_BUILDING'; cityId: string; building: CityBuildingType }
   | { type: 'CANCEL_DEMOLISH_CITY_BUILDING'; cityId: string; building: CityBuildingType }
   | { type: 'CANCEL_CITY_PROJECT'; cityId: string }
-  | { type: 'RECRUIT_UNIT'; cityId: string; unitType: UnitType }
+  | { type: 'DESIGN_MODEL'; chassis: UnitType; name?: string; weaponTier: number; armorTier: number; mobilityTier: number }
+  | { type: 'REDESIGN_MODEL'; modelId: string; name?: string; weaponTier: number; armorTier: number; mobilityTier: number }
+  | { type: 'REFIT_UNIT'; unitId: number; newModelId: string }
+  | { type: 'RECRUIT_UNIT'; cityId: string; modelId?: string; unitType?: UnitType; asHq?: boolean }
+  | { type: 'TRAIN_RESERVE'; modelId: string; amount: number }
+  | { type: 'CANCEL_TRAINING'; orderId: number }
+  | { type: 'MERGE_UNITS'; fromId: number; toId: number }
+  | { type: 'ATTACH_UNIT'; unitId: number; hqId: number }
+  | { type: 'DETACH_UNIT'; unitId: number }
+  | { type: 'EMBARK_UNIT'; unitId: number; carrierId: number }
+  | { type: 'DISEMBARK_UNIT'; unitId: number; x: number; y: number }
   | { type: 'MOVE_UNIT'; unitId: number; x: number; y: number; remainingMv: number }
   | { type: 'ATTACK_UNIT'; attackerId: number; defenderId: number }
+  | { type: 'GROUP_MOVE'; unitIds: number[]; x: number; y: number }
+  | { type: 'GROUP_ATTACK'; unitIds: number[]; defenderId: number }
+  | { type: 'CLEAR_BATTLE_REPORT' }
   | { type: 'ENGINEER_ROAD'; unitId: number; tier: RoadTier; material?: BuildMaterial }
   | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }
   | { type: 'SUBSIDIZE_REGION'; cityId: string; amount: number }

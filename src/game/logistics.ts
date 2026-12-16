@@ -8,6 +8,7 @@ import {
   getRoadBuildSpec,
   multiplyResourceCost,
 } from './constants';
+import { getPopulationForSize, getUnitModel } from './design';
 import { getNeighbors, hexDistance, hexKey } from './hexMath';
 import type {
   BuildMaterial,
@@ -17,6 +18,7 @@ import type {
   LogisticsSnapshot,
   ResourceCost,
   RoadTier,
+  Unit,
 } from './types';
 
 const ROAD_CAP: Record<RoadTier, number> = {
@@ -46,6 +48,15 @@ export function computeFactionLogistics(
   state: GameState,
   faction: number
 ): LogisticsSnapshot {
+  if (faction < 0) {
+    return {
+      hexes: {},
+      totalGenerated: 0,
+      totalUsed: 0,
+      bottleneckCount: 0,
+      disconnectedCount: 0,
+    };
+  }
   const { width, height, tiles, cities, units } = state;
   const cityAt = new Map<string, typeof cities[number]>();
   for (const c of cities) cityAt.set(hexKey(c.x, c.y), c);
@@ -234,10 +245,14 @@ export function computeFactionLogistics(
     }
   }
   for (const u of units) {
-    if (u.owner !== faction) continue;
+    if (u.owner !== faction || u.carriedBy !== null) continue;
     const uIdx = u.y * width + u.x;
     const unitWeight =
-      u.type === 'inf' || u.type === 'eng' ? 6 : u.type === 'atomic' ? 12 : 10;
+      u.type === 'inf' || u.type === 'eng' || u.type === 'recon'
+        ? 6
+        : u.type === 'atomic'
+          ? 12
+          : 10;
     localDemand[uIdx] += unitWeight;
   }
 
@@ -398,10 +413,22 @@ export function assignRegions(state: GameState): void {
   }
 }
 
+export function getUnitHeadcount(
+  state: Pick<GameState, 'models'>,
+  unit: Unit
+): number {
+  const model = getUnitModel(state, unit);
+  return getPopulationForSize(model, unit.size);
+}
+
 export function reclaimTerritory(state: GameState): void {
   const { width, height, tiles, cities, units } = state;
+  const cityAt = new Map<string, (typeof cities)[number]>();
+  for (const c of cities) {
+    cityAt.set(hexKey(c.x, c.y), c);
+  }
 
-  // Cities and outposts assert permanent control over nearby passable hexes if unowned
+  // Cities and outposts assert control over nearby passable hexes if unowned
   for (const c of cities) {
     if (c.owner < 0) continue;
     tiles[c.y * width + c.x].owner = c.owner;
@@ -427,9 +454,58 @@ export function reclaimTerritory(state: GameState): void {
       }
     }
   }
+
+  // Grounded regular-faction units with >300 personnel project territory influence onto own hex + 1 hex around.
+  // Units with <=300 personnel do not capture or project influence.
+  // If enemy units also project influence onto a hex, a faction wins control only if >= 1.5x stronger.
+  const capturingUnits: { unit: Unit; headcount: number }[] = [];
   for (const u of units) {
-    tiles[u.y * width + u.x].owner = u.owner;
+    if (u.owner < 0 || u.carriedBy !== null) continue;
+    const hc = getUnitHeadcount(state, u);
+    if (hc > 300) {
+      capturingUnits.push({ unit: u, headcount: hc });
+    }
   }
+
+  if (capturingUnits.length > 0) {
+    for (const t of tiles) {
+      if (TERRAIN_MOVE_COST[t.terrain] > 9) continue;
+
+      const influence = new Map<number, number>();
+      let onTileWinnerCheck = new Set<number>();
+
+      for (const { unit, headcount } of capturingUnits) {
+        const d = hexDistance(unit.x, unit.y, t.x, t.y);
+        if (d <= 1) {
+          influence.set(unit.owner, (influence.get(unit.owner) ?? 0) + headcount);
+          if (d === 0) onTileWinnerCheck.add(unit.owner);
+        }
+      }
+
+      if (influence.size === 0) continue;
+
+      const sorted = Array.from(influence.entries()).sort((a, b) => b[1] - a[1]);
+      const [bestF, bestStr] = sorted[0];
+      const secondStr = sorted.length > 1 ? sorted[1][1] : 0;
+
+      // Contested by nearby enemy influence: winner must be at least 1.5x larger
+      if (secondStr > 0 && bestStr < secondStr * 1.5) {
+        continue;
+      }
+
+      // Enemy cities require a capturing unit physically standing on the city hex
+      const cityHere = cityAt.get(hexKey(t.x, t.y));
+      if (cityHere && cityHere.owner >= 0 && cityHere.owner !== bestF && !onTileWinnerCheck.has(bestF)) {
+        continue;
+      }
+
+      if (t.owner !== bestF) {
+        for (const b of t.buildings) b.demolishPending = false;
+        t.owner = bestF;
+      }
+    }
+  }
+
   assignRegions(state);
 }
 
