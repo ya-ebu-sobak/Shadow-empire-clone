@@ -42,12 +42,12 @@ export function deterministicUnitHash(unitId: number, turn: number, viewerFactio
   return (h >>> 0) / 4294967295; // 0..1
 }
 
-export function getUnitCmdEff(state: Pick<GameState, 'units'>, unit: Unit): number {
+export function getUnitCmdEff(state: Pick<GameState, 'units' | 'width'>, unit: Unit): number {
   if (unit.isHq) return 1;
   if (unit.hqId === null || unit.hqId === undefined) return 0.7;
   const hq = state.units.find((u) => u.id === unit.hqId && u.owner === unit.owner && u.isHq);
   if (!hq) return 0.7;
-  const dist = hexDistance(unit.x, unit.y, hq.x, hq.y);
+  const dist = hexDistance(unit.x, unit.y, hq.x, hq.y, state.width);
   return clamp(1 - dist / 6, 0.6, 1);
 }
 
@@ -93,7 +93,7 @@ export function getFortDefenseMult(state: GameState, tile: HexTile): number {
 }
 
 export function isUnitExposed(
-  state: Pick<GameState, 'units' | 'models'>,
+  state: Pick<GameState, 'units' | 'models' | 'width'>,
   unit: Unit,
   inSupply: boolean
 ): boolean {
@@ -111,7 +111,7 @@ export function isUnitExposed(
       other.cargoUnitId !== null &&
       state.units.some((p) => p.id === other.cargoUnitId);
     if (!isFoot && !isMountedMech) return false;
-    return hexDistance(unit.x, unit.y, other.x, other.y) <= 1;
+    return hexDistance(unit.x, unit.y, other.x, other.y, state.width) <= 1;
   });
 
   return !hasCover;
@@ -130,7 +130,7 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
     if (u.owner !== viewerFaction || u.carriedBy !== null) continue;
     const model = getUnitModel(state, u);
     const radius = RECON_RADIUS[u.type] + (u.isHq ? 1 : 0);
-    const d = hexDistance(u.x, u.y, tx, ty);
+    const d = hexDistance(u.x, u.y, tx, ty, state.width);
     if (d <= radius) {
       const unitRecon = model.recon + (u.isHq ? 2 : 0);
       score += unitRecon + (d === 0 ? 1 : 0);
@@ -147,7 +147,7 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
     }
   }
   for (const c of state.cities) {
-    if (c.owner === viewerFaction && hexDistance(c.x, c.y, tx, ty) <= 4) {
+    if (c.owner === viewerFaction && hexDistance(c.x, c.y, tx, ty, state.width) <= 4) {
       score += c.x === tx && c.y === ty ? 5 : 2;
     }
   }
@@ -155,7 +155,7 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
     if (
       t.owner === viewerFaction &&
       t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0) &&
-      hexDistance(t.x, t.y, tx, ty) <= 3
+      hexDistance(t.x, t.y, tx, ty, state.width) <= 3
     ) {
       score += 2;
     }
@@ -208,7 +208,7 @@ export function findRetreatHex(
   const occ = new Set(
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
   );
-  const curDist = hexDistance(unit.x, unit.y, threatX, threatY);
+  const curDist = hexDistance(unit.x, unit.y, threatX, threatY, state.width);
   const candidates: { x: number; y: number; score: number }[] = [];
 
   for (const [nx, ny] of getNeighbors(unit.x, unit.y, state.width, state.height)) {
@@ -222,7 +222,7 @@ export function findRetreatHex(
     if (tileCity && tileCity.owner !== -1 && tileCity.owner !== unit.owner) continue;
     if (tile.owner !== -1 && tile.owner !== unit.owner) continue;
 
-    const newDist = hexDistance(nx, ny, threatX, threatY);
+    const newDist = hexDistance(nx, ny, threatX, threatY, state.width);
     let score = (newDist - curDist) * 10;
     if (tile.owner === unit.owner) score += 4;
     if (tile.road > 0) score += 2;
@@ -319,7 +319,7 @@ export function resolveCombat(
 
   const isAmbush = Boolean(opts.isAmbush);
   const isIndirectArtillery = atk.type === 'art' && !isAmbush;
-  const dist = hexDistance(atk.x, atk.y, def.x, def.y);
+  const dist = hexDistance(atk.x, atk.y, def.x, def.y, state.width);
   const targetHasArtillery = def.type === 'art' || def.type === 'atomic';
   const defCanReturnFire = isIndirectArtillery
     ? targetHasArtillery && dist <= defModel.range
@@ -350,7 +350,7 @@ export function resolveCombat(
       u.owner === atk.owner &&
       u.id !== atk.id &&
       u.carriedBy === null &&
-      hexDistance(u.x, u.y, def.x, def.y) === 1
+      hexDistance(u.x, u.y, def.x, def.y, state.width) === 1
   ).length;
   const flankBonus = Math.min(0.24, flankCount * 0.08);
 
@@ -930,7 +930,7 @@ export function computeCombatPreview(
   if (atk.ammo <= 0.01) {
     return emptyFail('Нет боеприпасов', detInfo.level);
   }
-  const dist = hexDistance(atk.x, atk.y, def.x, def.y);
+  const dist = hexDistance(atk.x, atk.y, def.x, def.y, state.width);
   if (dist > atkModel.range) {
     return emptyFail(`Вне дальности (нужно ≤ ${atkModel.range} гекс.)`, detInfo.level);
   }

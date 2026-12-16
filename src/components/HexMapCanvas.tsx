@@ -22,6 +22,9 @@ import {
   hexCenter,
   hexKey,
   riverEdgeKey,
+  wrapDeltaX,
+  wrapWorldWidth,
+  wrapX,
 } from '../game/hexMath';
 import type {
   GameState,
@@ -190,22 +193,44 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
+  const normalizeCamX = useCallback(
+    (rawX: number, z: number) => {
+      const periodPx = wrapWorldWidth(state.width) * z;
+      if (periodPx <= 0) return rawX;
+      return (((rawX % periodPx) + periodPx) % periodPx) - periodPx;
+    },
+    [state.width]
+  );
+
+  const clampCamY = useCallback(
+    (rawY: number, z: number) => {
+      const cv = canvasRef.current;
+      if (!cv) return rawY;
+      const h = cv.clientHeight;
+      const mapH = state.height * HEX_SIZE * 1.5 + HEX_SIZE * 0.5;
+      const minY = h * 0.2 - mapH * z;
+      const maxY = h * 0.8;
+      return Math.max(minY, Math.min(maxY, rawY));
+    },
+    [state.height]
+  );
+
   const fitCamera = useCallback(() => {
     const cv = canvasRef.current;
     if (!cv) return;
     const w = cv.clientWidth;
     const h = cv.clientHeight;
     if (w <= 0 || h <= 0) return;
-    const mapW = state.width * HEX_SIZE * 1.75 + HEX_SIZE * 2;
-    const mapH = state.height * HEX_SIZE * 1.5 + HEX_SIZE * 2;
+    const mapW = wrapWorldWidth(state.width);
+    const mapH = state.height * HEX_SIZE * 1.5 + HEX_SIZE * 0.5;
     const z = Math.max(0.45, Math.min(w / mapW, h / mapH, 1.55) * 0.94);
     camRef.current = {
       z,
-      x: (w - mapW * z) / 2 + HEX_SIZE * 0.5 * z,
-      y: (h - mapH * z) / 2 + HEX_SIZE * 0.3 * z,
+      x: normalizeCamX((w - mapW * z) / 2, z),
+      y: (h - mapH * z) / 2,
     };
     setRenderTick((t) => t + 1);
-  }, [state.width, state.height]);
+  }, [state.width, state.height, normalizeCamX]);
 
   useEffect(() => {
     const key = `${state.width}x${state.height}-${state.config.seed}`;
@@ -226,11 +251,11 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const cam = camRef.current;
     camRef.current = {
       ...cam,
-      x: w / 2 - cx * cam.z,
-      y: h / 2 - cy * cam.z,
+      x: normalizeCamX(w / 2 - cx * cam.z, cam.z),
+      y: clampCamY(h / 2 - cy * cam.z, cam.z),
     };
     setRenderTick((t) => t + 1);
-  }, [focusHex]);
+  }, [focusHex, normalizeCamX, clampCamY]);
 
   const draw = useCallback(() => {
     const cv = canvasRef.current;
@@ -257,85 +282,102 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const cam = camRef.current;
     ctx.setTransform(dp * cam.z, 0, 0, dp * cam.z, dp * cam.x, dp * cam.y);
 
+    const wrapW = wrapWorldWidth(state.width);
+    const margin = HEX_SIZE * 3;
+    const visMinWx = (0 - cam.x) / cam.z - margin;
+    const visMaxWx = (w - cam.x) / cam.z + margin;
+    const minK = Math.floor((visMinWx - wrapW - HEX_SIZE * 2) / wrapW);
+    const maxK = Math.ceil((visMaxWx + HEX_SIZE * 2) / wrapW);
+    const shifts: number[] = [];
+    for (let k = minK; k <= maxK; k++) {
+      shifts.push(k * wrapW);
+    }
+
     // 1. Base Hex Terrain + Layer Overlays
     for (const tile of state.tiles) {
       const k = hexKey(tile.x, tile.y);
       const isVis = visible.has(k);
-      const [cx, cy] = hexCenter(tile.x, tile.y);
-      drawHexPath(ctx, cx, cy, HEX_SIZE - 0.8);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
 
-      ctx.fillStyle = TERRAIN_COLORS[tile.terrain];
-      ctx.fill();
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-      if (tile.terrain === 6) {
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
-        ctx.fill();
-        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(cx - 10, cy + 4);
-        ctx.lineTo(cx - 2, cy - 8);
-        ctx.lineTo(cx + 5, cy + 2);
-        ctx.lineTo(cx + 11, cy - 5);
-        ctx.stroke();
         drawHexPath(ctx, cx, cy, HEX_SIZE - 0.8);
-      }
 
-      if (tile.terrain === 7) {
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(cx - 9, cy - 1);
-        ctx.lineTo(cx - 2, cy - 7);
-        ctx.lineTo(cx + 3, cy - 1);
-        ctx.lineTo(cx + 10, cy - 5);
-        ctx.moveTo(cx - 4, cy + 6);
-        ctx.lineTo(cx + 4, cy + 1);
-        ctx.lineTo(cx + 8, cy + 6);
-        ctx.stroke();
-      }
-
-      if (!isVis) {
-        ctx.fillStyle = 'rgba(10, 14, 18, 0.62)';
+        ctx.fillStyle = TERRAIN_COLORS[tile.terrain];
         ctx.fill();
-      } else {
-        if (layer === 'resources' && !tile.deposit && tile.terrain !== 2 && ruinsTotal(tile.ruins) <= 0) {
-          ctx.fillStyle = 'rgba(10, 14, 18, 0.42)';
+
+        if (tile.terrain === 6) {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
           ctx.fill();
-        } else if (layer === 'territory') {
-          if (tile.owner >= 0) {
-            ctx.fillStyle = FACTION_COLORS[tile.owner] + '38';
+          ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx - 10, cy + 4);
+          ctx.lineTo(cx - 2, cy - 8);
+          ctx.lineTo(cx + 5, cy + 2);
+          ctx.lineTo(cx + 11, cy - 5);
+          ctx.stroke();
+          drawHexPath(ctx, cx, cy, HEX_SIZE - 0.8);
+        }
+
+        if (tile.terrain === 7) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(cx - 9, cy - 1);
+          ctx.lineTo(cx - 2, cy - 7);
+          ctx.lineTo(cx + 3, cy - 1);
+          ctx.lineTo(cx + 10, cy - 5);
+          ctx.moveTo(cx - 4, cy + 6);
+          ctx.lineTo(cx + 4, cy + 1);
+          ctx.lineTo(cx + 8, cy + 6);
+          ctx.stroke();
+        }
+
+        if (!isVis) {
+          ctx.fillStyle = 'rgba(10, 14, 18, 0.62)';
+          ctx.fill();
+        } else {
+          if (layer === 'resources' && !tile.deposit && tile.terrain !== 2 && ruinsTotal(tile.ruins) <= 0) {
+            ctx.fillStyle = 'rgba(10, 14, 18, 0.42)';
             ctx.fill();
-          }
-          const logi = logistics.hexes[k];
-          if (tile.owner === viewerFaction && logi?.inSupply) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
-            ctx.fill();
-          }
-        } else if (layer === 'logistics') {
-          const logi = logistics.hexes[k];
-          if (tile.owner === viewerFaction && logi && logi.availableLis > 0) {
-            ctx.fillStyle = logi.isBottleneck
-              ? 'rgba(239, 68, 68, 0.36)'
-              : logi.efficiency < 0.9
-                ? 'rgba(245, 158, 11, 0.28)'
-                : 'rgba(34, 197, 94, 0.22)';
-            ctx.fill();
-          } else {
-            ctx.fillStyle = 'rgba(10, 14, 18, 0.35)';
-            ctx.fill();
+          } else if (layer === 'territory') {
+            if (tile.owner >= 0) {
+              ctx.fillStyle = FACTION_COLORS[tile.owner] + '38';
+              ctx.fill();
+            }
+            const logi = logistics.hexes[k];
+            if (tile.owner === viewerFaction && logi?.inSupply) {
+              ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+              ctx.fill();
+            }
+          } else if (layer === 'logistics') {
+            const logi = logistics.hexes[k];
+            if (tile.owner === viewerFaction && logi && logi.availableLis > 0) {
+              ctx.fillStyle = logi.isBottleneck
+                ? 'rgba(239, 68, 68, 0.36)'
+                : logi.efficiency < 0.9
+                  ? 'rgba(245, 158, 11, 0.28)'
+                  : 'rgba(34, 197, 94, 0.22)';
+              ctx.fill();
+            } else {
+              ctx.fillStyle = 'rgba(10, 14, 18, 0.35)';
+              ctx.fill();
+            }
           }
         }
-      }
 
-      if (reachable?.has(k)) {
-        ctx.fillStyle = 'rgba(224, 138, 60, 0.36)';
-        ctx.fill();
-      }
+        if (reachable?.has(k)) {
+          ctx.fillStyle = 'rgba(224, 138, 60, 0.36)';
+          ctx.fill();
+        }
 
-      ctx.strokeStyle = 'rgba(15, 20, 25, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+        ctx.strokeStyle = 'rgba(15, 20, 25, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     }
 
     // 1.5 Hex-Edge Rivers (drawn before borders so borders remain clearly visible!)
@@ -356,34 +398,43 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         let edgeIdx = -1;
         for (let e = 0; e < 6; e++) {
           const [dx, dy] = dirs[EDGE_TO_DIR[e]];
-          if (x1 + dx === x2 && y1 + dy === y2) {
+          if (wrapX(x1 + dx, state.width) === x2 && y1 + dy === y2) {
             edgeIdx = e;
             break;
           }
         }
         if (edgeIdx < 0) continue;
 
-        const [cx, cy] = hexCenter(x1, y1);
+        const [baseCx, cy] = hexCenter(x1, y1);
         const a1 = (Math.PI / 180) * (60 * edgeIdx - 30);
         const a2 = (Math.PI / 180) * (60 * ((edgeIdx + 1) % 6) - 30);
-        const vx1 = cx + HEX_SIZE * Math.cos(a1);
-        const vy1 = cy + HEX_SIZE * Math.sin(a1);
-        const vx2 = cx + HEX_SIZE * Math.cos(a2);
-        const vy2 = cy + HEX_SIZE * Math.sin(a2);
+        const dx1 = HEX_SIZE * Math.cos(a1);
+        const dy1 = HEX_SIZE * Math.sin(a1);
+        const dx2 = HEX_SIZE * Math.cos(a2);
+        const dy2 = HEX_SIZE * Math.sin(a2);
 
-        ctx.strokeStyle = '#0C2D48';
-        ctx.lineWidth = 4.8;
-        ctx.beginPath();
-        ctx.moveTo(vx1, vy1);
-        ctx.lineTo(vx2, vy2);
-        ctx.stroke();
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          const vx1 = cx + dx1;
+          const vy1 = cy + dy1;
+          const vx2 = cx + dx2;
+          const vy2 = cy + dy2;
 
-        ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 2.6;
-        ctx.beginPath();
-        ctx.moveTo(vx1, vy1);
-        ctx.lineTo(vx2, vy2);
-        ctx.stroke();
+          ctx.strokeStyle = '#0C2D48';
+          ctx.lineWidth = 4.8;
+          ctx.beginPath();
+          ctx.moveTo(vx1, vy1);
+          ctx.lineTo(vx2, vy2);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#38BDF8';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.moveTo(vx1, vy1);
+          ctx.lineTo(vx2, vy2);
+          ctx.stroke();
+        }
       }
       ctx.restore();
     }
@@ -393,14 +444,14 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (tile.owner < 0) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k) && tile.owner !== viewerFaction) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const dirs = DIRS_ODD_R[tile.y & 1];
 
       for (let edge = 0; edge < 6; edge++) {
         const [dx, dy] = dirs[EDGE_TO_DIR[edge]];
-        const nx = tile.x + dx;
+        const nx = wrapX(tile.x + dx, state.width);
         const ny = tile.y + dy;
-        const outOfBounds = nx < 0 || ny < 0 || nx >= state.width || ny >= state.height;
+        const outOfBounds = ny < 0 || ny >= state.height;
         const neighborOwner = outOfBounds
           ? -2
           : state.tiles[ny * state.width + nx].owner;
@@ -411,27 +462,36 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
         const a1 = (Math.PI / 180) * (60 * edge - 30);
         const a2 = (Math.PI / 180) * (60 * ((edge + 1) % 6) - 30);
-        const x1 = cx + borderR * Math.cos(a1);
-        const y1 = cy + borderR * Math.sin(a1);
-        const x2 = cx + borderR * Math.cos(a2);
-        const y2 = cy + borderR * Math.sin(a2);
+        const ox1 = borderR * Math.cos(a1);
+        const oy1 = borderR * Math.sin(a1);
+        const ox2 = borderR * Math.cos(a2);
+        const oy2 = borderR * Math.sin(a2);
 
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
-        ctx.lineWidth = onRiverEdge ? 3.8 : 4.2;
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          const x1 = cx + ox1;
+          const y1 = cy + oy1;
+          const x2 = cx + ox2;
+          const y2 = cy + oy2;
 
-        ctx.strokeStyle = FACTION_COLORS[tile.owner];
-        ctx.lineWidth = 2.4;
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
-        ctx.restore();
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
+          ctx.lineWidth = onRiverEdge ? 3.8 : 4.2;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          ctx.strokeStyle = FACTION_COLORS[tile.owner];
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
 
@@ -441,14 +501,14 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         if (tile.owner < 0 || !tile.regionCityId) continue;
         const k = hexKey(tile.x, tile.y);
         if (!visible.has(k) && tile.owner !== viewerFaction) continue;
-        const [cx, cy] = hexCenter(tile.x, tile.y);
+        const [baseCx, cy] = hexCenter(tile.x, tile.y);
         const dirs = DIRS_ODD_R[tile.y & 1];
 
         for (let edge = 0; edge < 6; edge++) {
           const [dx, dy] = dirs[EDGE_TO_DIR[edge]];
-          const nx = tile.x + dx;
+          const nx = wrapX(tile.x + dx, state.width);
           const ny = tile.y + dy;
-          if (nx < 0 || ny < 0 || nx >= state.width || ny >= state.height) continue;
+          if (ny < 0 || ny >= state.height) continue;
           const nt = state.tiles[ny * state.width + nx];
           if (nt.owner !== tile.owner || !nt.regionCityId || nt.regionCityId === tile.regionCityId) {
             continue;
@@ -457,15 +517,24 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           const borderR = onRiverEdge ? HEX_SIZE - 3.6 : HEX_SIZE - 2.5;
           const a1 = (Math.PI / 180) * (60 * edge - 30);
           const a2 = (Math.PI / 180) * (60 * ((edge + 1) % 6) - 30);
-          ctx.save();
-          ctx.strokeStyle = 'rgba(230, 237, 243, 0.55)';
-          ctx.lineWidth = 1.4;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(cx + borderR * Math.cos(a1), cy + borderR * Math.sin(a1));
-          ctx.lineTo(cx + borderR * Math.cos(a2), cy + borderR * Math.sin(a2));
-          ctx.stroke();
-          ctx.restore();
+          const ox1 = borderR * Math.cos(a1);
+          const oy1 = borderR * Math.sin(a1);
+          const ox2 = borderR * Math.cos(a2);
+          const oy2 = borderR * Math.sin(a2);
+
+          for (const shiftX of shifts) {
+            const cx = baseCx + shiftX;
+            if (cx < visMinWx || cx > visMaxWx) continue;
+            ctx.save();
+            ctx.strokeStyle = 'rgba(230, 237, 243, 0.55)';
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(cx + ox1, cy + oy1);
+            ctx.lineTo(cx + ox2, cy + oy2);
+            ctx.stroke();
+            ctx.restore();
+          }
         }
       }
     }
@@ -475,25 +544,36 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (tile.road === 0) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const logi = logistics.hexes[k];
       const bottleneck = Boolean(logi?.isBottleneck);
 
-      let connectedAny = false;
+      const links: { dx: number; ncy: number; tier: RoadTier }[] = [];
       for (const [nx, ny] of getNeighbors(tile.x, tile.y, state.width, state.height)) {
         const nt = state.tiles[ny * state.width + nx];
         if (nt.road > 0 && visible.has(hexKey(nx, ny))) {
-          const [ncx, ncy] = hexCenter(nx, ny);
-          const linkTier = Math.min(tile.road, nt.road) as RoadTier;
-          drawRoadLink(ctx, cx, cy, ncx, ncy, linkTier, bottleneck, layer === 'logistics');
-          connectedAny = true;
+          const [rawNcx, ncy] = hexCenter(nx, ny);
+          links.push({
+            dx: wrapDeltaX(rawNcx - baseCx, wrapW),
+            ncy,
+            tier: Math.min(tile.road, nt.road) as RoadTier,
+          });
         }
       }
-      if (!connectedAny) {
-        ctx.fillStyle = tile.road === 3 ? '#E2E8F0' : tile.road === 2 ? '#E08A3C' : '#9A7B4F';
-        ctx.beginPath();
-        ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
-        ctx.fill();
+
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+        if (links.length > 0) {
+          for (const link of links) {
+            drawRoadLink(ctx, cx, cy, cx + link.dx, link.ncy, link.tier, bottleneck, layer === 'logistics');
+          }
+        } else {
+          ctx.fillStyle = tile.road === 3 ? '#E2E8F0' : tile.road === 2 ? '#E08A3C' : '#9A7B4F';
+          ctx.beginPath();
+          ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
@@ -503,67 +583,93 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (!rp) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k) && rp.faction !== viewerFaction) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const logi = logistics.hexes[k];
       const hasDelivery = rp.engineerCarried || (logi?.storageDeliveryLis ?? 0) > 0 || rp.materialsDelivered >= rp.materialsTotal;
 
-      ctx.save();
-      ctx.strokeStyle = hasDelivery ? '#F59E0B' : '#EF4444';
-      ctx.lineWidth = 2.6;
-      ctx.setLineDash([4, 3]);
-      ctx.lineCap = 'round';
-
-      let linked = false;
+      const projLinks: { dx: number; ncy: number }[] = [];
       for (const [nx, ny] of getNeighbors(tile.x, tile.y, state.width, state.height)) {
         const nt = state.tiles[ny * state.width + nx];
         if (nt.road > 0 || nt.roadProject) {
-          const [ncx, ncy] = hexCenter(nx, ny);
-          ctx.beginPath();
-          ctx.moveTo(cx, cy);
-          ctx.lineTo((cx + ncx) / 2, (cy + ncy) / 2);
-          ctx.stroke();
-          linked = true;
+          const [rawNcx, ncy] = hexCenter(nx, ny);
+          projLinks.push({ dx: wrapDeltaX(rawNcx - baseCx, wrapW), ncy });
         }
       }
-      if (!linked) {
+
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+
+        ctx.save();
+        ctx.strokeStyle = hasDelivery ? '#F59E0B' : '#EF4444';
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([4, 3]);
+        ctx.lineCap = 'round';
+
+        if (projLinks.length > 0) {
+          for (const pl of projLinks) {
+            ctx.beginPath();
+            ctx.moveTo(cx, cy);
+            ctx.lineTo(cx + pl.dx / 2, (cy + pl.ncy) / 2);
+            ctx.stroke();
+          }
+        } else {
+          ctx.beginPath();
+          ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#0F1419';
         ctx.beginPath();
-        ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-        ctx.stroke();
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = hasDelivery ? '#F59E0B' : '#EF4444';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
-      ctx.setLineDash([]);
-      ctx.fillStyle = '#0F1419';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = hasDelivery ? '#F59E0B' : '#EF4444';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
     }
 
     // 2.5 Road Dragging Preview Path
     if (roadPreviewPath && roadPreviewPath.length > 0) {
+      const unwrappedPath: [number, number][] = [];
+      for (let i = 0; i < roadPreviewPath.length; i++) {
+        const [rx, ry] = hexCenter(roadPreviewPath[i][0], roadPreviewPath[i][1]);
+        if (i === 0) {
+          unwrappedPath.push([rx, ry]);
+        } else {
+          const prevX = unwrappedPath[i - 1][0];
+          unwrappedPath.push([prevX + wrapDeltaX(rx - prevX, wrapW), ry]);
+        }
+      }
+
       ctx.save();
       for (const [px, py] of roadPreviewPath) {
-        const [cx, cy] = hexCenter(px, py);
-        drawHexPath(ctx, cx, cy, HEX_SIZE - 2);
-        ctx.fillStyle = 'rgba(224, 138, 60, 0.25)';
-        ctx.fill();
+        const [baseCx, cy] = hexCenter(px, py);
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          drawHexPath(ctx, cx, cy, HEX_SIZE - 2);
+          ctx.fillStyle = 'rgba(224, 138, 60, 0.25)';
+          ctx.fill();
+        }
       }
-      if (roadPreviewPath.length > 1) {
+      if (unwrappedPath.length > 1) {
         ctx.strokeStyle = '#E08A3C';
         ctx.lineWidth = 4;
         ctx.setLineDash([6, 4]);
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
-        ctx.beginPath();
-        roadPreviewPath.forEach(([px, py], i) => {
-          const [cx, cy] = hexCenter(px, py);
-          if (i === 0) ctx.moveTo(cx, cy);
-          else ctx.lineTo(cx, cy);
-        });
-        ctx.stroke();
+        for (let k = minK - 1; k <= maxK + 1; k++) {
+          const shiftX = k * wrapW;
+          ctx.beginPath();
+          unwrappedPath.forEach(([ux, uy], i) => {
+            if (i === 0) ctx.moveTo(ux + shiftX, uy);
+            else ctx.lineTo(ux + shiftX, uy);
+          });
+          ctx.stroke();
+        }
       }
       ctx.restore();
     }
@@ -573,38 +679,43 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (!tile.deposit) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const meta = RAW_RESOURCE_META[tile.deposit.type];
       const isResourcesLayer = layer === 'resources';
 
-      const bx = isResourcesLayer ? cx : cx - 12;
-      const by = isResourcesLayer ? cy - 2 : cy - 11;
-      const rad = isResourcesLayer ? 11.5 : 8;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-      ctx.save();
-      ctx.fillStyle = '#0F1419';
-      ctx.strokeStyle = tile.deposit.reserves <= 0 ? '#475569' : meta.color;
-      ctx.lineWidth = isResourcesLayer ? 2 : 1.4;
-      ctx.beginPath();
-      ctx.arc(bx, by, rad, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+        const bx = isResourcesLayer ? cx : cx - 12;
+        const by = isResourcesLayer ? cy - 2 : cy - 11;
+        const rad = isResourcesLayer ? 11.5 : 8;
 
-      ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : meta.color;
-      ctx.font = isResourcesLayer
-        ? '700 8.5px "JetBrains Mono", monospace'
-        : '700 7px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(meta.symbol, bx, by + 0.5);
+        ctx.save();
+        ctx.fillStyle = '#0F1419';
+        ctx.strokeStyle = tile.deposit.reserves <= 0 ? '#475569' : meta.color;
+        ctx.lineWidth = isResourcesLayer ? 2 : 1.4;
+        ctx.beginPath();
+        ctx.arc(bx, by, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
 
-      if (isResourcesLayer) {
-        const stars = tile.deposit.reserves <= 0 ? '0' : 'I'.repeat(tile.deposit.richness);
-        ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : '#E6EDF3';
-        ctx.font = '600 8px "JetBrains Mono", monospace';
-        ctx.fillText(`${meta.symbol} ${stars}`, cx, cy + 16);
+        ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : meta.color;
+        ctx.font = isResourcesLayer
+          ? '700 8.5px "JetBrains Mono", monospace'
+          : '700 7px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(meta.symbol, bx, by + 0.5);
+
+        if (isResourcesLayer) {
+          const stars = tile.deposit.reserves <= 0 ? '0' : 'I'.repeat(tile.deposit.richness);
+          ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : '#E6EDF3';
+          ctx.font = '600 8px "JetBrains Mono", monospace';
+          ctx.fillText(`${meta.symbol} ${stars}`, cx, cy + 16);
+        }
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // 3.5 Ruins Markers (Diamond markers across all layers; pulsing ring for unexploited owned ruins)
@@ -615,11 +726,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (rem <= 0 || !tile.ruins) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const isCityHex = cityKeys.has(k);
       const isRes = layer === 'resources';
-      const rx = isCityHex ? cx - 13 : isRes ? cx : cx + 11;
-      const ry = isCityHex ? cy - 13 : isRes ? cy - 2 : cy - 11;
       const sz = isRes && !isCityHex ? 12 : 8;
 
       const ratio = rem / Math.max(1, tile.ruins.maxTotal);
@@ -629,41 +738,49 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         !tile.buildings.some((b) => b.type === 'recycler') &&
         !tile.buildingProjects.some((p) => p.buildingType === 'recycler');
 
-      ctx.save();
-      if (ringUnexploited) {
-        ctx.strokeStyle = `rgba(250, 204, 21, ${(0.35 + pulsePhase * 0.55).toFixed(2)})`;
-        ctx.lineWidth = 1.5 + pulsePhase * 1.1;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+
+        const rx = isCityHex ? cx - 13 : isRes ? cx : cx + 11;
+        const ry = isCityHex ? cy - 13 : isRes ? cy - 2 : cy - 11;
+
+        ctx.save();
+        if (ringUnexploited) {
+          ctx.strokeStyle = `rgba(250, 204, 21, ${(0.35 + pulsePhase * 0.55).toFixed(2)})`;
+          ctx.lineWidth = 1.5 + pulsePhase * 1.1;
+          ctx.beginPath();
+          ctx.arc(rx, ry, sz + 2.5 + pulsePhase * 3.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = isHalfOrMore ? '#1C1917' : '#161412';
+        ctx.strokeStyle = isHalfOrMore ? '#FACC15' : '#92702A';
+        ctx.lineWidth = isRes ? 2 : 1.4;
         ctx.beginPath();
-        ctx.arc(rx, ry, sz + 2.5 + pulsePhase * 3.5, 0, Math.PI * 2);
+        ctx.moveTo(rx, ry - sz);
+        ctx.lineTo(rx + sz, ry);
+        ctx.lineTo(rx, ry + sz);
+        ctx.lineTo(rx - sz, ry);
+        ctx.closePath();
+        ctx.fill();
         ctx.stroke();
+
+        ctx.fillStyle = isHalfOrMore ? '#FACC15' : '#A1824A';
+        ctx.font = isRes && !isCityHex
+          ? '700 8.5px "JetBrains Mono", monospace'
+          : '700 7px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('R', rx, ry + 0.5);
+
+        if (isRes && !isCityHex) {
+          ctx.fillStyle = isHalfOrMore ? '#FDE047' : '#A1824A';
+          ctx.font = '600 8px "JetBrains Mono", monospace';
+          ctx.fillText(`R ${Math.round(rem)}`, cx, cy + 16);
+        }
+        ctx.restore();
       }
-
-      ctx.fillStyle = isHalfOrMore ? '#1C1917' : '#161412';
-      ctx.strokeStyle = isHalfOrMore ? '#FACC15' : '#92702A';
-      ctx.lineWidth = isRes ? 2 : 1.4;
-      ctx.beginPath();
-      ctx.moveTo(rx, ry - sz);
-      ctx.lineTo(rx + sz, ry);
-      ctx.lineTo(rx, ry + sz);
-      ctx.lineTo(rx - sz, ry);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = isHalfOrMore ? '#FACC15' : '#A1824A';
-      ctx.font = isRes && !isCityHex
-        ? '700 8.5px "JetBrains Mono", monospace'
-        : '700 7px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('R', rx, ry + 0.5);
-
-      if (isRes && !isCityHex) {
-        ctx.fillStyle = isHalfOrMore ? '#FDE047' : '#A1824A';
-        ctx.font = '600 8px "JetBrains Mono", monospace';
-        ctx.fillText(`R ${Math.round(rem)}`, cx, cy + 16);
-      }
-      ctx.restore();
     }
 
     // 4. Hex Buildings (Outside Cities, plus compact badge for city-hex Recyclers)
@@ -671,100 +788,26 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (tile.buildings.length === 0) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const ownerColor = tile.owner >= 0 ? FACTION_COLORS[tile.owner] : '#94A3B8';
       const logi = logistics.hexes[k];
       const onCity = cityKeys.has(k);
       const count = tile.buildings.length;
 
-      if (count === 1) {
-        const b = tile.buildings[0];
-        const def = HEX_BUILDING_DEFS[b.type];
-        const noNetwork =
-          tile.owner === viewerFaction &&
-          def.lisDemand > 0 &&
-          (!logi || logi.availableLis <= 0);
-        const isPrivate = b.ownership === 'private';
-        const boxX = onCity ? cx + 6 : cx - 10;
-        const boxY = onCity ? cy - 19 : cy + 3;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-        ctx.save();
-        ctx.fillStyle = b.paused ? '#334155' : isPrivate ? '#1C222B' : '#182028';
-        ctx.strokeStyle = b.demolishPending
-          ? '#EF4444'
-          : noNetwork
-            ? '#EF4444'
-            : isPrivate
-              ? '#FACC15'
-              : ownerColor;
-        ctx.lineWidth = 1.6;
-        ctx.fillRect(boxX, boxY, 20, 11);
-        ctx.strokeRect(boxX, boxY, 20, 11);
-
-        const labelText =
-          b.type === 'deep_extractor' && b.resource
-            ? `∞${RAW_RESOURCE_META[b.resource].symbol}`
-            : def.short;
-        ctx.fillStyle = b.paused
-          ? '#94A3B8'
-          : b.type === 'deep_extractor' && b.resource
-            ? RAW_RESOURCE_META[b.resource].color
-            : isPrivate
-              ? '#FEF08A'
-              : '#E6EDF3';
-        ctx.font =
-          labelText.length > 3
-            ? '700 6px "JetBrains Mono", monospace'
-            : '700 7.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(labelText, boxX + 10, boxY + 5.8);
-
-        for (let lv = 0; lv < b.level; lv++) {
-          ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-          ctx.fillRect(boxX + 1.5 + lv * 2.5, boxY - 2, 2, 2);
-        }
-
-        if (isPrivate) {
-          ctx.fillStyle = '#FACC15';
-          ctx.fillRect(boxX - 2, boxY - 2, 6, 6);
-          ctx.fillStyle = '#0F1419';
-          ctx.font = 'bold 5.5px sans-serif';
-          ctx.fillText('Ч', boxX + 1, boxY + 1.3);
-        }
-
-        if (noNetwork) {
-          ctx.fillStyle = '#EF4444';
-          ctx.beginPath();
-          ctx.arc(boxX + 21, boxY, 4.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#fff';
-          ctx.font = 'bold 7px sans-serif';
-          ctx.fillText('!', boxX + 21, boxY + 0.5);
-        }
-        ctx.restore();
-      } else {
-        const shown = count > 4 ? tile.buildings.slice(0, 3) : tile.buildings.slice(0, 4);
-        const bw = 17;
-        const bh = 10;
-        const gapX = 2;
-        const gapY = 3;
-        const cols = 2;
-        const totalW = cols * bw + gapX;
-        const baseX = onCity ? cx + 3 : cx - totalW / 2;
-        const baseY = onCity ? cy - 22 : count <= 2 ? cy + 3 : cy - 4;
-
-        shown.forEach((b, idx) => {
+        if (count === 1) {
+          const b = tile.buildings[0];
           const def = HEX_BUILDING_DEFS[b.type];
           const noNetwork =
             tile.owner === viewerFaction &&
             def.lisDemand > 0 &&
             (!logi || logi.availableLis <= 0);
           const isPrivate = b.ownership === 'private';
-          const col = idx % 2;
-          const row = Math.floor(idx / 2);
-          const boxX = baseX + col * (bw + gapX);
-          const boxY = baseY + row * (bh + gapY);
+          const boxX = onCity ? cx + 6 : cx - 10;
+          const boxY = onCity ? cy - 19 : cy + 3;
 
           ctx.save();
           ctx.fillStyle = b.paused ? '#334155' : isPrivate ? '#1C222B' : '#182028';
@@ -775,9 +818,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               : isPrivate
                 ? '#FACC15'
                 : ownerColor;
-          ctx.lineWidth = 1.4;
-          ctx.fillRect(boxX, boxY, bw, bh);
-          ctx.strokeRect(boxX, boxY, bw, bh);
+          ctx.lineWidth = 1.6;
+          ctx.fillRect(boxX, boxY, 20, 11);
+          ctx.strokeRect(boxX, boxY, 20, 11);
 
           const labelText =
             b.type === 'deep_extractor' && b.resource
@@ -792,52 +835,131 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
                 : '#E6EDF3';
           ctx.font =
             labelText.length > 3
-              ? '700 5.5px "JetBrains Mono", monospace'
-              : '700 6.5px "JetBrains Mono", monospace';
+              ? '700 6px "JetBrains Mono", monospace'
+              : '700 7.5px "JetBrains Mono", monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(labelText, boxX + bw / 2, boxY + bh / 2 + 0.4);
+          ctx.fillText(labelText, boxX + 10, boxY + 5.8);
 
           for (let lv = 0; lv < b.level; lv++) {
             ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-            ctx.fillRect(boxX + 1 + lv * 2.3, boxY - 2, 1.8, 2);
+            ctx.fillRect(boxX + 1.5 + lv * 2.5, boxY - 2, 2, 2);
           }
 
           if (isPrivate) {
             ctx.fillStyle = '#FACC15';
-            ctx.fillRect(boxX - 1.5, boxY - 1.5, 5, 5);
+            ctx.fillRect(boxX - 2, boxY - 2, 6, 6);
             ctx.fillStyle = '#0F1419';
-            ctx.font = 'bold 5px sans-serif';
-            ctx.fillText('Ч', boxX + 1, boxY + 1.2);
+            ctx.font = 'bold 5.5px sans-serif';
+            ctx.fillText('Ч', boxX + 1, boxY + 1.3);
           }
 
           if (noNetwork) {
             ctx.fillStyle = '#EF4444';
             ctx.beginPath();
-            ctx.arc(boxX + bw, boxY, 3.6, 0, Math.PI * 2);
+            ctx.arc(boxX + 21, boxY, 4.5, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = '#fff';
-            ctx.font = 'bold 6px sans-serif';
-            ctx.fillText('!', boxX + bw, boxY + 0.4);
+            ctx.font = 'bold 7px sans-serif';
+            ctx.fillText('!', boxX + 21, boxY + 0.5);
           }
           ctx.restore();
-        });
+        } else {
+          const shown = count > 4 ? tile.buildings.slice(0, 3) : tile.buildings.slice(0, 4);
+          const bw = 17;
+          const bh = 10;
+          const gapX = 2;
+          const gapY = 3;
+          const cols = 2;
+          const totalW = cols * bw + gapX;
+          const baseX = onCity ? cx + 3 : cx - totalW / 2;
+          const baseY = onCity ? cy - 22 : count <= 2 ? cy + 3 : cy - 4;
 
-        if (count > 4) {
-          const boxX = baseX + (bw + gapX);
-          const boxY = baseY + (bh + gapY);
-          ctx.save();
-          ctx.fillStyle = '#182028';
-          ctx.strokeStyle = ownerColor;
-          ctx.lineWidth = 1.4;
-          ctx.fillRect(boxX, boxY, bw, bh);
-          ctx.strokeRect(boxX, boxY, bw, bh);
-          ctx.fillStyle = '#E08A3C';
-          ctx.font = '700 7px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`+${count - 3}`, boxX + bw / 2, boxY + bh / 2 + 0.4);
-          ctx.restore();
+          shown.forEach((b, idx) => {
+            const def = HEX_BUILDING_DEFS[b.type];
+            const noNetwork =
+              tile.owner === viewerFaction &&
+              def.lisDemand > 0 &&
+              (!logi || logi.availableLis <= 0);
+            const isPrivate = b.ownership === 'private';
+            const col = idx % 2;
+            const row = Math.floor(idx / 2);
+            const boxX = baseX + col * (bw + gapX);
+            const boxY = baseY + row * (bh + gapY);
+
+            ctx.save();
+            ctx.fillStyle = b.paused ? '#334155' : isPrivate ? '#1C222B' : '#182028';
+            ctx.strokeStyle = b.demolishPending
+              ? '#EF4444'
+              : noNetwork
+                ? '#EF4444'
+                : isPrivate
+                  ? '#FACC15'
+                  : ownerColor;
+            ctx.lineWidth = 1.4;
+            ctx.fillRect(boxX, boxY, bw, bh);
+            ctx.strokeRect(boxX, boxY, bw, bh);
+
+            const labelText =
+              b.type === 'deep_extractor' && b.resource
+                ? `∞${RAW_RESOURCE_META[b.resource].symbol}`
+                : def.short;
+            ctx.fillStyle = b.paused
+              ? '#94A3B8'
+              : b.type === 'deep_extractor' && b.resource
+                ? RAW_RESOURCE_META[b.resource].color
+                : isPrivate
+                  ? '#FEF08A'
+                  : '#E6EDF3';
+            ctx.font =
+              labelText.length > 3
+                ? '700 5.5px "JetBrains Mono", monospace'
+                : '700 6.5px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(labelText, boxX + bw / 2, boxY + bh / 2 + 0.4);
+
+            for (let lv = 0; lv < b.level; lv++) {
+              ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
+              ctx.fillRect(boxX + 1 + lv * 2.3, boxY - 2, 1.8, 2);
+            }
+
+            if (isPrivate) {
+              ctx.fillStyle = '#FACC15';
+              ctx.fillRect(boxX - 1.5, boxY - 1.5, 5, 5);
+              ctx.fillStyle = '#0F1419';
+              ctx.font = 'bold 5px sans-serif';
+              ctx.fillText('Ч', boxX + 1, boxY + 1.2);
+            }
+
+            if (noNetwork) {
+              ctx.fillStyle = '#EF4444';
+              ctx.beginPath();
+              ctx.arc(boxX + bw, boxY, 3.6, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.fillStyle = '#fff';
+              ctx.font = 'bold 6px sans-serif';
+              ctx.fillText('!', boxX + bw, boxY + 0.4);
+            }
+            ctx.restore();
+          });
+
+          if (count > 4) {
+            const boxX = baseX + (bw + gapX);
+            const boxY = baseY + (bh + gapY);
+            ctx.save();
+            ctx.fillStyle = '#182028';
+            ctx.strokeStyle = ownerColor;
+            ctx.lineWidth = 1.4;
+            ctx.fillRect(boxX, boxY, bw, bh);
+            ctx.strokeRect(boxX, boxY, bw, bh);
+            ctx.fillStyle = '#E08A3C';
+            ctx.font = '700 7px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(`+${count - 3}`, boxX + bw / 2, boxY + bh / 2 + 0.4);
+            ctx.restore();
+          }
         }
       }
     }
@@ -851,58 +973,63 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         (bp) => bp.buildingType && (visTile || bp.faction === viewerFaction)
       );
       if (visibleProjs.length === 0) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const logi = logistics.hexes[k];
       const hasBuildings = tile.buildings.length > 0;
       const onCity = cityKeys.has(k);
 
-      visibleProjs.slice(0, 4).forEach((bp, idx) => {
-        if (!bp.buildingType) return;
-        const def = HEX_BUILDING_DEFS[bp.buildingType];
-        const isPrivProj = bp.ownership === 'private';
-        const stalled =
-          !bp.fundedByPool &&
-          bp.faction === viewerFaction &&
-          (logi?.storageDeliveryLis ?? 0) <= 0 &&
-          bp.materialsDelivered < bp.materialsTotal;
-        const matPct =
-          bp.materialsTotal > 0 ? Math.min(1, bp.materialsDelivered / bp.materialsTotal) : 1;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-        const cols = visibleProjs.length > 1 ? 2 : 1;
-        const col = idx % cols;
-        const row = Math.floor(idx / cols);
-        const bx = onCity
-          ? visibleProjs.length === 1
-            ? cx - 26
-            : cx - 34 + col * 19
-          : visibleProjs.length === 1
-            ? cx - 10
-            : cx - 20 + col * 21;
-        const by = onCity
-          ? cy - 22 + row * 14
-          : (hasBuildings ? cy - 18 : cy + 3) - row * 14;
+        visibleProjs.slice(0, 4).forEach((bp, idx) => {
+          if (!bp.buildingType) return;
+          const def = HEX_BUILDING_DEFS[bp.buildingType];
+          const isPrivProj = bp.ownership === 'private';
+          const stalled =
+            !bp.fundedByPool &&
+            bp.faction === viewerFaction &&
+            (logi?.storageDeliveryLis ?? 0) <= 0 &&
+            bp.materialsDelivered < bp.materialsTotal;
+          const matPct =
+            bp.materialsTotal > 0 ? Math.min(1, bp.materialsDelivered / bp.materialsTotal) : 1;
 
-        ctx.save();
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
-        ctx.strokeStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#F59E0B';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([3, 2]);
-        ctx.fillRect(bx, by, 20, 12);
-        ctx.strokeRect(bx, by, 20, 12);
-        ctx.setLineDash([]);
+          const cols = visibleProjs.length > 1 ? 2 : 1;
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const bx = onCity
+            ? visibleProjs.length === 1
+              ? cx - 26
+              : cx - 34 + col * 19
+            : visibleProjs.length === 1
+              ? cx - 10
+              : cx - 20 + col * 21;
+          const by = onCity
+            ? cy - 22 + row * 14
+            : (hasBuildings ? cy - 18 : cy + 3) - row * 14;
 
-        ctx.fillStyle = stalled ? '#FCA5A5' : isPrivProj ? '#FEF08A' : '#FDE68A';
-        ctx.font = '700 7.5px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(bp.kind === 'upgrade' ? `↑${bp.targetLevel}` : def.short, bx + 10, by + 5.5);
+          ctx.save();
+          ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
+          ctx.strokeStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#F59E0B';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 2]);
+          ctx.fillRect(bx, by, 20, 12);
+          ctx.strokeRect(bx, by, 20, 12);
+          ctx.setLineDash([]);
 
-        ctx.fillStyle = '#1E293B';
-        ctx.fillRect(bx + 1, by + 10, 18, 2);
-        ctx.fillStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#22C55E';
-        ctx.fillRect(bx + 1, by + 10, Math.round(18 * matPct), 2);
-        ctx.restore();
-      });
+          ctx.fillStyle = stalled ? '#FCA5A5' : isPrivProj ? '#FEF08A' : '#FDE68A';
+          ctx.font = '700 7.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(bp.kind === 'upgrade' ? `↑${bp.targetLevel}` : def.short, bx + 10, by + 5.5);
+
+          ctx.fillStyle = '#1E293B';
+          ctx.fillRect(bx + 1, by + 10, 18, 2);
+          ctx.fillStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#22C55E';
+          ctx.fillRect(bx + 1, by + 10, Math.round(18 * matPct), 2);
+          ctx.restore();
+        });
+      }
     }
 
     // 5. Logistics Numerical Overlay
@@ -918,12 +1045,16 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         if (tile.road === 0 && tile.buildings.length === 0 && !state.cities.some((c) => c.x === tile.x && c.y === tile.y)) {
           continue;
         }
-        const [cx, cy] = hexCenter(tile.x, tile.y);
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
-        ctx.fillRect(cx - 13, cy - 17, 26, 11);
-        ctx.fillStyle = logi.isBottleneck ? '#FCA5A5' : '#86EFAC';
-        ctx.font = '700 8px "JetBrains Mono", monospace';
-        ctx.fillText(`${logi.availableLis}`, cx, cy - 11.5);
+        const [baseCx, cy] = hexCenter(tile.x, tile.y);
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
+          ctx.fillRect(cx - 13, cy - 17, 26, 11);
+          ctx.fillStyle = logi.isBottleneck ? '#FCA5A5' : '#86EFAC';
+          ctx.font = '700 8px "JetBrains Mono", monospace';
+          ctx.fillText(`${logi.availableLis}`, cx, cy - 11.5);
+        }
       }
       ctx.restore();
     }
@@ -932,68 +1063,78 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     for (const city of state.cities) {
       const k = hexKey(city.x, city.y);
       const isVis = city.owner === viewerFaction || city.owner < 0 || visible.has(k);
-      const [cx, cy] = hexCenter(city.x, city.y);
+      const [baseCx, cy] = hexCenter(city.x, city.y);
       const color = isVis && city.owner >= 0 ? FACTION_COLORS[city.owner] : '#64748B';
 
-      ctx.save();
-      ctx.fillStyle = color;
-      ctx.strokeStyle = '#0F1419';
-      ctx.lineWidth = 2.2;
-      if (city.isCapital) {
-        ctx.fillRect(cx - 11, cy - 11, 22, 22);
-        ctx.strokeRect(cx - 11, cy - 11, 22, 22);
-      } else {
-        ctx.beginPath();
-        ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-      ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
-      const label = city.name;
-      const tw = ctx.measureText(label).width + 8;
-      ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
-      ctx.fillRect(cx - tw / 2, cy + 12, tw, 12);
-      ctx.fillStyle = '#E6EDF3';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, cx, cy + 18);
-      ctx.restore();
+        ctx.save();
+        ctx.fillStyle = color;
+        ctx.strokeStyle = '#0F1419';
+        ctx.lineWidth = 2.2;
+        if (city.isCapital) {
+          ctx.fillRect(cx - 11, cy - 11, 22, 22);
+          ctx.strokeRect(cx - 11, cy - 11, 22, 22);
+        } else {
+          ctx.beginPath();
+          ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+        const label = city.name;
+        const tw = ctx.measureText(label).width + 8;
+        ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
+        ctx.fillRect(cx - tw / 2, cy + 12, tw, 12);
+        ctx.fillStyle = '#E6EDF3';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy + 18);
+        ctx.restore();
+      }
     }
 
     // 6.5 Free Villages (external migration sources)
     for (const v of state.villages) {
       const k = hexKey(v.x, v.y);
       const isVis = visible.has(k);
-      const [cx, cy] = hexCenter(v.x, v.y);
+      const [baseCx, cy] = hexCenter(v.x, v.y);
 
-      ctx.save();
-      ctx.globalAlpha = isVis ? 1 : 0.65;
-      ctx.fillStyle = '#D4A373';
-      ctx.strokeStyle = '#0F1419';
-      ctx.lineWidth = 1.8;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-      // Small house/pentagon marker
-      ctx.beginPath();
-      ctx.moveTo(cx, cy - 8);
-      ctx.lineTo(cx + 8, cy - 2);
-      ctx.lineTo(cx + 6, cy + 7);
-      ctx.lineTo(cx - 6, cy + 7);
-      ctx.lineTo(cx - 8, cy - 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
+        ctx.save();
+        ctx.globalAlpha = isVis ? 1 : 0.65;
+        ctx.fillStyle = '#D4A373';
+        ctx.strokeStyle = '#0F1419';
+        ctx.lineWidth = 1.8;
 
-      const label = `${v.name} · ${v.pop.toLocaleString('ru-RU')}`;
-      ctx.font = '500 8px "Plus Jakarta Sans", sans-serif';
-      const tw = ctx.measureText(label).width + 6;
-      ctx.fillStyle = 'rgba(15, 20, 25, 0.8)';
-      ctx.fillRect(cx - tw / 2, cy + 9, tw, 11);
-      ctx.fillStyle = '#E2D4C0';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, cx, cy + 14.5);
-      ctx.restore();
+        // Small house/pentagon marker
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - 8);
+        ctx.lineTo(cx + 8, cy - 2);
+        ctx.lineTo(cx + 6, cy + 7);
+        ctx.lineTo(cx - 6, cy + 7);
+        ctx.lineTo(cx - 8, cy - 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        const label = `${v.name} · ${v.pop.toLocaleString('ru-RU')}`;
+        ctx.font = '500 8px "Plus Jakarta Sans", sans-serif';
+        const tw = ctx.measureText(label).width + 6;
+        ctx.fillStyle = 'rgba(15, 20, 25, 0.8)';
+        ctx.fillRect(cx - tw / 2, cy + 9, tw, 11);
+        ctx.fillStyle = '#E2D4C0';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, cx, cy + 14.5);
+        ctx.restore();
+      }
     }
 
     // 6.8 Breach & Command Lines (drawn under unit tokens)
@@ -1001,17 +1142,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (tile.breachTurn !== state.turn) continue;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
-      const [cx, cy] = hexCenter(tile.x, tile.y);
-      ctx.save();
-      ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(cx + 10, cy - 14);
-      ctx.lineTo(cx + 16, cy - 8);
-      ctx.moveTo(cx + 16, cy - 14);
-      ctx.lineTo(cx + 10, cy - 8);
-      ctx.stroke();
-      ctx.restore();
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+        ctx.save();
+        ctx.strokeStyle = '#EF4444';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx + 10, cy - 14);
+        ctx.lineTo(cx + 16, cy - 8);
+        ctx.moveTo(cx + 16, cy - 14);
+        ctx.lineTo(cx + 10, cy - 8);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     const selectedSet = new Set(selectedUnitIds);
@@ -1030,21 +1175,33 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           for (const subId of selUnit.attachedIds ?? []) {
             const sub = state.units.find((u) => u.id === subId && u.carriedBy === null);
             if (!sub) continue;
-            const [sx, sy] = hexCenter(sub.x, sub.y);
-            ctx.beginPath();
-            ctx.moveTo(hx0, hy0);
-            ctx.lineTo(sx, sy);
-            ctx.stroke();
+            const [rawSx, sy] = hexCenter(sub.x, sub.y);
+            const dx = wrapDeltaX(rawSx - hx0, wrapW);
+            for (let k = minK - 1; k <= maxK + 1; k++) {
+              const hx = hx0 + k * wrapW;
+              const sx = hx + dx;
+              if (Math.max(hx, sx) < visMinWx || Math.min(hx, sx) > visMaxWx) continue;
+              ctx.beginPath();
+              ctx.moveTo(hx, hy0);
+              ctx.lineTo(sx, sy);
+              ctx.stroke();
+            }
           }
         } else if (selUnit.hqId !== null) {
           const hq = state.units.find((u) => u.id === selUnit.hqId && u.isHq);
           if (hq) {
             const [hx0, hy0] = hexCenter(hq.x, hq.y);
-            const [sx, sy] = hexCenter(selUnit.x, selUnit.y);
-            ctx.beginPath();
-            ctx.moveTo(hx0, hy0);
-            ctx.lineTo(sx, sy);
-            ctx.stroke();
+            const [rawSx, sy] = hexCenter(selUnit.x, selUnit.y);
+            const dx = wrapDeltaX(rawSx - hx0, wrapW);
+            for (let k = minK - 1; k <= maxK + 1; k++) {
+              const hx = hx0 + k * wrapW;
+              const sx = hx + dx;
+              if (Math.max(hx, sx) < visMinWx || Math.min(hx, sx) > visMaxWx) continue;
+              ctx.beginPath();
+              ctx.moveTo(hx, hy0);
+              ctx.lineTo(sx, sy);
+              ctx.stroke();
+            }
           }
         }
       }
@@ -1057,15 +1214,20 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.save();
       for (const hq of state.units) {
         if (!hq.isHq || hq.owner !== state.currentFaction || hq.carriedBy !== null) continue;
-        const [hx0, hy0] = hexCenter(hq.x, hq.y);
-        ctx.strokeStyle = '#FACC15';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([3, 2]);
-        ctx.beginPath();
-        ctx.arc(hx0, hy0 - 1, 17, 0, Math.PI * 2);
-        ctx.stroke();
+        const [baseHx0, hy0] = hexCenter(hq.x, hq.y);
+        for (const shiftX of shifts) {
+          const hx0 = baseHx0 + shiftX;
+          if (hx0 < visMinWx || hx0 > visMaxWx) continue;
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([3, 2]);
+          ctx.beginPath();
+          ctx.arc(hx0, hy0 - 1, 17, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
-      const [fx, fy] = hexCenter(hqDrag.fromX, hqDrag.fromY);
+      const [rawFx, fy] = hexCenter(hqDrag.fromX, hqDrag.fromY);
+      const fx = hqDrag.curWx + wrapDeltaX(rawFx - hqDrag.curWx, wrapW);
       ctx.strokeStyle = '#FACC15';
       ctx.lineWidth = 2.4;
       ctx.setLineDash([5, 4]);
@@ -1083,7 +1245,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const det = detMap.get(u.id);
       if (u.owner !== viewerFaction && (!det || det.level === 0)) continue;
 
-      const [cx, cy] = hexCenter(u.x, u.y);
+      const [baseCx, cy] = hexCenter(u.x, u.y);
       const uDef = UNIT_DEFS[u.type];
       const model = getUnitModel(state, u);
       const isSel = selectedSet.has(u.id);
@@ -1091,24 +1253,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const k = hexKey(u.x, u.y);
 
       if (u.owner !== viewerFaction && det?.level === 1) {
-        // Low detection contact: '?' silhouette + deterministic approximate size range
-        ctx.save();
-        ctx.globalAlpha = 0.85;
-        ctx.fillStyle = '#1E2732';
-        ctx.beginPath();
-        ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.lineWidth = isTarget ? 2.5 : 2;
-        ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner);
-        ctx.stroke();
-
-        ctx.fillStyle = '#CBD5E1';
-        ctx.font = '700 11px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('?', cx, cy - 0.5);
-
         const h = deterministicUnitHash(u.id, state.turn, viewerFaction);
         const lo = roundToStep(u.size * (0.65 + h * 0.15), model.step, model.step, model.fullSize);
         const hi = roundToStep(
@@ -1117,12 +1261,35 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           model.step,
           model.fullSize
         );
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.88)';
-        ctx.fillRect(cx - 17, cy + 10.5, 34, 9);
-        ctx.fillStyle = '#94A3B8';
-        ctx.font = '600 6.5px "JetBrains Mono", monospace';
-        ctx.fillText(`~${lo}-${hi}`, cx, cy + 15);
-        ctx.restore();
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+
+          // Low detection contact: '?' silhouette + deterministic approximate size range
+          ctx.save();
+          ctx.globalAlpha = 0.85;
+          ctx.fillStyle = '#1E2732';
+          ctx.beginPath();
+          ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.lineWidth = isTarget ? 2.5 : 2;
+          ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner);
+          ctx.stroke();
+
+          ctx.fillStyle = '#CBD5E1';
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('?', cx, cy - 0.5);
+
+          ctx.fillStyle = 'rgba(15, 20, 25, 0.88)';
+          ctx.fillRect(cx - 17, cy + 10.5, 34, 9);
+          ctx.fillStyle = '#94A3B8';
+          ctx.font = '600 6.5px "JetBrains Mono", monospace';
+          ctx.fillText(`~${lo}-${hi}`, cx, cy + 15);
+          ctx.restore();
+        }
         continue;
       }
 
@@ -1133,108 +1300,117 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         : (logistics.hexes[k]?.inSupply ?? false);
       const exposed = isUnitExposed(state, u, inSupply);
 
-      ctx.save();
-      ctx.globalAlpha =
-        u.owner === state.currentFaction && u.mv <= 0.01
-          ? 0.68
-          : isRaider && u.raiderResupplying
-            ? 0.88
-            : 1;
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
 
-      if (u.isHq) {
-        ctx.strokeStyle = '#FACC15';
-        ctx.lineWidth = 2;
+        ctx.save();
+        ctx.globalAlpha =
+          u.owner === state.currentFaction && u.mv <= 0.01
+            ? 0.68
+            : isRaider && u.raiderResupplying
+              ? 0.88
+              : 1;
+
+        if (u.isHq) {
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(cx, cy - 1, 14.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = isRaider ? RAIDER_FILL_COLOR : getFactionColor(u.owner);
         ctx.beginPath();
-        ctx.arc(cx, cy - 1, 14.5, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      ctx.fillStyle = isRaider ? RAIDER_FILL_COLOR : getFactionColor(u.owner);
-      ctx.beginPath();
-      ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.lineWidth = isSel ? 3 : isTarget ? 2.5 : isRaider ? 2.2 : 1.8;
-      ctx.strokeStyle = isSel
-        ? '#FFFFFF'
-        : isTarget
-          ? '#EF4444'
-          : isRaider
-            ? getFactionColor(u.owner)
-            : '#0F1419';
-      ctx.stroke();
-
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = '700 11px "JetBrains Mono", monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(isRaider && u.type === 'inf' ? 'Б' : uDef.short, cx, cy - 0.5);
-
-      // Strength bar (size / fullSize)
-      ctx.fillStyle = '#0F1419';
-      ctx.fillRect(cx - 11, cy + 11, 22, 3.5);
-      ctx.fillStyle = ratio >= 0.6 ? '#22C55E' : ratio >= 0.3 ? '#F59E0B' : '#EF4444';
-      ctx.fillRect(cx - 11, cy + 11, 22 * ratio, 3.5);
-
-      // HQ attached count badge (n/6)
-      if (u.isHq) {
-        ctx.fillStyle = '#0F1419';
-        ctx.fillRect(cx + 6, cy - 15, 15, 8.5);
-        ctx.strokeStyle = '#FACC15';
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(cx + 6, cy - 15, 15, 8.5);
-        ctx.fillStyle = '#FACC15';
-        ctx.font = '700 6px "JetBrains Mono", monospace';
-        ctx.fillText(`${u.attachedIds.length}/${HQ_MAX_ATTACHED}`, cx + 13.5, cy - 10.5);
-      }
-
-      // Raider stationary resupply badge
-      if (isRaider && u.raiderResupplying) {
-        ctx.fillStyle = '#0F1419';
-        ctx.fillRect(cx + 5, cy - 15, 14, 8.5);
-        ctx.strokeStyle = '#F59E0B';
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(cx + 5, cy - 15, 14, 8.5);
-        ctx.fillStyle = '#F59E0B';
-        ctx.font = '700 6px "JetBrains Mono", monospace';
-        ctx.fillText('+СН', cx + 12, cy - 10.5);
-      }
-
-      // Mech passenger cargo badge
-      if (u.cargoUnitId !== null) {
-        ctx.fillStyle = '#0F1419';
-        ctx.fillRect(cx + 6, cy + 3, 12, 8);
-        ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 0.8;
-        ctx.strokeRect(cx + 6, cy + 3, 12, 8);
-        ctx.fillStyle = '#38BDF8';
-        ctx.font = '700 6px "JetBrains Mono", monospace';
-        ctx.fillText('+Д', cx + 12, cy + 7.2);
-      }
-
-      // Exposed breakthrough warning marker
-      if (exposed) {
-        ctx.fillStyle = '#EF4444';
-        ctx.beginPath();
-        ctx.arc(cx - 10, cy - 10, 4.5, 0, Math.PI * 2);
+        ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = 'bold 7px sans-serif';
-        ctx.fillText('!', cx - 10, cy - 9.5);
-      }
 
-      ctx.restore();
+        ctx.lineWidth = isSel ? 3 : isTarget ? 2.5 : isRaider ? 2.2 : 1.8;
+        ctx.strokeStyle = isSel
+          ? '#FFFFFF'
+          : isTarget
+            ? '#EF4444'
+            : isRaider
+              ? getFactionColor(u.owner)
+              : '#0F1419';
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '700 11px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isRaider && u.type === 'inf' ? 'Б' : uDef.short, cx, cy - 0.5);
+
+        // Strength bar (size / fullSize)
+        ctx.fillStyle = '#0F1419';
+        ctx.fillRect(cx - 11, cy + 11, 22, 3.5);
+        ctx.fillStyle = ratio >= 0.6 ? '#22C55E' : ratio >= 0.3 ? '#F59E0B' : '#EF4444';
+        ctx.fillRect(cx - 11, cy + 11, 22 * ratio, 3.5);
+
+        // HQ attached count badge (n/6)
+        if (u.isHq) {
+          ctx.fillStyle = '#0F1419';
+          ctx.fillRect(cx + 6, cy - 15, 15, 8.5);
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(cx + 6, cy - 15, 15, 8.5);
+          ctx.fillStyle = '#FACC15';
+          ctx.font = '700 6px "JetBrains Mono", monospace';
+          ctx.fillText(`${u.attachedIds.length}/${HQ_MAX_ATTACHED}`, cx + 13.5, cy - 10.5);
+        }
+
+        // Raider stationary resupply badge
+        if (isRaider && u.raiderResupplying) {
+          ctx.fillStyle = '#0F1419';
+          ctx.fillRect(cx + 5, cy - 15, 14, 8.5);
+          ctx.strokeStyle = '#F59E0B';
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(cx + 5, cy - 15, 14, 8.5);
+          ctx.fillStyle = '#F59E0B';
+          ctx.font = '700 6px "JetBrains Mono", monospace';
+          ctx.fillText('+СН', cx + 12, cy - 10.5);
+        }
+
+        // Mech passenger cargo badge
+        if (u.cargoUnitId !== null) {
+          ctx.fillStyle = '#0F1419';
+          ctx.fillRect(cx + 6, cy + 3, 12, 8);
+          ctx.strokeStyle = '#38BDF8';
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(cx + 6, cy + 3, 12, 8);
+          ctx.fillStyle = '#38BDF8';
+          ctx.font = '700 6px "JetBrains Mono", monospace';
+          ctx.fillText('+Д', cx + 12, cy + 7.2);
+        }
+
+        // Exposed breakthrough warning marker
+        if (exposed) {
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.arc(cx - 10, cy - 10, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = 'bold 7px sans-serif';
+          ctx.fillText('!', cx - 10, cy - 9.5);
+        }
+
+        ctx.restore();
+      }
     }
 
     // 8. Selected Hex Cursor
     if (selectedHex) {
-      const [sx, sy] = hexCenter(selectedHex[0], selectedHex[1]);
-      ctx.save();
-      drawHexPath(ctx, sx, sy, HEX_SIZE - 1.5);
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 2.4;
-      ctx.stroke();
-      ctx.restore();
+      const [baseSx, sy] = hexCenter(selectedHex[0], selectedHex[1]);
+      for (const shiftX of shifts) {
+        const sx = baseSx + shiftX;
+        if (sx < visMinWx || sx > visMaxWx) continue;
+        ctx.save();
+        drawHexPath(ctx, sx, sy, HEX_SIZE - 1.5);
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // 9. LMB Marquee Selection Box (screen-space)
@@ -1311,12 +1487,15 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const cam = camRef.current;
     const wx = (px - cam.x) / cam.z;
     const wy = (py - cam.y) / cam.z;
+    const wrapW = wrapWorldWidth(state.width);
     let best: [number, number] | null = null;
     let bestDist = Infinity;
     for (let y = 0; y < state.height; y++) {
       for (let x = 0; x < state.width; x++) {
         const [cx, cy] = hexCenter(x, y);
-        const d = (cx - wx) ** 2 + (cy - wy) ** 2;
+        const dx = wrapDeltaX(wx - cx, wrapW);
+        const dy = wy - cy;
+        const d = dx * dx + dy * dy;
         if (d < bestDist) {
           bestDist = d;
           best = [x, y];
@@ -1326,21 +1505,24 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     return bestDist < HEX_SIZE * HEX_SIZE ? best : null;
   };
 
-  const applyZoom = useCallback((factor: number, pivotX?: number, pivotY?: number) => {
-    const cv = canvasRef.current;
-    if (!cv) return;
-    const px = pivotX ?? cv.clientWidth / 2;
-    const py = pivotY ?? cv.clientHeight / 2;
-    const cam = camRef.current;
-    const nextZ = Math.max(0.4, Math.min(2.8, cam.z * factor));
-    const ratio = nextZ / cam.z;
-    camRef.current = {
-      z: nextZ,
-      x: px - (px - cam.x) * ratio,
-      y: py - (py - cam.y) * ratio,
-    };
-    drawRef.current();
-  }, []);
+  const applyZoom = useCallback(
+    (factor: number, pivotX?: number, pivotY?: number) => {
+      const cv = canvasRef.current;
+      if (!cv) return;
+      const px = pivotX ?? cv.clientWidth / 2;
+      const py = pivotY ?? cv.clientHeight / 2;
+      const cam = camRef.current;
+      const nextZ = Math.max(0.4, Math.min(2.8, cam.z * factor));
+      const ratio = nextZ / cam.z;
+      camRef.current = {
+        z: nextZ,
+        x: normalizeCamX(px - (px - cam.x) * ratio, nextZ),
+        y: clampCamY(py - (py - cam.y) * ratio, nextZ),
+      };
+      drawRef.current();
+    },
+    [normalizeCamX, clampCamY]
+  );
 
   // Native non-passive wheel listener prevents browser page scrolling while zooming canvas
   useEffect(() => {
@@ -1420,7 +1602,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
           const canPan =
             e.button === 1 ||
-            (e.button === 2 && selectedUnitIds.length === 0);
+            (e.button === 2 && selectedUnitIds.length === 0) ||
+            (state.phase === 'setup' && e.button === 0);
 
           dragRef.current = {
             x: e.clientX,
@@ -1467,8 +1650,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             if (Math.hypot(dx, dy) > threshold) d.moved = true;
             if (d.moved && d.canPan) {
               if (!isPanning) setIsPanning(true);
-              camRef.current.x = d.cx + dx;
-              camRef.current.y = d.cy + dy;
+              camRef.current.x = normalizeCamX(d.cx + dx, camRef.current.z);
+              camRef.current.y = clampCamY(d.cy + dy, camRef.current.z);
               draw();
             }
             return;
@@ -1522,12 +1705,16 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               const maxWx = Math.max(wx1, wx2) + 12;
               const minWy = Math.min(wy1, wy2) - 12;
               const maxWy = Math.max(wy1, wy2) + 12;
+              const wrapW = wrapWorldWidth(state.width);
               const ownerMatch = canAct ? state.currentFaction : viewerFaction;
               const matched = state.units
                 .filter((u) => {
                   if (u.carriedBy !== null || u.owner !== ownerMatch) return false;
                   const [cx, cy] = hexCenter(u.x, u.y);
-                  return cx >= minWx && cx <= maxWx && cy >= minWy && cy <= maxWy;
+                  if (cy < minWy || cy > maxWy) return false;
+                  const kMin = Math.ceil((minWx - cx) / wrapW);
+                  const kMax = Math.floor((maxWx - cx) / wrapW);
+                  return kMin <= kMax;
                 })
                 .map((u) => u.id);
               onBoxSelect?.(matched, e.shiftKey || bs.shiftKey);

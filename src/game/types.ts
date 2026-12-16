@@ -599,6 +599,7 @@ export interface GameState {
   autoProcurePrivate: boolean[];
   autoTradeRules?: Partial<Record<TradableResourceKey, AutoTradeRule>>[];
   research?: string[][]; // [faction] -> id изученных технологий (на будущее)
+  lastRaiderSpawnTurn?: number;
   log: string[];
   winner: number | null;
 }

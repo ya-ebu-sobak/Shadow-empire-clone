@@ -251,6 +251,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     autoProcurePrivate: players.map(() => true),
     autoTradeRules: players.map(() => ({})),
     research: players.map(() => []),
+    lastRaiderSpawnTurn: 1,
     log: ['Настройте параметры планеты и нажмите «Начать колонизацию».'],
     winner: null,
   };
@@ -284,7 +285,7 @@ export function startGameState(state: GameState): GameState {
     if (passableAdj.length < 2) {
       for (let y = 0; y < world.height && passableAdj.length < 2; y++) {
         for (let x = 0; x < world.width && passableAdj.length < 2; x++) {
-          if (hexDistance(cap[0], cap[1], x, y) === 2) {
+          if (hexDistance(cap[0], cap[1], x, y, world.width) === 2) {
             const tile = world.tiles[y * world.width + x];
             if (
               tile &&
@@ -344,13 +345,14 @@ export function startGameState(state: GameState): GameState {
     autoProcurePrivate: state.players.map(() => true),
     autoTradeRules: state.players.map(() => ({})),
     research: state.players.map(() => []),
+    lastRaiderSpawnTurn: 1,
     log: [
       `Высадка на планете ${planetName(state.config.seed)} завершена. Разбирайте руины, проектируйте войска и формируйте штабы.`,
     ],
     winner: null,
   };
-  spawnInitialRaiders(next);
   reclaimTerritory(next);
+  spawnInitialRaiders(next);
   syncHqInvariants(next);
   return next;
 }
@@ -506,7 +508,7 @@ export function computeVisibility(state: GameState, viewerFaction: number): Set<
   }
 
   for (const t of state.tiles) {
-    if (t.owner === viewerFaction || sources.some((s) => hexDistance(s.x, s.y, t.x, t.y) <= s.r)) {
+    if (t.owner === viewerFaction || sources.some((s) => hexDistance(s.x, s.y, t.x, t.y, state.width) <= s.r)) {
       vis.add(hexKey(t.x, t.y));
     }
   }
@@ -589,7 +591,7 @@ export function computeUnitTargets(
     if (other.owner === unit.owner || other.carriedBy !== null) continue;
     const det = detMap.get(other.id);
     const detected = det ? det.level >= 1 : visible.has(hexKey(other.x, other.y));
-    if (detected && hexDistance(unit.x, unit.y, other.x, other.y) <= range) {
+    if (detected && hexDistance(unit.x, unit.y, other.x, other.y, state.width) <= range) {
       targets.add(other.id);
     }
   }
@@ -618,7 +620,7 @@ function findRegionCityForTile(
   const owned = state.cities.filter((c) => c.owner === faction);
   if (owned.length === 0) return null;
   return owned.reduce((best, c) =>
-    hexDistance(x, y, c.x, c.y) < hexDistance(x, y, best.x, best.y) ? c : best
+    hexDistance(x, y, c.x, c.y, state.width) < hexDistance(x, y, best.x, best.y, state.width) ? c : best
   );
 }
 
@@ -1254,7 +1256,7 @@ function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): 
       }
       if (u.hqId !== null) {
         const hq = next.units.find((h) => h.id === u.hqId && h.owner === finishedFaction && h.isHq);
-        if (hq && hexDistance(u.x, u.y, hq.x, hq.y) <= 6) {
+        if (hq && hexDistance(u.x, u.y, hq.x, hq.y, next.width) <= 6) {
           mRec += MORALE_CFG.hqAura;
         }
       }
@@ -1456,7 +1458,7 @@ function runBasicAI(state: GameState, faction: number): void {
       if (u.owner !== faction || u.isHq || u.hqId !== null || u.carriedBy !== null) continue;
       const bestHq = hqsWithSlots
         .filter((h) => h.attachedIds.length < HQ_MAX_ATTACHED)
-        .sort((a, b) => hexDistance(u.x, u.y, a.x, a.y) - hexDistance(u.x, u.y, b.x, b.y))[0];
+        .sort((a, b) => hexDistance(u.x, u.y, a.x, a.y, state.width) - hexDistance(u.x, u.y, b.x, b.y, state.width))[0];
       if (bestHq) {
         u.hqId = bestHq.id;
         bestHq.attachedIds.push(u.id);
@@ -1482,7 +1484,7 @@ function runBasicAI(state: GameState, faction: number): void {
         (p.type === 'inf' || p.type === 'eng') &&
         p.carriedBy === null &&
         p.mv >= 1 &&
-        hexDistance(mech.x, mech.y, p.x, p.y) <= 1 &&
+        hexDistance(mech.x, mech.y, p.x, p.y, state.width) <= 1 &&
         p.size <= mech.size * mechModel.cargoPerVehicle
     );
     if (passenger) {
@@ -1516,7 +1518,7 @@ function runBasicAI(state: GameState, faction: number): void {
 
     // Move toward closest enemy/objective if not in attack range
     const targetsInRange = visibleEnemies.filter(
-      (e) => hexDistance(unit.x, unit.y, e.x, e.y) <= model.range && state.units.some((u) => u.id === e.id)
+      (e) => hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range && state.units.some((u) => u.id === e.id)
     );
     if (targetsInRange.length === 0 && (visibleEnemies.length > 0 || enemyCities.length > 0)) {
       const reach = computeUnitReach(state, unit, detMap);
@@ -1524,10 +1526,10 @@ function runBasicAI(state: GameState, faction: number): void {
         const goalX = visibleEnemies[0]?.x ?? enemyCities[0].x;
         const goalY = visibleEnemies[0]?.y ?? enemyCities[0].y;
         let bestPos: [number, number, number] | null = null;
-        let bestDist = hexDistance(unit.x, unit.y, goalX, goalY);
+        let bestDist = hexDistance(unit.x, unit.y, goalX, goalY, state.width);
         for (const [k, rem] of reach.entries()) {
           const [rx, ry] = k.split(',').map(Number);
-          const d = hexDistance(rx, ry, goalX, goalY);
+          const d = hexDistance(rx, ry, goalX, goalY, state.width);
           if (d < bestDist) {
             bestDist = d;
             bestPos = [rx, ry, rem];
@@ -1544,7 +1546,7 @@ function runBasicAI(state: GameState, faction: number): void {
       const curTargets = visibleEnemies.filter(
         (e) =>
           state.units.some((u) => u.id === e.id) &&
-          hexDistance(unit.x, unit.y, e.x, e.y) <= model.range
+          hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range
       );
       if (curTargets.length > 0) {
         const target = curTargets[0];
@@ -2574,7 +2576,7 @@ export function gameReducer(
         from.carriedBy !== null ||
         to.carriedBy !== null ||
         from.cargoUnitId !== null ||
-        hexDistance(from.x, from.y, to.x, to.y) > 1
+        hexDistance(from.x, from.y, to.x, to.y, next.width) > 1
       ) {
         return state;
       }
@@ -2663,7 +2665,7 @@ export function gameReducer(
         carrier.type !== 'mech' ||
         unit.mv < 1 ||
         carrier.mv < 1 ||
-        hexDistance(unit.x, unit.y, carrier.x, carrier.y) > 1
+        hexDistance(unit.x, unit.y, carrier.x, carrier.y, next.width) > 1
       ) {
         return state;
       }
@@ -2699,7 +2701,7 @@ export function gameReducer(
 
       const tile = next.tiles[action.y * next.width + action.x];
       if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) return state;
-      if (hexDistance(carrier.x, carrier.y, action.x, action.y) !== 1) return state;
+      if (hexDistance(carrier.x, carrier.y, action.x, action.y, next.width) !== 1) return state;
       const occupied = next.units.some(
         (u) => u.carriedBy === null && u.x === action.x && u.y === action.y
       );
@@ -2763,7 +2765,7 @@ export function gameReducer(
         return state;
       }
       const atkModel = getUnitModel(next, atk);
-      if (hexDistance(atk.x, atk.y, def.x, def.y) > atkModel.range) return state;
+      if (hexDistance(atk.x, atk.y, def.x, def.y, next.width) > atkModel.range) return state;
       const detMap = computeDetection(next, atk.owner);
       if ((detMap.get(def.id)?.level ?? 0) < 1) return state;
 
@@ -2784,7 +2786,7 @@ export function gameReducer(
         })
         .sort(
           (a, b) =>
-            hexDistance(a.x, a.y, action.x, action.y) - hexDistance(b.x, b.y, action.x, action.y)
+            hexDistance(a.x, a.y, action.x, action.y, next.width) - hexDistance(b.x, b.y, action.x, action.y, next.width)
         );
       if (candidates.length === 0) return state;
 
@@ -2802,12 +2804,12 @@ export function gameReducer(
         if (reach.has(targetKey)) {
           chosen = [action.x, action.y, reach.get(targetKey)!];
         } else {
-          const curDist = hexDistance(unit.x, unit.y, action.x, action.y);
+          const curDist = hexDistance(unit.x, unit.y, action.x, action.y, next.width);
           let bestDist = curDist;
           let bestRem = -1;
           for (const [k, rem] of reach.entries()) {
             const [rx, ry] = k.split(',').map(Number);
-            const d = hexDistance(rx, ry, action.x, action.y);
+            const d = hexDistance(rx, ry, action.x, action.y, next.width);
             if (d < bestDist || (d === bestDist && d < curDist && rem > bestRem)) {
               bestDist = d;
               bestRem = rem;
@@ -2847,7 +2849,7 @@ export function gameReducer(
           continue;
         }
         const atkModel = getUnitModel(next, atk);
-        if (hexDistance(atk.x, atk.y, liveDef.x, liveDef.y) > atkModel.range) continue;
+        if (hexDistance(atk.x, atk.y, liveDef.x, liveDef.y, next.width) > atkModel.range) continue;
         applyResolvedBattle(next, atk.id, liveDef.id, false);
         attackedAny = true;
       }

@@ -1136,7 +1136,7 @@ export function computeHexExtractionForecast(
       onRiver ||
       state.tiles.some(
         (n) =>
-          hexDistance(tile.x, tile.y, n.x, n.y) <= 1 &&
+          hexDistance(tile.x, tile.y, n.x, n.y, state.width) <= 1 &&
           (n.terrain === 0 || n.deposit?.type === 'water')
       );
     const localWaterMult = onRiver ? 1.25 : hasLocalWater ? 1.15 : 1.0;
@@ -1213,7 +1213,7 @@ export function getHexBuildingPreview(
       onRiver ||
       state.tiles.some(
         (n) =>
-          hexDistance(tile.x, tile.y, n.x, n.y) <= 1 &&
+          hexDistance(tile.x, tile.y, n.x, n.y, state.width) <= 1 &&
           (n.terrain === 0 || n.deposit?.type === 'water')
       );
     const localWaterMult = onRiver ? 1.25 : hasLocalWater ? 1.15 : 1.0;
@@ -3438,7 +3438,7 @@ export function computeFactionEconomy(
     const civTier = civTierByCity.get(c.id) ?? 0;
     const hasRiver = cityHasRiverMap.get(c.id) ?? false;
     const localWaterRatio = hasRiver ? 1.0 : waterRatio;
-    const unitsInRegion = ownedUnits.filter((u) => hexDistance(u.x, u.y, c.x, c.y) <= 3).length;
+    const unitsInRegion = ownedUnits.filter((u) => hexDistance(u.x, u.y, c.x, c.y, state.width) <= 3).length;
     const { health, safety, entertainment } = computeRegionSocialStats(
       c,
       regTiles,
@@ -4168,10 +4168,10 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
   );
 
   const nearest = (t: HexTile) =>
-    sources.reduce((b, s) => (hexDistance(s.x, s.y, t.x, t.y) < hexDistance(b.x, b.y, t.x, t.y) ? s : b));
+    sources.reduce((b, s) => (hexDistance(s.x, s.y, t.x, t.y, width) < hexDistance(b.x, b.y, t.x, t.y, width) ? s : b));
   targets.sort(
     (a, b) =>
-      hexDistance(a.x, a.y, nearest(a).x, nearest(a).y) - hexDistance(b.x, b.y, nearest(b).x, nearest(b).y)
+      hexDistance(a.x, a.y, nearest(a).x, nearest(a).y, width) - hexDistance(b.x, b.y, nearest(b).x, nearest(b).y, width)
   );
 
   for (const target of targets) {
@@ -4336,7 +4336,7 @@ function runPrivateInvestmentAI(
     );
     const distToRoad = (t: HexTile) =>
       roadNodes.length > 0
-        ? roadNodes.reduce((best, s) => Math.min(best, hexDistance(s.x, s.y, t.x, t.y)), Infinity)
+        ? roadNodes.reduce((best, s) => Math.min(best, hexDistance(s.x, s.y, t.x, t.y, state.width)), Infinity)
         : 0;
 
     // Ruins tiles can host a private recycler even if a public recycler is already operating there
@@ -4810,7 +4810,7 @@ function runVillageMigration(state: GameState, activeFaction: number): void {
     let bestScore = 0;
 
     for (const c of factionCities) {
-      const dist = hexDistance(v.x, v.y, c.x, c.y);
+      const dist = hexDistance(v.x, v.y, c.x, c.y, state.width);
       if (dist > maxDist) continue;
       const openJobs = c.privateEco.openJobs;
       const housingCap = getCityPopCap(c);

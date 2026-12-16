@@ -340,7 +340,7 @@ export function computeFactionLogistics(
 
     totalUsed += localDemand[i];
     const nearLocal = supplySources.some(
-      (s) => hexDistance(t.x, t.y, s.x, s.y) <= s.r
+      (s) => hexDistance(t.x, t.y, s.x, s.y, width) <= s.r
     );
     const inSupply = avail >= 4 || nearLocal;
 
@@ -403,7 +403,7 @@ export function assignRegions(state: GameState): void {
     let bestId = fCities[0].id;
     let bestScore = Infinity;
     for (const c of fCities) {
-      const dist = hexDistance(t.x, t.y, c.x, c.y) - (c.isCapital ? 0.15 : 0);
+      const dist = hexDistance(t.x, t.y, c.x, c.y, state.width) - (c.isCapital ? 0.15 : 0);
       if (dist < bestScore) {
         bestScore = dist;
         bestId = c.id;
@@ -435,7 +435,7 @@ export function reclaimTerritory(state: GameState): void {
     const rad = c.isCapital ? 2 : 1;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        if (hexDistance(c.x, c.y, x, y) <= rad) {
+        if (hexDistance(c.x, c.y, x, y, width) <= rad) {
           const t = tiles[y * width + x];
           if (TERRAIN_MOVE_COST[t.terrain] < 9 && t.owner === -1) {
             t.owner = c.owner;
@@ -475,7 +475,7 @@ export function reclaimTerritory(state: GameState): void {
       let onTileWinnerCheck = new Set<number>();
 
       for (const { unit, headcount } of capturingUnits) {
-        const d = hexDistance(unit.x, unit.y, t.x, t.y);
+        const d = hexDistance(unit.x, unit.y, t.x, t.y, width);
         if (d <= 1) {
           influence.set(unit.owner, (influence.get(unit.owner) ?? 0) + headcount);
           if (d === 0) onTileWinnerCheck.add(unit.owner);

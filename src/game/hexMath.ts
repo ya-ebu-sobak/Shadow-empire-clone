@@ -1,4 +1,5 @@
 export const HEX_SIZE = 30;
+export const SQRT3 = Math.sqrt(3);
 
 export const DIRS_ODD_R: readonly (readonly [number, number])[][ ] = [
   [
@@ -21,6 +22,20 @@ export const DIRS_ODD_R: readonly (readonly [number, number])[][ ] = [
 
 export const EDGE_TO_DIR = [0, 5, 4, 3, 2, 1] as const;
 
+export function wrapX(x: number, width: number): number {
+  return ((x % width) + width) % width;
+}
+
+export function wrapWorldWidth(width: number, size: number = HEX_SIZE): number {
+  return width * size * SQRT3;
+}
+
+export function wrapDeltaX(dx: number, wrapWidth: number): number {
+  if (wrapWidth <= 0) return dx;
+  const half = wrapWidth / 2;
+  return (((dx + half) % wrapWidth) + wrapWidth) % wrapWidth - half;
+}
+
 export const hexKey = (x: number, y: number): string => `${x},${y}`;
 
 export function riverEdgeKey(x1: number, y1: number, x2: number, y2: number): string {
@@ -39,9 +54,9 @@ export function getNeighbors(
   const dirs = DIRS_ODD_R[y & 1];
   const res: [number, number][] = [];
   for (let i = 0; i < dirs.length; i++) {
-    const nx = x + dirs[i][0];
+    const nx = wrapX(x + dirs[i][0], width);
     const ny = y + dirs[i][1];
-    if (nx >= 0 && ny >= 0 && nx < width && ny < height) {
+    if (ny >= 0 && ny < height) {
       res.push([nx, ny]);
     }
   }
@@ -87,7 +102,7 @@ export function tileHasSeaNeighbor(
   return false;
 }
 
-export function hexDistance(x1: number, y1: number, x2: number, y2: number): number {
+function planeHexDistance(x1: number, y1: number, x2: number, y2: number): number {
   const q1 = x1 - ((y1 - (y1 & 1)) >> 1);
   const q2 = x2 - ((y2 - (y2 & 1)) >> 1);
   const dq = q1 - q2;
@@ -95,8 +110,22 @@ export function hexDistance(x1: number, y1: number, x2: number, y2: number): num
   return (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
 }
 
+export function hexDistance(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  wrapWidth: number
+): number {
+  const d0 = planeHexDistance(x1, y1, x2, y2);
+  if (wrapWidth <= 0) return d0;
+  const dL = planeHexDistance(x1, y1, x2 - wrapWidth, y2);
+  const dR = planeHexDistance(x1, y1, x2 + wrapWidth, y2);
+  return Math.min(d0, dL, dR);
+}
+
 export function hexCenter(x: number, y: number, size: number = HEX_SIZE): [number, number] {
-  return [size * 1.73205 * (x + 0.5 * (y & 1)) + size, size * 1.5 * y + size];
+  return [size * SQRT3 * (x + 0.5 * (y & 1)) + size, size * 1.5 * y + size];
 }
 
 export function createRng(seed: number): () => number {

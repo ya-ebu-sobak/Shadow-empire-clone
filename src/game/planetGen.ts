@@ -15,6 +15,7 @@ import {
   hexDistance,
   hexKey,
   riverEdgeKey,
+  wrapX,
 } from './hexMath';
 import type {
   City,
@@ -195,7 +196,7 @@ function generateRiverEdges(
   // Candidate elevated land tiles
   const candidates: { x: number; y: number; e: number }[] = [];
   for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
+    for (let x = 0; x < width; x++) {
       const t = terrains[y * width + x];
       if (t !== 0 && t !== 6) {
         candidates.push({ x, y, e: elev[y * width + x] + (t === 4 ? 0.2 : t === 3 ? 0.1 : 0) });
@@ -210,7 +211,7 @@ function generateRiverEdges(
   let attempts = 0;
   while (sources.length < targetRivers && attempts++ < 80 && topPool.length > 0) {
     const pick = topPool[Math.floor(r() * topPool.length)];
-    if (sources.some(([sx, sy]) => hexDistance(sx, sy, pick.x, pick.y) < 5)) continue;
+    if (sources.some(([sx, sy]) => hexDistance(sx, sy, pick.x, pick.y, width) < 5)) continue;
     sources.push([pick.x, pick.y]);
 
     // Pick initial edge between pick and one of its lowest neighbors
@@ -291,11 +292,16 @@ function generateRiverEdges(
 
 export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   const [width, height] = MAP_SIZES[config.size];
+  const polarRows = Math.max(1, Math.round(height * 0.14));
+  const northY = Math.max(3, polarRows + 1);
+  const southY = Math.min(height - 4, height - polarRows - 2);
+  const xQuarter = Math.floor(width * 0.25);
+  const xThreeQuarter = Math.floor(width * 0.75);
   const capitals: [number, number][] = [
-    [3, 3],
-    [width - 4, height - 4],
-    [width - 4, 3],
-    [3, height - 4],
+    [xQuarter, northY],
+    [xThreeQuarter, southY],
+    [xThreeQuarter, northY],
+    [xQuarter, southY],
   ];
   const activeCaps = capitals.slice(0, config.players);
   const r = createRng(config.seed);
@@ -351,9 +357,9 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     for (let len = 5 + Math.floor(r() * 8); len > 0; len--) {
       terrains[y * width + x] = 6;
       const dir = DIRS_ODD_R[y & 1][d];
-      const nx = x + dir[0];
+      const nx = wrapX(x + dir[0], width);
       const ny = y + dir[1];
-      if (nx < 0 || ny < 0 || nx >= width || ny >= height) break;
+      if (ny < 0 || ny >= height) break;
       x = nx;
       y = ny;
       if (r() < 0.35) d = (d + (r() < 0.5 ? 1 : 5)) % 6;
@@ -363,13 +369,13 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   // Craters
   const craterCount = Math.max(1, Math.round([1, 2, 4][config.ruggedness] * scale));
   for (let i = 0; i < craterCount; i++) {
-    const cx = 2 + Math.floor(r() * (width - 4));
+    const cx = Math.floor(r() * width);
     const cy = 2 + Math.floor(r() * (height - 4));
     const gap = Math.floor(r() * 6);
     let k = 0;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        if (hexDistance(x, y, cx, cy) === 2 && k++ % 6 !== gap) {
+        if (hexDistance(x, y, cx, cy, width) === 2 && k++ % 6 !== gap) {
           terrains[y * width + x] = 6;
         }
       }
@@ -396,7 +402,6 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   }
 
   // Polar glaciers: frozen caps along the top and bottom map edges
-  const polarRows = Math.max(1, Math.round(height * 0.14));
   for (let y = 0; y < height; y++) {
     if (y >= polarRows && y < height - polarRows) continue;
     for (let x = 0; x < width; x++) {
@@ -414,7 +419,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const x = Math.floor(r() * width);
     const y = Math.floor(r() * height);
     if (TERRAIN_MOVE_COST[terrains[y * width + x]] > 9 || terrains[y * width + x] === 7) continue;
-    if ([...activeCaps, ...neutralSpots].some(([px, py]) => hexDistance(x, y, px, py) < 5)) continue;
+    if ([...activeCaps, ...neutralSpots].some(([px, py]) => hexDistance(x, y, px, py, width) < 5)) continue;
     neutralSpots.push([x, y]);
   }
 
@@ -576,8 +581,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     if (t.owner !== -1) continue;
     const vk = hexKey(vx, vy);
     if (citySet.has(vk) || villageSet.has(vk)) continue;
-    if (cities.some((c) => hexDistance(c.x, c.y, vx, vy) < 3)) continue;
-    if (villages.some((v) => hexDistance(v.x, v.y, vx, vy) < 3)) continue;
+    if (cities.some((c) => hexDistance(c.x, c.y, vx, vy, width) < 3)) continue;
+    if (villages.some((v) => hexDistance(v.x, v.y, vx, vy, width) < 3)) continue;
 
     const pop = Math.round(750 + r() * 1850);
     const qol = Math.round(12 + r() * 7);
@@ -597,12 +602,12 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
 
   // Guarantee at least 1 village within distance 3..6 of each capital
   for (const [cx, cy] of activeCaps) {
-    const hasNear = villages.some((v) => hexDistance(v.x, v.y, cx, cy) <= 6);
+    const hasNear = villages.some((v) => hexDistance(v.x, v.y, cx, cy, width) <= 6);
     if (!hasNear) {
       const candidates: [number, number][] = [];
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
-          const d = hexDistance(cx, cy, x, y);
+          const d = hexDistance(cx, cy, x, y, width);
           const t = tiles[y * width + x];
           const k = hexKey(x, y);
           if (
@@ -656,7 +661,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const nearSpots: [number, number][] = [];
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        const d = hexDistance(cx, cy, x, y);
+        const d = hexDistance(cx, cy, x, y, width);
         if (d >= 2 && d <= 5 && canPlaceWildRuins(x, y)) {
           nearSpots.push([x, y]);
         }
@@ -701,7 +706,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const ring: [number, number][] = [];
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        const d = hexDistance(cx, cy, x, y);
+        const d = hexDistance(cx, cy, x, y, width);
         if (d >= 1 && d <= 3 && canPlaceDeposit(x, y)) {
           ring.push([x, y]);
         }

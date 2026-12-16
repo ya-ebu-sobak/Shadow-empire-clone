@@ -584,7 +584,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     }
                     const cm = getUnitModel(state, c);
                     return (
-                      hexDistance(activeUnit.x, activeUnit.y, c.x, c.y) <= 1 &&
+                      hexDistance(activeUnit.x, activeUnit.y, c.x, c.y, state.width) <= 1 &&
                       c.size * cm.cargoPerVehicle >= activeUnit.size
                     );
                   })
@@ -616,7 +616,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       t.owner !== activeUnit.owner ||
                       t.carriedBy !== null ||
                       t.modelId !== activeUnit.modelId ||
-                      hexDistance(activeUnit.x, activeUnit.y, t.x, t.y) > 1
+                      hexDistance(activeUnit.x, activeUnit.y, t.x, t.y, state.width) > 1
                     ) {
                       return false;
                     }
@@ -790,7 +790,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     {!activeUnit.isHq && (
                       <span className="text-[10.5px] text-[#64748B]">
                         {linkedHq
-                          ? `Штаб #${linkedHq.id} (${hexDistance(activeUnit.x, activeUnit.y, linkedHq.x, linkedHq.y)} г.)`
+                          ? `Штаб #${linkedHq.id} (${hexDistance(activeUnit.x, activeUnit.y, linkedHq.x, linkedHq.y, state.width)} г.)`
                           : 'Без штаба'}
                       </span>
                     )}
@@ -812,7 +812,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         <div className="space-y-1">
                           {attachedSubs.map((sub) => {
                             const sm = getUnitModel(state, sub);
-                            const dist = hexDistance(activeUnit.x, activeUnit.y, sub.x, sub.y);
+                            const dist = hexDistance(activeUnit.x, activeUnit.y, sub.x, sub.y, state.width);
                             const se = Math.round(getUnitCmdEff(state, sub) * 100);
                             return (
                               <div key={sub.id} className="flex items-center justify-between gap-2 text-[10.5px]">
@@ -858,7 +858,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                               }
                               className="px-2 py-1 rounded border border-[#2A3441] bg-[#182028] hover:border-[#FACC15] text-[10.5px] text-[#E6EDF3]"
                             >
-                              В штаб #{hq.id} ({hexDistance(activeUnit.x, activeUnit.y, hq.x, hq.y)} г. · {hq.attachedIds.length}/{HQ_MAX_ATTACHED})
+                              В штаб #{hq.id} ({hexDistance(activeUnit.x, activeUnit.y, hq.x, hq.y, state.width)} г. · {hq.attachedIds.length}/{HQ_MAX_ATTACHED})
                             </button>
                           ))}
                         </div>
@@ -992,7 +992,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     if (other.owner === activeUnit.owner || other.carriedBy !== null) return false;
                     const det = detMap.get(other.id);
                     if ((det?.level ?? 0) < 1) return false;
-                    return hexDistance(activeUnit.x, activeUnit.y, other.x, other.y) <= model.range;
+                    return hexDistance(activeUnit.x, activeUnit.y, other.x, other.y, state.width) <= model.range;
                   });
                   const canShoot = activeUnit.mv > 0.001 && activeUnit.ammo > 0.01 && activeUnit.readiness >= 15;
                   return (
@@ -1013,7 +1013,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             const detLevel = detMap.get(tgt.id)?.level ?? 0;
                             const tgtModel = getUnitModel(state, tgt);
                             const hasArt = detLevel === 2 && (tgt.type === 'art' || tgt.type === 'atomic');
-                            const d = hexDistance(activeUnit.x, activeUnit.y, tgt.x, tgt.y);
+                            const d = hexDistance(activeUnit.x, activeUnit.y, tgt.x, tgt.y, state.width);
                             return (
                               <div
                                 key={tgt.id}

@@ -11,8 +11,8 @@ import {
   type DetectionInfo,
 } from './combat';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
-import { createRng, hexDistance, hexKey } from './hexMath';
-import type { GameState, Unit, UnitModel, UnitType } from './types';
+import { createRng, getNeighbors, hexDistance, hexKey } from './hexMath';
+import type { GameState, HexTile, Unit, UnitModel, UnitType } from './types';
 
 interface RaiderArchetype {
   id: string;
@@ -225,6 +225,76 @@ function createRaiderUnit(
   };
 }
 
+const MIN_RAIDER_SPAWN_INTERVAL = 5;
+
+function getMainlandTileSet(state: GameState): Set<string> {
+  const mainland = new Set<string>();
+  const queue: [number, number][] = [];
+
+  for (const city of state.cities) {
+    const tile = state.tiles[city.y * state.width + city.x];
+    if (!tile || tile.terrain === 0 || tile.terrain === 6 || tile.terrain === 7) continue;
+    const key = hexKey(city.x, city.y);
+    if (!mainland.has(key)) {
+      mainland.add(key);
+      queue.push([city.x, city.y]);
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const [cx, cy] = queue[head++];
+    for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
+      const nt = state.tiles[ny * state.width + nx];
+      if (!nt || nt.terrain === 0 || nt.terrain === 6 || nt.terrain === 7) continue;
+      if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
+      const nk = hexKey(nx, ny);
+      if (!mainland.has(nk)) {
+        mainland.add(nk);
+        queue.push([nx, ny]);
+      }
+    }
+  }
+
+  return mainland;
+}
+
+function isValidRaiderSpawnTile(
+  state: GameState,
+  tile: HexTile | undefined,
+  model: UnitModel,
+  occupied: Set<string>,
+  cityKeys: Set<string>,
+  mainlandKeys: Set<string>
+): tile is HexTile {
+  if (!tile) return false;
+  // Never spawn on seas (0), impassable ridges (6), or glaciers (7)
+  if (tile.terrain === 0 || tile.terrain === 6 || tile.terrain === 7) return false;
+  if (TERRAIN_MOVE_COST[tile.terrain] > 9) return false;
+  if (model.kind === 'vehicle' && tile.terrain === 4) return false;
+
+  // Never spawn on islands (landmasses disconnected from mainland cities)
+  const hk = hexKey(tile.x, tile.y);
+  if (!mainlandKeys.has(hk)) return false;
+
+  // Only spawn in strictly neutral, unoccupied territory
+  if (tile.owner !== -1 || tile.regionCityId !== null) return false;
+  if (occupied.has(hk) || cityKeys.has(hk)) return false;
+  if (tile.buildings.length > 0 || tile.buildingProjects.length > 0) return false;
+
+  // Avoid trapped 1-hex neutral pockets inside controlled territory or mountain rings
+  const hasOpenNeutralNeighbor = getNeighbors(tile.x, tile.y, state.width, state.height).some(
+    ([nx, ny]) => {
+      const nt = state.tiles[ny * state.width + nx];
+      if (!nt || nt.owner !== -1) return false;
+      if (nt.terrain === 0 || nt.terrain === 6 || nt.terrain === 7) return false;
+      if (model.kind === 'vehicle' && nt.terrain === 4) return false;
+      return true;
+    }
+  );
+  return hasOpenNeutralNeighbor;
+}
+
 export function spawnInitialRaiders(state: GameState): void {
   ensureRaiderModels(state);
   const r = createRng((state.config.seed ^ 0x5a17d9) >>> 0);
@@ -235,6 +305,7 @@ export function spawnInitialRaiders(state: GameState): void {
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
   );
   const cityKeys = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
+  const mainlandKeys = getMainlandTileSet(state);
   const raiderSpots: [number, number][] = [];
 
   for (let attempt = 0; attempt < 600 && raiderSpots.length < targetCount; attempt++) {
@@ -247,19 +318,15 @@ export function spawnInitialRaiders(state: GameState): void {
       const tx = Math.floor(r() * state.width);
       const ty = Math.floor(r() * state.height);
       const tile = state.tiles[ty * state.width + tx];
-      if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
-      if (model.kind === 'vehicle' && tile.terrain === 4) continue;
-      const hk = hexKey(tx, ty);
-      if (occupied.has(hk) || cityKeys.has(hk)) continue;
-      if (tile.owner >= 0) continue;
-      if (state.cities.some((c) => hexDistance(c.x, c.y, tx, ty) < 4)) continue;
-      if (raiderSpots.some(([rx, ry]) => hexDistance(rx, ry, tx, ty) < 2)) continue;
+      if (!isValidRaiderSpawnTile(state, tile, model, occupied, cityKeys, mainlandKeys)) continue;
+      if (state.cities.some((c) => hexDistance(c.x, c.y, tx, ty, state.width) < 4)) continue;
+      if (state.units.some((u) => u.owner >= 0 && hexDistance(u.x, u.y, tx, ty, state.width) < 3)) continue;
+      if (raiderSpots.some(([rx, ry]) => hexDistance(rx, ry, tx, ty, state.width) < 2)) continue;
 
       let score = r() * 3;
       if (tile.ruins) score += 3;
       if (tile.terrain === 2 || tile.terrain === 3 || tile.terrain === 5) score += 1.5;
-      if (tile.terrain === 7) score -= 1.5;
-      if (state.villages.some((v) => hexDistance(v.x, v.y, tx, ty) <= 2)) score += 2;
+      if (state.villages.some((v) => hexDistance(v.x, v.y, tx, ty, state.width) <= 2)) score += 2;
 
       if (!bestTile || score > bestTile.score) {
         bestTile = { x: tx, y: ty, score };
@@ -275,10 +342,13 @@ export function spawnInitialRaiders(state: GameState): void {
       raiderSpots.push([bestTile.x, bestTile.y]);
     }
   }
+
+  state.lastRaiderSpawnTurn = state.turn;
 }
 
 export function maybeSpawnWildRaider(state: GameState): void {
-  if (state.turn < 3) return;
+  const lastSpawnTurn = state.lastRaiderSpawnTurn ?? 1;
+  if (state.turn - lastSpawnTurn < MIN_RAIDER_SPAWN_INTERVAL) return;
   ensureRaiderModels(state);
 
   const scale = (state.width * state.height) / 330;
@@ -291,7 +361,7 @@ export function maybeSpawnWildRaider(state: GameState): void {
   const r = createRng(
     (state.config.seed ^ (state.turn * 7919) ^ (state.nextUnitId * 313)) >>> 0
   );
-  const spawnChance = currentRaiders.length < maxRaiders * 0.5 ? 0.48 : 0.28;
+  const spawnChance = currentRaiders.length < maxRaiders * 0.5 ? 0.4 : 0.22;
   if (r() > spawnChance) return;
 
   const arch = pickRaiderArchetype(r, state.turn);
@@ -300,20 +370,15 @@ export function maybeSpawnWildRaider(state: GameState): void {
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
   );
   const cityKeys = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
+  const mainlandKeys = getMainlandTileSet(state);
 
   const candidates: [number, number][] = [];
-  for (let i = 0; i < 40; i++) {
-    const tx = Math.floor(r() * state.width);
-    const ty = Math.floor(r() * state.height);
-    const tile = state.tiles[ty * state.width + tx];
-    if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
-    if (model.kind === 'vehicle' && tile.terrain === 4) continue;
-    const hk = hexKey(tx, ty);
-    if (occupied.has(hk) || cityKeys.has(hk)) continue;
-    if (tile.owner >= 0) continue;
-    if (state.cities.some((c) => c.owner >= 0 && hexDistance(c.x, c.y, tx, ty) < 5)) continue;
-    if (state.units.some((u) => u.owner >= 0 && hexDistance(u.x, u.y, tx, ty) < 3)) continue;
-    candidates.push([tx, ty]);
+  for (const tile of state.tiles) {
+    if (!isValidRaiderSpawnTile(state, tile, model, occupied, cityKeys, mainlandKeys)) continue;
+    if (state.cities.some((c) => c.owner >= 0 && hexDistance(c.x, c.y, tile.x, tile.y, state.width) < 5)) continue;
+    if (state.cities.some((c) => hexDistance(c.x, c.y, tile.x, tile.y, state.width) < 2)) continue;
+    if (state.units.some((u) => u.owner >= 0 && hexDistance(u.x, u.y, tile.x, tile.y, state.width) < 3)) continue;
+    candidates.push([tile.x, tile.y]);
   }
 
   if (candidates.length === 0) return;
@@ -321,6 +386,7 @@ export function maybeSpawnWildRaider(state: GameState): void {
   const initSupply = 0.72 + r() * 0.28;
   const unit = createRaiderUnit(state, arch, sx, sy, r, initSupply);
   state.units.push(unit);
+  state.lastRaiderSpawnTurn = state.turn;
 }
 
 function pickPatrolDestination(
@@ -333,7 +399,7 @@ function pickPatrolDestination(
   for (let i = 0; i < 24; i++) {
     const tx = Math.floor(r() * state.width);
     const ty = Math.floor(r() * state.height);
-    const dist = hexDistance(unit.x, unit.y, tx, ty);
+    const dist = hexDistance(unit.x, unit.y, tx, ty, state.width);
     if (dist < 3 || dist > 9) continue;
     const tile = state.tiles[ty * state.width + tx];
     if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
@@ -420,12 +486,12 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
         .filter((e) => e.owner >= 0 && e.carriedBy === null)
         .sort(
           (a, b) =>
-            hexDistance(unit.x, unit.y, a.x, a.y) -
-            hexDistance(unit.x, unit.y, b.x, b.y)
+            hexDistance(unit.x, unit.y, a.x, a.y, state.width) -
+            hexDistance(unit.x, unit.y, b.x, b.y, state.width)
         );
 
       const adjacentTarget = potentialTargets.find(
-        (e) => hexDistance(unit.x, unit.y, e.x, e.y) <= model.range
+        (e) => hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range
       );
 
       let attackedBeforeMove = false;
@@ -449,7 +515,7 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
         if (reach.size > 0) {
           const nearbyEnemy = potentialTargets.find(
             (e) =>
-              hexDistance(unit.x, unit.y, e.x, e.y) <= 5 &&
+              hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= 5 &&
               !state.cities.some((c) => c.x === e.x && c.y === e.y && c.isCapital)
           );
 
@@ -459,7 +525,7 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
 
           if (
             !goal ||
-            hexDistance(unit.x, unit.y, goal[0], goal[1]) <= 1
+            hexDistance(unit.x, unit.y, goal[0], goal[1], state.width) <= 1
           ) {
             goal = pickPatrolDestination(state, unit, model, r);
             unit.patrolTarget = goal;
@@ -467,11 +533,11 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
 
           let bestPos: [number, number, number] | null = null;
           if (goal) {
-            const curDist = hexDistance(unit.x, unit.y, goal[0], goal[1]);
+            const curDist = hexDistance(unit.x, unit.y, goal[0], goal[1], state.width);
             let bestDist = curDist;
             for (const [k, rem] of reach.entries()) {
               const [rx, ry] = k.split(',').map(Number);
-              const d = hexDistance(rx, ry, goal[0], goal[1]);
+              const d = hexDistance(rx, ry, goal[0], goal[1], state.width);
               if (d < bestDist) {
                 bestDist = d;
                 bestPos = [rx, ry, rem];
@@ -507,7 +573,7 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
             (e) =>
               e.owner >= 0 &&
               e.carriedBy === null &&
-              hexDistance(unit.x, unit.y, e.x, e.y) <= model.range
+              hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range
           );
           if (postTarget) {
             const preview = computeCombatPreview(
