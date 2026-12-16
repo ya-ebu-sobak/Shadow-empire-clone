@@ -47,7 +47,7 @@ function makeInitialCity(
 ): City {
   const pop = isCapital ? 14000 : 6000;
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
-  const publicJobs = isCapital ? 1900 : 0; // city_logistics + power_grid (2*450) + starter sawmill (500) + starter recycler (500)
+  const publicJobs = isCapital ? 2400 : 0; // city_logistics + power_grid (2*450) + starter sawmill (1000) + starter recycler (500)
   const privateJobs = isCapital ? 500 : 0; // starter farm (500)
   return {
     id,
@@ -144,13 +144,13 @@ function makeDeposit(
   const difficulty: 1 | 2 | 3 = diffRoll < 0.3 ? 1 : diffRoll < 0.74 ? 2 : 3;
 
   const baseReserves: Record<RawResourceType, number> = {
-    iron: 2800,
-    timber: 3200,
-    water: 4200,
-    coal: 2600,
-    oil: 2200,
-    rare: 1500,
-    uranium: 1200,
+    iron: 28000,
+    timber: 32000,
+    water: 42000,
+    coal: 26000,
+    oil: 22000,
+    rare: 15000,
+    uranium: 12000,
   };
   const reserves = Math.round(
     baseReserves[type] * RICHNESS_RESERVES_MULT[richness] * (0.85 + r() * 0.3)

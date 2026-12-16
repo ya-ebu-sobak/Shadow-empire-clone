@@ -5,7 +5,9 @@ import type {
   CivTier,
   DerivedResourceType,
   HexBuilding,
+  HexBuildingLevel,
   HexBuildingType,
+  HexUpgradeLevel,
   RawResourceType,
   ResourceCost,
   RoadTier,
@@ -14,7 +16,7 @@ import type {
   UnitType,
 } from './types';
 
-export const STATE_VERSION = 10;
+export const STATE_VERSION = 11;
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 
@@ -36,30 +38,72 @@ export const DEEP_EXTRACTOR_YIELD: Partial<Record<RawResourceType, number>> = {
   uranium: 0.25,
 };
 
-export const WORKERS_PER_HEX_LEVEL = 500;
-export const HEX_LEVEL_WORKERS: Record<1 | 2 | 3, number> = {
+export const MAX_HEX_LEVEL: HexBuildingLevel = 7;
+export const BASE_HEX_BUILDING_WORKERS = 500;
+export const RAW_RESOURCE_BUILDING_WORKER_MULT = 2;
+export const UPGRADE_WORKFORCE_EFFICIENCY = 1.15;
+export const HEX_LEVEL_WORKERS: Record<HexBuildingLevel, number> = {
   1: 500,
-  2: 750,
-  3: 1000,
+  2: 870,
+  3: 1512,
+  4: 1973,
+  5: 2287,
+  6: 2486,
+  7: 3242,
 };
-export const HEX_LEVEL_OUTPUT_MULT: Record<1 | 2 | 3, number> = {
+export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   1: 1,
-  2: 2.2,
-  3: 3.6,
+  2: 2,
+  3: 4,
+  4: 6,
+  5: 8,
+  6: 10,
+  7: 15,
 };
 export const SOLAR_PANEL_ENERGY = 6;
-export const HEX_UPGRADE_COST_MULT: Record<2 | 3, number> = {
-  2: 3.5,
-  3: 6.5,
+export const HEX_UPGRADE_COST_DISCOUNT = 0.8;
+export const HEX_UPGRADE_COST_MULT: Record<HexUpgradeLevel, number> = {
+  2: 0.8,
+  3: 1.6,
+  4: 1.6,
+  5: 1.6,
+  6: 1.6,
+  7: 4,
 };
-export const HEX_UPGRADE_TURNS: Record<2 | 3, number> = {
+export const HEX_UPGRADE_TURNS: Record<HexUpgradeLevel, number> = {
   2: 3,
   3: 4,
+  4: 5,
+  5: 6,
+  6: 7,
+  7: 8,
 };
-export const CUMULATIVE_HEX_LEVEL_MULT: Record<1 | 2 | 3, number> = {
+export const CUMULATIVE_HEX_LEVEL_MULT: Record<HexBuildingLevel, number> = {
   1: 1,
   2: 1 + HEX_UPGRADE_COST_MULT[2],
   3: 1 + HEX_UPGRADE_COST_MULT[2] + HEX_UPGRADE_COST_MULT[3],
+  4: 1 + HEX_UPGRADE_COST_MULT[2] + HEX_UPGRADE_COST_MULT[3] + HEX_UPGRADE_COST_MULT[4],
+  5:
+    1 +
+    HEX_UPGRADE_COST_MULT[2] +
+    HEX_UPGRADE_COST_MULT[3] +
+    HEX_UPGRADE_COST_MULT[4] +
+    HEX_UPGRADE_COST_MULT[5],
+  6:
+    1 +
+    HEX_UPGRADE_COST_MULT[2] +
+    HEX_UPGRADE_COST_MULT[3] +
+    HEX_UPGRADE_COST_MULT[4] +
+    HEX_UPGRADE_COST_MULT[5] +
+    HEX_UPGRADE_COST_MULT[6],
+  7:
+    1 +
+    HEX_UPGRADE_COST_MULT[2] +
+    HEX_UPGRADE_COST_MULT[3] +
+    HEX_UPGRADE_COST_MULT[4] +
+    HEX_UPGRADE_COST_MULT[5] +
+    HEX_UPGRADE_COST_MULT[6] +
+    HEX_UPGRADE_COST_MULT[7],
 };
 
 export const CITY_INFRA_BUILDINGS: CityBuildingType[] = [
@@ -230,9 +274,9 @@ export const RICHNESS_MULT: Record<1 | 2 | 3, number> = {
 };
 
 export const RICHNESS_RESERVES_MULT: Record<1 | 2 | 3, number> = {
-  1: 0.55,
+  1: 0.5,
   2: 1.0,
-  3: 2.2,
+  3: 2.0,
 };
 
 export const DIFFICULTY_MULT: Record<1 | 2 | 3, number> = {
@@ -921,8 +965,18 @@ export const PRIVATE_POOL_CITY_COST: Record<CityBuildingType, number> = {
   power_grid: 260,
 };
 
-export function getHexBuildingWorkers(level: 1 | 2 | 3): number {
-  return HEX_LEVEL_WORKERS[level];
+export function isRawResourceBuilding(type: HexBuildingType): boolean {
+  const category = HEX_BUILDING_DEFS[type].category;
+  return category === 'extractor' || category === 'synth';
+}
+
+export function getHexBuildingWorkerMult(level: HexBuildingLevel): number {
+  return HEX_LEVEL_OUTPUT_MULT[level] / Math.pow(UPGRADE_WORKFORCE_EFFICIENCY, level - 1);
+}
+
+export function getHexBuildingWorkers(type: HexBuildingType, level: HexBuildingLevel): number {
+  const rawMult = isRawResourceBuilding(type) ? RAW_RESOURCE_BUILDING_WORKER_MULT : 1;
+  return Math.round(BASE_HEX_BUILDING_WORKERS * rawMult * getHexBuildingWorkerMult(level));
 }
 
 export function getHexBuildingRate(b: HexBuilding): number {
@@ -936,7 +990,7 @@ export function getCityBuildingRate(city: City, type: CityBuildingType): number 
   return Math.max(0, Math.min(1, pct / 100));
 }
 
-export function getHexLevelOutputMult(level: 1 | 2 | 3): number {
+export function getHexLevelOutputMult(level: HexBuildingLevel): number {
   return HEX_LEVEL_OUTPUT_MULT[level];
 }
 
@@ -995,11 +1049,11 @@ export function getMaterialBuildSpec(
 
 export function getHexUpgradeCost(
   type: HexBuildingType,
-  currentLevel: 1 | 2 | 3,
+  currentLevel: HexBuildingLevel,
   material: BuildMaterial = 'steel'
 ): ResourceCost | null {
-  if (currentLevel >= 3) return null;
-  const targetLevel = (currentLevel + 1) as 2 | 3;
+  if (currentLevel >= MAX_HEX_LEVEL) return null;
+  const targetLevel = (currentLevel + 1) as HexUpgradeLevel;
   const spec = getMaterialBuildSpec(HEX_BUILDING_DEFS[type], material);
   return multiplyResourceCost(spec.cost, HEX_UPGRADE_COST_MULT[targetLevel]);
 }
@@ -1017,7 +1071,7 @@ export function getRoadBuildSpec(
 }
 
 export function getHexUpgradeTurns(
-  targetLevel: 2 | 3,
+  targetLevel: HexUpgradeLevel,
   material: BuildMaterial = 'steel'
 ): number {
   const base = HEX_UPGRADE_TURNS[targetLevel];

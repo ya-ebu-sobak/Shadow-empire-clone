@@ -22,6 +22,9 @@ export type BuildingOwnership = 'public' | 'private';
 
 export type BuildMaterial = 'timber' | 'steel';
 
+export type HexBuildingLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type HexUpgradeLevel = 2 | 3 | 4 | 5 | 6 | 7;
+
 export type CivTier = 0 | 1 | 2 | 3;
 
 export type HexBuildingType =
@@ -83,7 +86,7 @@ export interface RuinsDeposit {
 export interface HexBuilding {
   id: string;
   type: HexBuildingType;
-  level: 1 | 2 | 3;
+  level: HexBuildingLevel;
   builtTurn: number;
   ownership: BuildingOwnership;
   paused?: boolean;
@@ -99,7 +102,7 @@ export interface HexConstructionProject {
   kind: 'building' | 'upgrade' | 'road';
   buildingType?: HexBuildingType;
   targetBuildingId?: string;
-  targetLevel?: 1 | 2 | 3;
+  targetLevel?: HexBuildingLevel;
   targetRoad?: RoadTier;
   ownership?: BuildingOwnership;
   material?: BuildMaterial;

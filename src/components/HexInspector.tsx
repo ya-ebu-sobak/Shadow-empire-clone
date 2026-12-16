@@ -25,6 +25,7 @@ import {
   FACTION_NAMES,
   HEX_BUILDING_DEFS,
   INCOME_TAX_STEPS,
+  MAX_HEX_LEVEL,
   MIN_CITY_POP_RECRUIT,
   PUBLIC_WAGE_STEPS,
   RAW_RESOURCE_META,
@@ -1186,13 +1187,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 isOwnedByCurrent &&
                 tile.buildings.some(
                   (b) =>
-                    (b.ownership === 'public' && b.level < 3) ||
+                    (b.ownership === 'public' && b.level < MAX_HEX_LEVEL) ||
                     (b.ownership === 'private' &&
                       tile.buildings.some(
                         (o) =>
                           o.ownership === 'public' &&
                           o.type === b.type &&
-                          o.level < 3 &&
+                          o.level < MAX_HEX_LEVEL &&
                           (o.type !== 'deep_extractor' || o.resource === b.resource)
                       ))
                 ) && (

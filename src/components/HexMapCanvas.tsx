@@ -686,7 +686,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
         for (let lv = 0; lv < b.level; lv++) {
           ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-          ctx.fillRect(boxX + 2 + lv * 5, boxY - 2, 3.5, 2);
+          ctx.fillRect(boxX + 1.5 + lv * 2.5, boxY - 2, 2, 2);
         }
 
         if (isPrivate) {
@@ -764,7 +764,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
           for (let lv = 0; lv < b.level; lv++) {
             ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-            ctx.fillRect(boxX + 1.5 + lv * 4.5, boxY - 2, 3, 2);
+            ctx.fillRect(boxX + 1 + lv * 2.3, boxY - 2, 1.8, 2);
           }
 
           if (isPrivate) {

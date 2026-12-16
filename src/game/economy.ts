@@ -11,6 +11,7 @@ import {
   HEX_BUILDING_DEFS,
   HEX_UPGRADE_COST_MULT,
   HEX_UPGRADE_TURNS,
+  MAX_HEX_LEVEL,
   PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
@@ -54,8 +55,10 @@ import type {
   FactionStockpile,
   GameState,
   HexBuilding,
+  HexBuildingLevel,
   HexBuildingType,
   HexTile,
+  HexUpgradeLevel,
   LogisticsSnapshot,
   QoLBreakdown,
   RawResourceType,
@@ -450,13 +453,13 @@ export function resolveRoadMaterial(
 export function resolveUpgradeMaterial(
   stockpile: FactionStockpile,
   type: HexBuildingType,
-  currentLevel: 1 | 2 | 3,
+  currentLevel: HexBuildingLevel,
   preferredMaterial: BuildMaterial,
   privateStockpile?: FactionStockpile,
   autoProcure = true
 ): ResolvedBuildOption | null {
-  if (currentLevel >= 3) return null;
-  const targetLevel = (currentLevel + 1) as 2 | 3;
+  if (currentLevel >= MAX_HEX_LEVEL) return null;
+  const targetLevel = (currentLevel + 1) as HexUpgradeLevel;
   const baseDef = HEX_BUILDING_DEFS[type];
   const scaledDef = {
     buildTurns: HEX_UPGRADE_TURNS[targetLevel],
@@ -478,8 +481,8 @@ export function resolveUpgradeMaterial(
 export interface NationalizeResolution {
   mode: 'convert' | 'merge_upgrade' | 'merge_absorb';
   partnerBuildingId?: string;
-  partnerLevel?: 1 | 2 | 3;
-  targetLevel: 1 | 2 | 3;
+  partnerLevel?: HexBuildingLevel;
+  targetLevel: HexBuildingLevel;
   remMult: number;
   material: BuildMaterial;
   autoSwitched: boolean;
@@ -553,7 +556,7 @@ export function resolveNationalizeHex(
 
   if (pubPartner.demolishPending) {
     return {
-      mode: pubPartner.level >= 3 ? 'merge_absorb' : 'merge_upgrade',
+      mode: pubPartner.level >= MAX_HEX_LEVEL ? 'merge_absorb' : 'merge_upgrade',
       partnerBuildingId: pubPartner.id,
       partnerLevel: pubPartner.level,
       targetLevel: pubPartner.level,
@@ -571,10 +574,10 @@ export function resolveNationalizeHex(
   }
 
   if (pendingSameType) {
-    const baseLv = Math.max(pubPartner.level, privBuilding.level) as 1 | 2 | 3;
-    const tgtLv = Math.min(3, baseLv + 1) as 1 | 2 | 3;
+    const baseLv = Math.max(pubPartner.level, privBuilding.level) as HexBuildingLevel;
+    const tgtLv = Math.min(MAX_HEX_LEVEL, baseLv + 1) as HexBuildingLevel;
     return {
-      mode: pubPartner.level >= 3 ? 'merge_absorb' : 'merge_upgrade',
+      mode: pubPartner.level >= MAX_HEX_LEVEL ? 'merge_absorb' : 'merge_upgrade',
       partnerBuildingId: pubPartner.id,
       partnerLevel: pubPartner.level,
       targetLevel: tgtLv,
@@ -591,12 +594,12 @@ export function resolveNationalizeHex(
     };
   }
 
-  if (pubPartner.level >= 3) {
+  if (pubPartner.level >= MAX_HEX_LEVEL) {
     return {
       mode: 'merge_absorb',
       partnerBuildingId: pubPartner.id,
       partnerLevel: pubPartner.level,
-      targetLevel: 3,
+      targetLevel: MAX_HEX_LEVEL,
       remMult: 0,
       material: preferredMaterial,
       autoSwitched: false,
@@ -609,8 +612,8 @@ export function resolveNationalizeHex(
     };
   }
 
-  const baseLevel = Math.max(pubPartner.level, privBuilding.level) as 1 | 2 | 3;
-  const targetLevel = Math.min(3, baseLevel + 1) as 2 | 3;
+  const baseLevel = Math.max(pubPartner.level, privBuilding.level) as HexBuildingLevel;
+  const targetLevel = Math.min(MAX_HEX_LEVEL, baseLevel + 1) as HexUpgradeLevel;
   const investedMult =
     CUMULATIVE_HEX_LEVEL_MULT[pubPartner.level] + CUMULATIVE_HEX_LEVEL_MULT[privBuilding.level];
   const remMult = Number(Math.max(0, CUMULATIVE_HEX_LEVEL_MULT[targetLevel] - investedMult).toFixed(2));
@@ -828,7 +831,7 @@ function computeRegionLabor(
     for (const b of t.buildings) {
       const rate = getHexBuildingRate(b);
       if (rate <= 0) continue;
-      const jobs = Math.round(getHexBuildingWorkers(b.level) * rate);
+      const jobs = Math.round(getHexBuildingWorkers(b.type, b.level) * rate);
       if (b.ownership === 'private') {
         privateJobsNeeded += jobs;
       } else {
@@ -1181,7 +1184,7 @@ export function getHexBuildingPreview(
 ): HexBuildingPreview {
   const def = HEX_BUILDING_DEFS[buildingType];
   const rSet = new Set(state.riverEdges);
-  const workers = getHexBuildingWorkers(1);
+  const workers = getHexBuildingWorkers(buildingType, 1);
   const energyFlow: ResourceFlowToken[] =
     def.energyNeed > 0 ? [{ label: `−${def.energyNeed} Эн`, direction: 'out' }] : [];
 

@@ -3,6 +3,7 @@ import {
   FACTION_COLORS,
   FACTION_NAMES,
   HEX_BUILDING_DEFS,
+  MAX_HEX_LEVEL,
   MIN_CITY_POP_RECRUIT,
   PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_META,
@@ -56,6 +57,7 @@ import type {
   GameState,
   HexBuildingType,
   HexTile,
+  HexUpgradeLevel,
   PlanetConfig,
   RawResourceType,
   RoadTier,
@@ -759,7 +761,12 @@ export function gameReducer(
       const tile = next.tiles[action.y * next.width + action.x];
       if (!tile || tile.owner !== faction) return state;
       const building = tile.buildings.find((b) => b.id === action.buildingId);
-      if (!building || building.ownership !== 'public' || building.level >= 3 || building.demolishPending) {
+      if (
+        !building ||
+        building.ownership !== 'public' ||
+        building.level >= MAX_HEX_LEVEL ||
+        building.demolishPending
+      ) {
         return state;
       }
       const alreadyUpgrading = tile.buildingProjects.some(
@@ -768,7 +775,7 @@ export function gameReducer(
       if (alreadyUpgrading) return state;
 
       const def = HEX_BUILDING_DEFS[building.type];
-      const nextLevel = (building.level + 1) as 2 | 3;
+      const nextLevel = (building.level + 1) as HexUpgradeLevel;
       const resolved = resolveUpgradeMaterial(
         next.stockpiles[faction],
         building.type,

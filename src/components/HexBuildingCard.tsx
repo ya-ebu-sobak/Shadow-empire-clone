@@ -3,6 +3,7 @@ import { ArrowUpCircle, Pause, Play, Trash2, Users } from 'lucide-react';
 import {
   HEX_BUILDING_DEFS,
   HEX_LEVEL_OUTPUT_MULT,
+  MAX_HEX_LEVEL,
   PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_META,
   getHalfResourceCost,
@@ -29,6 +30,7 @@ import type {
   GameState,
   HexBuilding,
   HexTile,
+  HexUpgradeLevel,
   LogisticsSnapshot,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
@@ -85,7 +87,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
   const bDef = HEX_BUILDING_DEFS[b.type];
   const isPriv = b.ownership === 'private';
   const saleVal = Math.round(PRIVATE_POOL_BUILD_COST[b.type] * b.level * 0.75);
-  const requiredWorkers = getHexBuildingWorkers(b.level);
+  const requiredWorkers = getHexBuildingWorkers(b.type, b.level);
   const rate = getHexBuildingRate(b);
   const ratePct = Math.round(rate * 100);
   const effectiveWorkers = Math.round(requiredWorkers * rate);
@@ -287,7 +289,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
       {canAct && isOwnedByCurrent && !isPriv && (
         <div className="space-y-2 pt-0.5">
           <div className="flex flex-wrap gap-1.5">
-            {b.level < 3 && resolvedUpgrade && (
+            {b.level < MAX_HEX_LEVEL && resolvedUpgrade && (
               <button
                 type="button"
                 disabled={upgradingThis || isDemolishPending || !resolvedUpgrade.affordable}
@@ -388,9 +390,9 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
             </div>
           </div>
 
-          {resolvedUpgrade && b.level < 3 && (() => {
-            const nextLevel = (b.level + 1) as 2 | 3;
-            const nextWorkers = getHexBuildingWorkers(nextLevel);
+          {resolvedUpgrade && b.level < MAX_HEX_LEVEL && (() => {
+            const nextLevel = (b.level + 1) as HexUpgradeLevel;
+            const nextWorkers = getHexBuildingWorkers(b.type, nextLevel);
             const nextMult = HEX_LEVEL_OUTPUT_MULT[nextLevel];
             return (
               <div className="space-y-1">
