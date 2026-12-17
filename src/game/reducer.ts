@@ -1092,6 +1092,8 @@ function tryRecruitUnitInternal(
     addToReserve(next, faction, model.id, takenInfo.taken, takenInfo.hungryPenalty);
     return { ok: false, reason: 'Недостаточно ресурсов' };
   }
+  // Recruitment credits pay local military production and training workers.
+  payBuilderWages(next, faction, city.x, city.y, chosenCost.derived?.credits ?? 0, city.id);
   city.pop = Math.max(500, city.pop - chosenFreshPop);
   city.builtUnitTurn = next.turn;
 
@@ -1361,6 +1363,8 @@ function runBasicAI(state: GameState, faction: number): void {
       const stepCost = getModelStepsCost(infModel, 1);
       if (canAffordCost(sp, stepCost) && ownedCities[0].pop - infModel.step >= 800) {
         deductCost(sp, stepCost);
+        // Reserve training credits are paid to local instructors and workers.
+        payBuilderWages(state, faction, ownedCities[0].x, ownedCities[0].y, stepCost.derived?.credits ?? 0, ownedCities[0].id);
         ownedCities[0].pop -= infModel.step;
         state.trainingQueue.push({
           id: state.nextOrderId++,
@@ -1370,6 +1374,7 @@ function runBasicAI(state: GameState, faction: number): void {
           turnsLeft: getTrainingTurns(infModel),
           cost: stepCost,
           popReserved: infModel.step,
+          cityId: ownedCities[0].id,
         });
       }
     }
@@ -1830,7 +1835,7 @@ export function gameReducer(
       const regCity = next.cities.find((c) => c.id === tile.regionCityId && c.owner === faction);
       if (regCity) {
         regCity.privateEco.regionalPool = Number(
-          (regCity.privateEco.regionalPool + Math.round(res.buyoutCost * 0.5)).toFixed(1)
+          (regCity.privateEco.regionalPool + res.buyoutCost).toFixed(1)
         );
         regCity.privateEco.privateConfidence = Math.max(
           10,
@@ -2060,6 +2065,8 @@ export function gameReducer(
           tile.regionCityId ?? undefined
         );
         if (!proc) break;
+        // Each queued road project pays its construction credits to local workers.
+        payBuilderWages(next, faction, tile.x, tile.y, resolved.cost.derived?.credits ?? 0, tile.regionCityId ?? undefined);
         tile.roadProject = {
           id: `r-${tile.x}-${tile.y}-${next.turn}`,
           faction,
@@ -2271,6 +2278,8 @@ export function gameReducer(
       const city = next.cities.find((c) => c.x === unit.x && c.y === unit.y && c.owner === faction);
       const proc = applyProcurementCost(next, faction, refitCost, unit.x, unit.y, city?.id);
       if (!proc) return state;
+      // Refit credits pay the local mechanics and production workforce.
+      payBuilderWages(next, faction, unit.x, unit.y, refitCost.derived?.credits ?? 0, city?.id);
 
       unit.modelId = newModel.id;
       unit.readiness = Math.max(10, Number((unit.readiness - READINESS_CFG.refitPenalty).toFixed(1)));
@@ -2342,6 +2351,8 @@ export function gameReducer(
         hostCity?.id
       );
       if (!proc) return state;
+      // Training credits pay instructors and other local training staff.
+      payBuilderWages(next, faction, hostCity?.x ?? 0, hostCity?.y ?? 0, cost.derived?.credits ?? 0, hostCity?.id);
 
       let leftPop = addPop;
       for (const c of ownedCities) {
@@ -2360,6 +2371,7 @@ export function gameReducer(
         turnsLeft,
         cost,
         popReserved: addPop,
+        cityId: hostCity?.id,
       });
       next.log.push(
         `Обучение резерва: ${model.name} (+${amount}, ${turnsLeft} ход., −${addPop} чел.)`
@@ -2375,7 +2387,33 @@ export function gameReducer(
       );
       if (idx < 0) return state;
       const order = next.trainingQueue[idx];
-      refundCost(next.stockpiles[faction], getHalfResourceCost(order.cost));
+      const halfCost = getHalfResourceCost(order.cost);
+      // Refund half of the material cost. Credit costs were paid as wages, so
+      // reclaim them only from the recipients' remaining cash to avoid creating money.
+      refundCost(next.stockpiles[faction], {
+        raw: halfCost.raw,
+        derived: halfCost.derived ? { ...halfCost.derived, credits: undefined } : undefined,
+      });
+      const wageCity = order.cityId
+        ? next.cities.find((c) => c.id === order.cityId && c.owner === faction)
+        : undefined;
+      const creditRefundTarget = halfCost.derived?.credits ?? 0;
+      if (creditRefundTarget > 0) {
+        if (wageCity) {
+          const reclaimable = Math.min(wageCity.privateEco.citizenCredits, creditRefundTarget);
+          wageCity.privateEco.citizenCredits = Number(
+            (wageCity.privateEco.citizenCredits - reclaimable).toFixed(1)
+          );
+          next.stockpiles[faction].derived.credits = Number(
+            (next.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
+          );
+        } else if (!order.cityId) {
+          // Legacy orders predate wage transfers; their credit cost was never paid to citizens.
+          next.stockpiles[faction].derived.credits = Number(
+            (next.stockpiles[faction].derived.credits + creditRefundTarget).toFixed(1)
+          );
+        }
+      }
       const targetCity =
         next.cities.find((c) => c.owner === faction && c.isCapital) ??
         next.cities.find((c) => c.owner === faction);
