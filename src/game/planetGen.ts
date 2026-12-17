@@ -15,6 +15,7 @@ import {
   hexDistance,
   hexKey,
   riverEdgeKey,
+  tileHasRiver,
   wrapX,
 } from './hexMath';
 import type {
@@ -568,7 +569,37 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     cities.push(makeInitialCity(`neu-${idx}`, generateCityName(r, idx, false), nx, ny, -1, false));
   });
 
-  // Free Villages outside faction control (sources of labor migration)
+  // Free Villages outside faction control (sources of labor migration and private trade)
+  const riverSet = new Set(riverEdges);
+  const computeVillagePop = (tile: HexTile) => {
+    // Terrain base range: Plains highest (50k-75k reachable), harsher terrains lower (5k-7k floor)
+    let minBase = 5000;
+    let maxBase = 9000;
+    if (tile.terrain === 1) {
+      minBase = 30000;
+      maxBase = 66000;
+    } else if (tile.terrain === 2) {
+      minBase = 18000;
+      maxBase = 44000;
+    } else if (tile.terrain === 3) {
+      minBase = 10000;
+      maxBase = 24000;
+    } else if (tile.terrain === 5) {
+      minBase = 5000;
+      maxBase = 12000;
+    }
+
+    const climateMult = config.climate === 0 ? 0.78 : config.climate === 2 ? 1.08 : 1.0;
+    const onRiver = tileHasRiver(riverSet, tile.x, tile.y, width, height);
+    const riverMult = onRiver ? 1.12 : 1.0;
+
+    const rawPop = (minBase + r() * (maxBase - minBase)) * climateMult * riverMult;
+    const minClamp = 5000 + Math.round(r() * 1500);
+    const pop = Math.max(minClamp, Math.min(72000, Math.round(rawPop)));
+    const maxPop = Math.min(75000, Math.max(pop, Math.round(pop * (1.15 + r() * 0.15))));
+    return { pop, maxPop };
+  };
+
   const villages: Village[] = [];
   const villageSet = new Set<string>();
   const targetVillages = Math.max(5, Math.round(9 * scale));
@@ -584,7 +615,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     if (cities.some((c) => hexDistance(c.x, c.y, vx, vy, width) < 3)) continue;
     if (villages.some((v) => hexDistance(v.x, v.y, vx, vy, width) < 3)) continue;
 
-    const pop = Math.round(750 + r() * 1850);
+    const { pop, maxPop } = computeVillagePop(t);
     const qol = Math.round(12 + r() * 7);
     villageSet.add(vk);
     villages.push({
@@ -593,7 +624,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       x: vx,
       y: vy,
       pop,
-      maxPop: Math.round(pop * (1.35 + r() * 0.3)),
+      maxPop,
       qol,
       lastMigrationOut: 0,
       lastTargetCityName: null,
@@ -624,7 +655,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       }
       if (candidates.length > 0) {
         const [vx, vy] = candidates[Math.floor(r() * candidates.length)];
-        const pop = Math.round(950 + r() * 1450);
+        const { pop, maxPop } = computeVillagePop(tiles[vy * width + vx]);
         villageSet.add(hexKey(vx, vy));
         villages.push({
           id: `vil-${villages.length}`,
@@ -632,7 +663,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
           x: vx,
           y: vy,
           pop,
-          maxPop: Math.round(pop * 1.45),
+          maxPop,
           qol: Math.round(12 + r() * 7),
           lastMigrationOut: 0,
           lastTargetCityName: null,

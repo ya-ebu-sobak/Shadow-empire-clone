@@ -180,10 +180,22 @@ function normalizeGameState(parsed: GameState): GameState {
     }
   }
 
+  const villages = Array.isArray(parsed.villages)
+    ? parsed.villages.map((v) => {
+        if ((parsed.version ?? 0) < 14) {
+          const pop = Math.max(5000, Math.min(75000, Math.round(v.pop * 5)));
+          const maxPop = Math.min(75000, Math.max(pop, Math.round((v.maxPop ?? v.pop) * 5)));
+          return { ...v, pop, maxPop };
+        }
+        return v;
+      })
+    : [];
+
   const normalized: GameState = {
     ...parsed,
     version: STATE_VERSION,
     tiles,
+    villages,
     models,
     nextModelId,
     units: migratedUnits,

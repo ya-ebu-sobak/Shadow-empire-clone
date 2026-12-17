@@ -185,6 +185,7 @@ export interface CityPrivateEconomy {
   lastStateSalesRevenue?: number;
   lastEnergyRevenue?: number;
   lastRuinsRevenue?: number;
+  lastVillageTradeRevenue?: number;
   lastMaterialSpend?: number;
   publicWorkers: number;
   privateWorkers: number;
@@ -231,7 +232,7 @@ export interface Village {
   name: string;
   x: number;
   y: number;
-  pop: number; // Exact integer headcount (e.g. 750..2500)
+  pop: number; // Exact integer headcount (e.g. 5000..75000)
   maxPop: number;
   qol: number; // Local survival QoL (12..19)
   lastMigrationOut: number;
@@ -468,6 +469,8 @@ export interface RegionEconomySnapshot {
   privateStateSalesRevenue: number;
   privateEnergyRevenue: number;
   privateRuinsRevenue: number;
+  privateVillageTradeRevenue: number;
+  villageTradeVolume: number;
   privateOutputValue: number;
   privateMaterialSpend: number;
   privateDividends: number;
@@ -503,6 +506,16 @@ export interface EconomyBreakdown {
   autoB2pTradeCredits: number;
   stateRetailCredits: number;
   privateEnergyTariffTotal: number;
+  villageTradeVolume: number;
+  villageTradeCredits: number;
+  villageTradeNetCredits: number;
+  villageTradeSalesTax: number;
+  villageTradeBreakdown: {
+    food: number;
+    water: number;
+    fuel: number;
+    steel: number;
+  };
   energyProduced: number;
   energyRequired: number;
   energyRatio: number; // 0..1

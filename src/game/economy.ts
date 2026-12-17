@@ -19,6 +19,8 @@ import {
   RICHNESS_MULT,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
+  VILLAGE_DEMAND_PER_1K,
+  VILLAGE_TRADE_PRICE_MULT,
   WORKERS_PER_CITY_BUILDING,
   WORKFORCE_PARTICIPATION,
   addResourceCosts,
@@ -67,6 +69,7 @@ import type {
   RoadTier,
   RuinsDeposit,
   TradableResourceKey,
+  Village,
 } from './types';
 
 import { getUnitModel } from './design';
@@ -93,6 +96,47 @@ function emptyDerived(): Record<DerivedResourceType, number> {
     hitech: 0,
     credits: 0,
   };
+}
+
+export function getVillageTradePartnerMap(state: GameState): Map<string, City> {
+  const result = new Map<string, City>();
+  const ownedCities = state.cities.filter((c) => c.owner >= 0);
+  if (ownedCities.length === 0 || state.villages.length === 0) return result;
+
+  for (const v of state.villages) {
+    const tile = state.tiles[v.y * state.width + v.x];
+    const hasRoadNear =
+      (tile?.road ?? 0) > 0 ||
+      getNeighbors(v.x, v.y, state.width, state.height).some(
+        ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
+      );
+    const maxDist = hasRoadNear ? 14 : 9;
+
+    let bestCity: City | null = null;
+    let bestScore = Infinity;
+
+    for (const c of ownedCities) {
+      const dist = hexDistance(v.x, v.y, c.x, c.y, state.width);
+      if (dist > maxDist) continue;
+      const ownerPenalty = tile && tile.owner >= 0 && c.owner === tile.owner ? 0 : 1000;
+      const score = ownerPenalty + dist;
+      if (
+        score < bestScore ||
+        (score === bestScore &&
+          bestCity &&
+          (c.pop > bestCity.pop || (c.pop === bestCity.pop && c.id < bestCity.id)))
+      ) {
+        bestScore = score;
+        bestCity = c;
+      }
+    }
+
+    if (bestCity) {
+      result.set(v.id, bestCity);
+    }
+  }
+
+  return result;
 }
 
 export function createStarterStockpile(): FactionStockpile {
@@ -3357,6 +3401,123 @@ export function computeFactionEconomy(
     cityStateGoodsVal.set(c.id, sVal);
   }
 
+  // 10.5 External Trade with Free Villages (Private Sector sells surplus food, water, fuel, steel)
+  const villagePartnerMap = getVillageTradePartnerMap(state);
+  const pairedVillages: { village: Village; city: City; food: number; water: number; fuel: number; steel: number }[] = [];
+  for (const v of state.villages) {
+    const partner = villagePartnerMap.get(v.id);
+    if (!partner || partner.owner !== faction) continue;
+    const popK = v.pop / 1000;
+    pairedVillages.push({
+      village: v,
+      city: partner,
+      food: popK * VILLAGE_DEMAND_PER_1K.food,
+      water: popK * VILLAGE_DEMAND_PER_1K.water,
+      fuel: popK * VILLAGE_DEMAND_PER_1K.fuel,
+      steel: popK * VILLAGE_DEMAND_PER_1K.steel,
+    });
+  }
+
+  const villageGrossByCity = new Map<string, number>();
+  const villageSalesTaxByCity = new Map<string, number>();
+  const villageNetRevByCity = new Map<string, number>();
+  const villageVolByCity = new Map<string, number>();
+  const villageTradeBreakdown = { food: 0, water: 0, fuel: 0, steel: 0 };
+  let villageTradeVolume = 0;
+  let villageTradeCredits = 0;
+  let villageTradeNetCredits = 0;
+  let villageTradeSalesTax = 0;
+
+  if (pairedVillages.length > 0) {
+    const tradeResources: Array<{
+      key: 'food' | 'water' | 'fuel' | 'steel';
+      category: 'raw' | 'derived';
+      getAvail: () => number;
+      addConsumed: (qty: number) => void;
+    }> = [
+      {
+        key: 'food',
+        category: 'derived',
+        getAvail: () =>
+          Math.max(0, privateStockpile.derived.food + privateDerivedProduced.food - privateDerivedConsumed.food),
+        addConsumed: (qty) => {
+          privateDerivedConsumed.food += qty;
+        },
+      },
+      {
+        key: 'water',
+        category: 'raw',
+        getAvail: () =>
+          Math.max(0, privateStockpile.raw.water + privateRawProduced.water - privateRawConsumed.water),
+        addConsumed: (qty) => {
+          privateRawConsumed.water += qty;
+        },
+      },
+      {
+        key: 'fuel',
+        category: 'derived',
+        getAvail: () =>
+          Math.max(0, privateStockpile.derived.fuel + privateDerivedProduced.fuel - privateDerivedConsumed.fuel),
+        addConsumed: (qty) => {
+          privateDerivedConsumed.fuel += qty;
+        },
+      },
+      {
+        key: 'steel',
+        category: 'derived',
+        getAvail: () =>
+          Math.max(0, privateStockpile.derived.steel + privateDerivedProduced.steel - privateDerivedConsumed.steel),
+        addConsumed: (qty) => {
+          privateDerivedConsumed.steel += qty;
+        },
+      },
+    ];
+
+    for (const res of tradeResources) {
+      const avail = res.getAvail();
+      if (avail <= 0.05) continue;
+      const totalDemand = pairedVillages.reduce((s, item) => s + item[res.key], 0);
+      if (totalDemand <= 0.05) continue;
+
+      const scale = Math.min(1, avail / totalDemand);
+      const unitPrice = getResourceMarketPrice(res.category, res.key) * VILLAGE_TRADE_PRICE_MULT;
+      let remainingAvail = avail;
+      let totalSoldRes = 0;
+
+      for (const item of pairedVillages) {
+        if (remainingAvail <= 0.01) break;
+        const desired = item[res.key] * scale;
+        const sold = Math.min(remainingAvail, Number(desired.toFixed(1)));
+        if (sold <= 0.01) continue;
+        remainingAvail = Math.max(0, Number((remainingAvail - sold).toFixed(4)));
+        totalSoldRes += sold;
+
+        const gross = sold * unitPrice;
+        villageGrossByCity.set(item.city.id, (villageGrossByCity.get(item.city.id) ?? 0) + gross);
+        villageVolByCity.set(item.city.id, (villageVolByCity.get(item.city.id) ?? 0) + sold);
+      }
+
+      if (totalSoldRes > 0) {
+        const roundedSold = Number(Math.min(avail, totalSoldRes).toFixed(1));
+        res.addConsumed(roundedSold);
+        villageTradeBreakdown[res.key] = roundedSold;
+        villageTradeVolume += roundedSold;
+      }
+    }
+
+    for (const c of ownedCities) {
+      const gross = Number((villageGrossByCity.get(c.id) ?? 0).toFixed(1));
+      if (gross <= 0) continue;
+      const tax = Number((gross * (c.policy.salesTaxRate / 100)).toFixed(1));
+      const net = Number(Math.max(0, gross - tax).toFixed(1));
+      villageSalesTaxByCity.set(c.id, tax);
+      villageNetRevByCity.set(c.id, net);
+      villageTradeCredits += gross;
+      villageTradeSalesTax += tax;
+      villageTradeNetCredits += net;
+    }
+  }
+
   // Energy Grid Tariff Settlement (Net exporter = State pays Private; Net importer = Private pays State)
   const netPrivEnergy = privEnergyProduced - privEnergyRequired * energyRatio;
   const desiredEnergyPayoutTotal =
@@ -3498,6 +3659,7 @@ export function computeFactionEconomy(
     privateStateSalesRevenue: number;
     privateEnergyRevenue: number;
     privateRuinsRevenue: number;
+    privateVillageTradeRevenue: number;
     privateRevenue: number;
     privateMaterialSpend: number;
     privateWagesPaid: number;
@@ -3540,12 +3702,14 @@ export function computeFactionEconomy(
       const spendScale = desiredSpend > 0 ? Math.min(1, maxAffordableSpend / desiredSpend) : 0;
 
       const citizenSpending = Number((desiredSpend * spendScale).toFixed(1));
-      const salesTaxCollected = Number((citizenSpending * (c.policy.salesTaxRate / 100)).toFixed(1));
+      const citizenSalesTax = Number((citizenSpending * (c.policy.salesTaxRate / 100)).toFixed(1));
       const privGross = pVal * spendScale;
       const privAfterTax = Number((privGross * (1 - c.policy.salesTaxRate / 100)).toFixed(1));
       const stateRetailCredits = Number(
-        Math.max(0, citizenSpending - salesTaxCollected - privAfterTax).toFixed(1)
+        Math.max(0, citizenSpending - citizenSalesTax - privAfterTax).toFixed(1)
       );
+      const cityVillageSalesTax = villageSalesTaxByCity.get(c.id) ?? 0;
+      const salesTaxCollected = Number((citizenSalesTax + cityVillageSalesTax).toFixed(1));
 
       cityB2CPriv.set(c.id, privAfterTax);
       totalPrivRetailPool += privAfterTax;
@@ -3579,13 +3743,15 @@ export function computeFactionEconomy(
         totalPrivEnergyProd > 0.01 ? (privEnergyProdByCity.get(c.id) ?? 0) / totalPrivEnergyProd : 0;
       const privateEnergyRevenue = Number((energyPayoutActual * energyShare).toFixed(1));
       const privateRuinsRevenue = Number((ruinsPrivateCreditsByCity.get(c.id) ?? 0).toFixed(1));
+      const privateVillageTradeRevenue = Number((villageNetRevByCity.get(c.id) ?? 0).toFixed(1));
 
       const privateRevenue = Number(
         (
           privateRetailRevenue +
           privateStateSalesRevenue +
           privateEnergyRevenue +
-          privateRuinsRevenue
+          privateRuinsRevenue +
+          privateVillageTradeRevenue
         ).toFixed(1)
       );
 
@@ -3638,6 +3804,7 @@ export function computeFactionEconomy(
         privateStateSalesRevenue,
         privateEnergyRevenue,
         privateRuinsRevenue,
+        privateVillageTradeRevenue,
         privateRevenue,
         privateMaterialSpend,
         privateWagesPaid,
@@ -3779,6 +3946,8 @@ export function computeFactionEconomy(
       privateStateSalesRevenue: m.privateStateSalesRevenue,
       privateEnergyRevenue: m.privateEnergyRevenue,
       privateRuinsRevenue: m.privateRuinsRevenue,
+      privateVillageTradeRevenue: m.privateVillageTradeRevenue,
+      villageTradeVolume: Number((villageVolByCity.get(c.id) ?? 0).toFixed(1)),
       privateOutputValue: Number((privateOutputValueByCity.get(c.id) ?? 0).toFixed(1)),
       privateMaterialSpend: m.privateMaterialSpend,
       privateDividends: m.privateDividends,
@@ -3962,6 +4131,11 @@ export function computeFactionEconomy(
     autoB2pTradeCredits: Number(autoB2pTradeCredits.toFixed(1)),
     stateRetailCredits: Number(monetary.totalStateRetailPool.toFixed(1)),
     privateEnergyTariffTotal: Number((monetary.energyPayoutActual - actualGridBillCredits).toFixed(1)),
+    villageTradeVolume: Number(villageTradeVolume.toFixed(1)),
+    villageTradeCredits: Number(villageTradeCredits.toFixed(1)),
+    villageTradeNetCredits: Number(villageTradeNetCredits.toFixed(1)),
+    villageTradeSalesTax: Number(villageTradeSalesTax.toFixed(1)),
+    villageTradeBreakdown,
     energyProduced: Math.round(energyProduced),
     energyRequired: Math.round(energyRequired),
     energyRatio: Number(energyRatio.toFixed(2)),
@@ -4719,6 +4893,7 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     c.privateEco.lastStateSalesRevenue = reg.privateStateSalesRevenue;
     c.privateEco.lastEnergyRevenue = reg.privateEnergyRevenue;
     c.privateEco.lastRuinsRevenue = reg.privateRuinsRevenue;
+    c.privateEco.lastVillageTradeRevenue = reg.privateVillageTradeRevenue;
     c.privateEco.lastMaterialSpend = reg.privateMaterialSpend;
     c.privateEco.publicWorkers = reg.publicWorkers;
     c.privateEco.privateWorkers = reg.privateWorkers;
@@ -4794,10 +4969,10 @@ function runVillageMigration(state: GameState, activeFaction: number): void {
       v.lastMigrationOut = 0;
       v.lastTargetCityName = null;
       if (v.pop < v.maxPop) {
-        v.pop = Math.min(v.maxPop, v.pop + Math.max(2, Math.round(v.pop * 0.004)));
+        v.pop = Math.min(v.maxPop, v.pop + Math.max(10, Math.round(v.pop * 0.004)));
       }
     }
-    if (v.pop <= 150) continue;
+    if (v.pop <= 1000) continue;
 
     const hasRoadNear = getNeighbors(v.x, v.y, state.width, state.height).some(
       ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
@@ -4834,10 +5009,11 @@ function runVillageMigration(state: GameState, activeFaction: number): void {
     }
 
     if (bestCity && bestScore > 0.35) {
-      const rate = Math.min(0.085, 0.015 * bestScore);
+      const rate = Math.min(0.024, 0.005 * bestScore);
       const migrants = Math.min(
-        v.pop - 120,
-        Math.max(10, Math.round(v.pop * rate))
+        350,
+        v.pop - 500,
+        Math.max(15, Math.round(Math.min(v.pop, 15000) * rate))
       );
       if (migrants > 0) {
         v.pop -= migrants;

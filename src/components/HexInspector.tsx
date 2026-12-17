@@ -71,6 +71,7 @@ import {
   getCityPopCap,
   getHexBuildingPreview,
   getPrivateStockpile,
+  getVillageTradePartnerMap,
   getWaterPumpSource,
   isAutoProcureEnabled,
   isBuildingUnlocked,
@@ -323,10 +324,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   );
 
   const villageHasRoadNear = village
-    ? getNeighbors(village.x, village.y, state.width, state.height).some(
+    ? tile.road > 0 ||
+      getNeighbors(village.x, village.y, state.width, state.height).some(
         ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
       )
     : false;
+  const villagePartnerCity = village
+    ? getVillageTradePartnerMap(state).get(village.id) ?? null
+    : null;
 
   return (
     <aside className="w-[352px] lg:w-[376px] shrink-0 bg-[#182028] border-l border-[#2A3441] flex flex-col h-full overflow-y-auto">
@@ -464,6 +469,12 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     {villageHasRoadNear ? 'Есть (+дальность)' : 'Нет (R=9)'}
                   </div>
                 </div>
+              </div>
+              <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2">
+                <span className="text-[#8B98A8]">Автоторговля (частн.):</span>
+                <span className={villagePartnerCity ? 'text-[#22C55E] font-medium' : 'text-[#8B98A8]'}>
+                  {villagePartnerCity ? `с г. ${villagePartnerCity.name}` : 'Вне торгового радиуса'}
+                </span>
               </div>
               <div className="text-[11px] text-[#8B98A8] leading-relaxed">
                 {village.lastMigrationOut > 0 ? (

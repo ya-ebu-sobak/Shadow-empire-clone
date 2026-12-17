@@ -17,7 +17,7 @@ import type {
   UnitType,
 } from './types';
 
-export const STATE_VERSION = 13;
+export const STATE_VERSION = 14;
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 
@@ -467,6 +467,15 @@ export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits
 };
 
 export const ENERGY_TARIFF_PRICE = 3.2;
+
+export const VILLAGE_DEMAND_PER_1K = {
+  food: 1.0,
+  water: 0.5,
+  fuel: 0.35,
+  steel: 0.25,
+} as const;
+
+export const VILLAGE_TRADE_PRICE_MULT = 1.35;
 
 export function getResourceMarketPrice(
   category: 'raw' | 'derived',
