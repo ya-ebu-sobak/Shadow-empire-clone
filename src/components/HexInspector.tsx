@@ -30,7 +30,6 @@ import {
   INCOME_TAX_STEPS,
   MAX_HEX_LEVEL,
   PUBLIC_WAGE_STEPS,
-  RAIDER_FACTION,
   RAW_RESOURCE_META,
   ROAD_META,
   SALES_TAX_STEPS,
@@ -44,7 +43,9 @@ import {
   addResourceCosts,
   getCityBuildingDemolishRefund,
   getCityBuildingRate,
+  getFactionColor,
   getFactionName,
+  isRaiderOwner,
 } from '../game/constants';
 import {
   computeDetection,
@@ -266,20 +267,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const onSea = tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height);
   const waterPumpSrc = getWaterPumpSource(state, tile, riverSet);
   const ruinsRem = ruinsTotal(tile.ruins);
-  const hasHexBuilding =
-    tile.buildings.length > 0 ||
-    tile.buildingProjects.some((p) => p.kind === 'building');
-  const hasPublicRecycler =
-    tile.buildings.some((b) => b.type === 'recycler' && b.ownership === 'public') ||
-    tile.buildingProjects.some(
-      (p) => p.kind === 'building' && p.buildingType === 'recycler' && p.ownership !== 'private'
-    );
+  const hasBuildingType = (bt: HexBuildingType) =>
+    tile.buildings.some((b) => b.type === bt) ||
+    tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt);
 
   const autoRoadPlan =
     canAct &&
     isOwnedByCurrent &&
     !city &&
-    !hasHexBuilding &&
     tile.terrain !== 0 &&
     tile.terrain !== 6
       ? findAutoRoadPlan(state, tile.x, tile.y, state.currentFaction, buildMaterial)
@@ -516,7 +511,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     </span>
                   </div>
                   <div className="text-[11px] text-[#8B98A8]">
-                    Принадлежность: {getFactionName(activeUnit.owner)}
+                    Принадлежность: {getFactionName(activeUnit.owner, state.banditGangs)}
                   </div>
                   <div className="text-[11px] text-[#8B98A8] leading-relaxed">
                     Частичная разведка ({detInfo?.reconScore ?? 0} / маскир. {detInfo?.conceal ?? 1}). Подведите разведчиков или штаб ближе для раскрытия точной численности и модели.
@@ -525,7 +520,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               );
             }
 
-            const isRaider = activeUnit.owner === RAIDER_FACTION;
+            const isRaider = isRaiderOwner(activeUnit.owner);
             const maxAp = getUnitMaxAp(activeUnit, model);
             const stageCost = maxAp / STAGES_AT_FULL_AP;
             const estStages = activeUnit.mv > 0.01 ? Math.ceil(activeUnit.mv / stageCost) : 0;
@@ -610,9 +605,16 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     <div className="text-[10.5px] font-mono-tabular text-[#8B98A8] mt-0.5">
                       Состав: <span className="text-[#E6EDF3] font-semibold">{activeUnit.size}/{model.fullSize}</span> ({stepsNow}/{stepsFull} ш.)
                       {activeUnit.owner !== viewerFaction && (
-                        <span className={isRaider ? ' text-[#F43F5E]' : ' text-[#8B98A8]'}>
+                        <span
+                          style={
+                            isRaider
+                              ? { color: getFactionColor(activeUnit.owner, state.banditGangs) }
+                              : undefined
+                          }
+                          className={isRaider ? '' : 'text-[#8B98A8]'}
+                        >
                           {' · '}
-                          {getFactionName(activeUnit.owner)}
+                          {getFactionName(activeUnit.owner, state.banditGangs)}
                         </span>
                       )}
                     </div>
@@ -727,9 +729,12 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     <div className="flex items-center justify-between">
                       <span className="text-[#8B98A8]">Режим отряда:</span>
                       <span
-                        className={`font-semibold ${
-                          activeUnit.raiderResupplying ? 'text-[#F59E0B]' : 'text-[#F43F5E]'
-                        }`}
+                        className="font-semibold"
+                        style={{
+                          color: activeUnit.raiderResupplying
+                            ? '#F59E0B'
+                            : getFactionColor(activeUnit.owner, state.banditGangs),
+                        }}
                       >
                         {activeUnit.raiderResupplying
                           ? `Стоянка · пополнение (~${raiderTurnsLeft} х.)`
@@ -737,7 +742,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       </span>
                     </div>
                     <div className="text-[10px] text-[#64748B]">
-                      Тратит припасы при перемещении и пополняет их, оставаясь в гексе без движения.
+                      Тяготеет к деревням, соперничает с другими бандами и уходит в новые земли при истощении припасов.
                     </div>
                   </div>
                 ) : (
@@ -1153,7 +1158,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Road Construction Section */}
-          {canAct && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
+          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6EDF3]">
                 <Route className="w-3.5 h-3.5 text-[#E08A3C]" />
@@ -1275,7 +1280,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 </div>
               </div>
 
-              {canAct && isOwnedByCurrent && ruinsRem > 0 && !city && !hasHexBuilding && (() => {
+              {canAct && isOwnedByCurrent && ruinsRem > 0 && !city && !hasBuildingType('recycler') && (() => {
                 const def = HEX_BUILDING_DEFS.recycler;
                 const check = validateBuildOnHex(state, tile, 'recycler', state.currentFaction, undefined, buildMaterial);
                 const preview = getHexBuildingPreview(state, tile, 'recycler', waterFarmBonus);
@@ -1356,7 +1361,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   : 'Водокачка на побережье опресняет морскую воду прямо в общий склад.'}
               </p>
 
-              {canAct && isOwnedByCurrent && waterPumpSrc && !hasHexBuilding && (() => {
+              {canAct && isOwnedByCurrent && waterPumpSrc && !hasBuildingType('water_pump') && (() => {
                 const def = HEX_BUILDING_DEFS.water_pump;
                 const check = validateBuildOnHex(state, tile, 'water_pump', state.currentFaction, undefined, buildMaterial);
                 const preview = getHexBuildingPreview(state, tile, 'water_pump', waterFarmBonus);
@@ -1420,7 +1425,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Glacier Water Pump Option */}
-          {canAct && isOwnedByCurrent && tile.terrain === 7 && !city && !hasHexBuilding && (() => {
+          {canAct && isOwnedByCurrent && tile.terrain === 7 && !city && !hasBuildingType('glacier_water_pump') && (() => {
             const def = HEX_BUILDING_DEFS.glacier_water_pump;
             const preview = getHexBuildingPreview(state, tile, 'glacier_water_pump', waterFarmBonus);
             const check = validateBuildOnHex(state, tile, 'glacier_water_pump', state.currentFaction, undefined, buildMaterial);
@@ -1489,7 +1494,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           })()}
 
           {/* Forest Sawmill Option */}
-          {canAct && isOwnedByCurrent && tile.terrain === 2 && !city && !hasHexBuilding && (() => {
+          {canAct && isOwnedByCurrent && tile.terrain === 2 && !city && !hasBuildingType('sawmill') && (() => {
             const def = HEX_BUILDING_DEFS.sawmill;
             const preview = getHexBuildingPreview(state, tile, 'sawmill', waterFarmBonus);
             const check = validateBuildOnHex(state, tile, 'sawmill', state.currentFaction, undefined, buildMaterial);
@@ -1596,7 +1601,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 </div>
               </div>
 
-              {canAct && isOwnedByCurrent && !city && !hasHexBuilding && (
+              {canAct && isOwnedByCurrent && !city && !hasBuildingType(RAW_RESOURCE_META[tile.deposit.type].extractor) && (
                 (() => {
                   const extType = RAW_RESOURCE_META[tile.deposit.type].extractor;
                   const def = HEX_BUILDING_DEFS[extType];
@@ -2526,31 +2531,21 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         }
 
                         const citySpecialHexBuilds: HexBuildingType[] = [];
-                        if (ruinsRem > 0 && !hasPublicRecycler) citySpecialHexBuilds.push('recycler');
+                        if (ruinsRem > 0 && !hasBuildingType('recycler')) citySpecialHexBuilds.push('recycler');
                         if (tile.deposit) {
                           const depExt = RAW_RESOURCE_META[tile.deposit.type].extractor;
-                          if (!tile.buildings.some((b) => b.type === depExt && b.ownership === 'public') &&
-                              !tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === depExt && p.ownership !== 'private')) {
+                          if (!hasBuildingType(depExt)) {
                             citySpecialHexBuilds.push(depExt);
                           }
                         }
-                        if (waterPumpSrc && tile.deposit?.type !== 'water') {
-                          if (!tile.buildings.some((b) => b.type === 'water_pump' && b.ownership === 'public') &&
-                              !tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === 'water_pump' && p.ownership !== 'private')) {
-                            citySpecialHexBuilds.push('water_pump');
-                          }
+                        if (waterPumpSrc && tile.deposit?.type !== 'water' && !hasBuildingType('water_pump')) {
+                          citySpecialHexBuilds.push('water_pump');
                         }
-                        if (tile.terrain === 7) {
-                          if (!tile.buildings.some((b) => b.type === 'glacier_water_pump' && b.ownership === 'public') &&
-                              !tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === 'glacier_water_pump' && p.ownership !== 'private')) {
-                            citySpecialHexBuilds.push('glacier_water_pump');
-                          }
+                        if (tile.terrain === 7 && !hasBuildingType('glacier_water_pump')) {
+                          citySpecialHexBuilds.push('glacier_water_pump');
                         }
-                        if (tile.terrain === 2) {
-                          if (!tile.buildings.some((b) => b.type === 'sawmill' && b.ownership === 'public') &&
-                              !tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === 'sawmill' && p.ownership !== 'private')) {
-                            citySpecialHexBuilds.push('sawmill');
-                          }
+                        if (tile.terrain === 2 && !hasBuildingType('sawmill')) {
+                          citySpecialHexBuilds.push('sawmill');
                         }
                         const cityEconHexList: HexBuildingType[] = [
                           ...citySpecialHexBuilds,
@@ -2830,8 +2825,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
             );
           })()}
 
-          {/* Open-Map Construction (only when hex has no building) */}
-          {canAct && isOwnedByCurrent && !city && !hasHexBuilding && tile.terrain !== 0 && tile.terrain !== 6 && (
+          {/* Open-Map Construction */}
+          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
             <div className="p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#E6EDF3]">
@@ -2962,7 +2957,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
           {canAct && !isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
             <div className="p-4 text-xs text-[#8B98A8]">
-              Чтобы строить здания на этом гексе, включите его в границы фракции: подведите юнит или проложите дорогу от соседней клетки.
+              Чтобы строить здания и дороги на этом гексе, включите его в границы фракции: подведите сюда отряд.
             </div>
           )}
         </>

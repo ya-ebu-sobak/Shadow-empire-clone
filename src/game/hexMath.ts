@@ -185,8 +185,8 @@ export function findRoadPath(
   const startTile = tiles[from[1] * width + from[0]];
   const endTile = tiles[to[1] * width + to[0]];
   if (!startTile || !endTile) return null;
+  if (startTile.owner !== faction || endTile.owner !== faction) return null;
   if (endTile.terrain === 0 || endTile.terrain === 6) return null;
-  if (endTile.owner !== -1 && endTile.owner !== faction) return null;
 
   const startKey = hexKey(from[0], from[1]);
   const endKey = hexKey(to[0], to[1]);
@@ -206,10 +206,10 @@ export function findRoadPath(
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
       if (nt.terrain === 0 || nt.terrain === 6) continue;
-      if (nt.owner !== -1 && nt.owner !== faction) continue;
+      if (nt.owner !== faction) continue;
 
-      // Prefer already upgraded tiles and friendly territory
-      const stepCost = nt.road >= tier ? 0.25 : nt.owner === faction ? 1 : 1.35;
+      // Prefer already upgraded tiles
+      const stepCost = nt.road >= tier ? 0.25 : 1;
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
       if (nextCost < (distMap.get(nk) ?? Infinity)) {

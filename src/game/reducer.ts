@@ -9,7 +9,6 @@ import {
   MAX_HEX_LEVEL,
   MORALE_CFG,
   PRIVATE_POOL_BUILD_COST,
-  RAIDER_FACTION,
   RAW_RESOURCE_META,
   READINESS_CFG,
   ROAD_META,
@@ -78,6 +77,7 @@ import {
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
 import {
+  ensureLootRegionsAndGangs,
   maybeSpawnWildRaider,
   runRaidersTurn,
   spawnInitialRaiders,
@@ -358,6 +358,7 @@ export function startGameState(state: GameState): GameState {
     winner: null,
   };
   reclaimTerritory(next);
+  ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
   syncHqInvariants(next);
   return next;
@@ -381,33 +382,16 @@ export function validateBuildOnHex(
     return { ok: false, reason: 'Непроходимый ландшафт' };
   }
   const hasCity = state.cities.some((c) => c.x === tile.x && c.y === tile.y);
-  if (hasCity) {
-    if (buildingType === 'outpost') {
-      return { ok: false, reason: 'Форпост строится только вне города' };
-    }
-    const isFeatureUnique =
-      buildingType === 'recycler' ||
-      buildingType === 'sawmill' ||
-      buildingType === 'water_pump' ||
-      buildingType === 'glacier_water_pump' ||
-      Boolean(HEX_BUILDING_DEFS[buildingType].depositRequired);
-    if (
-      isFeatureUnique &&
-      (tile.buildings.some((b) => b.type === buildingType && b.ownership === 'public') ||
-        tile.buildingProjects.some(
-          (p) =>
-            p.kind === 'building' &&
-            p.buildingType === buildingType &&
-            p.ownership !== 'private'
-        ))
-    ) {
-      return { ok: false, reason: 'Такая постройка в городе уже есть или строится' };
-    }
-  } else if (
-    tile.buildings.length > 0 ||
-    tile.buildingProjects.some((p) => p.kind === 'building')
-  ) {
-    return { ok: false, reason: 'На гексе уже есть постройка' };
+  if (hasCity && buildingType === 'outpost') {
+    return { ok: false, reason: 'Форпост строится только вне города' };
+  }
+  const hasSameType =
+    tile.buildings.some((b) => b.type === buildingType) ||
+    tile.buildingProjects.some(
+      (p) => p.kind === 'building' && p.buildingType === buildingType
+    );
+  if (hasSameType) {
+    return { ok: false, reason: 'Здание этого типа на гексе уже есть или строится' };
   }
 
   const def = HEX_BUILDING_DEFS[buildingType];
@@ -476,9 +460,10 @@ export function validateBuildRoad(
   if (tile.roadProject && (tile.roadProject.targetRoad ?? 0) >= tier) {
     return { ok: false, reason: 'Дорога уже строится' };
   }
-  if (!allowEngineerFrontier && !canClaimOrControl(tile, faction, state)) {
-    return { ok: false, reason: 'Клетка вне зоны контроля или не граничит с ней' };
+  if (tile.owner !== faction) {
+    return { ok: false, reason: 'Дороги можно строить только на своей территории' };
   }
+  void allowEngineerFrontier;
   const resolved = resolveRoadMaterial(
     state.stockpiles[faction],
     tier,
@@ -1292,16 +1277,16 @@ function runBasicAI(state: GameState, faction: number): void {
               : 'uranium_mine';
 
   const depositTile = state.tiles.find((t) => {
-    if (
-      t.owner !== faction ||
-      t.buildings.length > 0 ||
-      t.buildingProjects.length > 0 ||
-      !t.deposit ||
-      t.deposit.reserves <= 0
-    ) {
+    if (t.owner !== faction || !t.deposit || t.deposit.reserves <= 0) {
       return false;
     }
     const bt = depositBuildingType(t);
+    if (
+      t.buildings.some((b) => b.type === bt) ||
+      t.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt)
+    ) {
+      return false;
+    }
     const plan = findAutoRoadPlan(state, t.x, t.y, faction, 'steel');
     return canAffordCost(sp, addResourceCosts(HEX_BUILDING_DEFS[bt].cost, plan.cost));
   });
@@ -1320,18 +1305,18 @@ function runBasicAI(state: GameState, faction: number): void {
       ownership: 'public',
     });
     for (const rt of plan.neededTiles) {
+      if (rt.owner !== faction) continue;
       rt.road = Math.max(1, rt.road) as RoadTier;
       rt.roadProject = null;
-      if (rt.owner === -1) rt.owner = faction;
     }
     reclaimTerritory(state);
   } else {
     const forestTile = state.tiles.find((t) => {
       if (
         t.owner !== faction ||
-        t.buildings.length > 0 ||
-        t.buildingProjects.length > 0 ||
-        t.terrain !== 2
+        t.terrain !== 2 ||
+        t.buildings.some((b) => b.type === 'sawmill') ||
+        t.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === 'sawmill')
       ) {
         return false;
       }
@@ -1351,9 +1336,9 @@ function runBasicAI(state: GameState, faction: number): void {
         ownership: 'public',
       });
       for (const rt of plan.neededTiles) {
+        if (rt.owner !== faction) continue;
         rt.road = Math.max(1, rt.road) as RoadTier;
         rt.roadProject = null;
-        if (rt.owner === -1) rt.owner = faction;
       }
       reclaimTerritory(state);
     }
@@ -1556,16 +1541,6 @@ export function gameReducer(
       if (!proc) return state;
 
       const roadPlan = resolved.roadPlan;
-      if (roadPlan.neededTiles.length > 0) {
-        let claimedNeutral = false;
-        for (const rt of roadPlan.neededTiles) {
-          if (rt.owner === -1) {
-            rt.owner = faction;
-            claimedNeutral = true;
-          }
-        }
-        if (claimedNeutral) reclaimTerritory(next);
-      }
 
       const buildingCredits = resolved.buildingCost.derived?.credits ?? 0;
       const bRegionId = payBuilderWages(
@@ -2013,10 +1988,6 @@ export function gameReducer(
         tile.regionCityId ?? undefined
       );
       if (!proc) return state;
-      if (tile.owner === -1) {
-        tile.owner = faction;
-      }
-      reclaimTerritory(next);
       const roadCredits = resolved.cost.derived?.credits ?? 0;
       const rRegionId = payBuilderWages(
         next,
@@ -2058,9 +2029,8 @@ export function gameReducer(
         if (tile.road >= action.tier) continue;
         if (tile.roadProject && (tile.roadProject.targetRoad ?? 0) >= action.tier) continue;
         if (TERRAIN_MOVE_COST[tile.terrain] > 9) break;
-        if (tile.owner !== -1 && tile.owner !== faction) break;
-        const isFirstOrReachable = queuedCount > 0 || canClaimOrControl(tile, faction, next);
-        if (!isFirstOrReachable) break;
+        if (tile.owner !== faction) break;
+        if (!canClaimOrControl(tile, faction, next)) break;
         const resolved = resolveRoadMaterial(
           next.stockpiles[faction],
           action.tier,
@@ -2102,12 +2072,10 @@ export function gameReducer(
           materialsDelivered: 0,
           cost: resolved.cost,
         };
-        if (tile.owner === -1) tile.owner = faction;
         queuedTiles.push(tile);
         queuedCount++;
       }
       if (queuedCount === 0) return state;
-      reclaimTerritory(next);
       for (const qt of queuedTiles) {
         const credits = qt.roadProject?.cost.derived?.credits ?? 0;
         const rRegionId = payBuilderWages(

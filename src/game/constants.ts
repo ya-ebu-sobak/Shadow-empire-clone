@@ -1,4 +1,5 @@
 import type {
+  BanditGang,
   BuildMaterial,
   City,
   CityBuildingType,
@@ -16,7 +17,7 @@ import type {
   UnitType,
 } from './types';
 
-export const STATE_VERSION = 12;
+export const STATE_VERSION = 13;
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 
@@ -205,16 +206,51 @@ export const RAIDER_COLOR = '#F43F5E';
 export const RAIDER_FILL_COLOR = '#3B0A18';
 export const RAIDER_FACTION_NAME = 'Бандиты и мародёры';
 
+export const BANDIT_GANG_PRESETS: readonly {
+  name: string;
+  color: string;
+  fillColor: string;
+}[] = [
+  { name: 'Шайка «Ржавые Когти»', color: '#F43F5E', fillColor: '#3B0A18' },
+  { name: 'Банда «Пепельные Псы»', color: '#F97316', fillColor: '#431407' },
+  { name: 'Вольница «Чёрные Шакалы»', color: '#A855F7', fillColor: '#2E1065' },
+  { name: 'Мародёры «Степные Коршуны»', color: '#14B8A6', fillColor: '#042F2E' },
+  { name: 'Братство «Железные Крысы»', color: '#EC4899', fillColor: '#500724' },
+  { name: 'Отряд «Красный Клык»', color: '#FB7185', fillColor: '#4C0519' },
+];
+
+export function isRaiderOwner(owner: number): boolean {
+  return owner < 0;
+}
+
 export const FACTION_COLORS = ['#E05A47', '#3B82F6', '#22C55E', '#EAB308'];
 export const FACTION_NAMES = ['Красный Синдикат', 'Синий Альянс', 'Изумрудный Союз', 'Золотой Протекторат'];
 
-export function getFactionColor(owner: number): string {
-  if (owner === RAIDER_FACTION) return RAIDER_COLOR;
+export function getFactionColor(owner: number, gangs?: BanditGang[]): string {
+  if (isRaiderOwner(owner)) {
+    const gang = gangs?.find((g) => g.id === owner);
+    if (gang) return gang.color;
+    const preset = BANDIT_GANG_PRESETS[(Math.abs(owner) - 1) % BANDIT_GANG_PRESETS.length];
+    return preset?.color ?? RAIDER_COLOR;
+  }
   return FACTION_COLORS[owner] ?? '#94A3B8';
 }
 
-export function getFactionName(owner: number): string {
-  if (owner === RAIDER_FACTION) return RAIDER_FACTION_NAME;
+export function getRaiderFillColor(owner: number, gangs?: BanditGang[]): string {
+  const gang = gangs?.find((g) => g.id === owner);
+  if (gang) return gang.fillColor;
+  const preset = BANDIT_GANG_PRESETS[(Math.abs(owner) - 1) % BANDIT_GANG_PRESETS.length];
+  return preset?.fillColor ?? RAIDER_FILL_COLOR;
+}
+
+export function getFactionName(owner: number, gangs?: BanditGang[]): string {
+  if (isRaiderOwner(owner)) {
+    const gang = gangs?.find((g) => g.id === owner);
+    if (gang) return gang.name;
+    if (owner === RAIDER_FACTION && !gangs?.length) return RAIDER_FACTION_NAME;
+    const preset = BANDIT_GANG_PRESETS[(Math.abs(owner) - 1) % BANDIT_GANG_PRESETS.length];
+    return preset?.name ?? RAIDER_FACTION_NAME;
+  }
   return FACTION_NAMES[owner] ?? '?';
 }
 

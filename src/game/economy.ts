@@ -4290,13 +4290,13 @@ function runPrivateInvestmentAI(
       }
     }
 
-    // 2. Private Recycler on city hex itself if it has unexploited ruins (can coexist with public recycler)
+    // 2. Private Recycler on city hex itself if it has unexploited ruins (one recycler per hex)
     const cityTile = state.tiles[c.y * state.width + c.x];
     if (
       cityTile &&
-      !cityTile.buildings.some((b) => b.type === 'recycler' && b.ownership === 'private') &&
+      !cityTile.buildings.some((b) => b.type === 'recycler') &&
       !cityTile.buildingProjects.some(
-        (p) => p.buildingType === 'recycler' && p.ownership === 'private'
+        (p) => p.kind === 'building' && p.buildingType === 'recycler'
       ) &&
       ruinsTotal(cityTile.ruins) > 0
     ) {
@@ -4339,7 +4339,7 @@ function runPrivateInvestmentAI(
         ? roadNodes.reduce((best, s) => Math.min(best, hexDistance(s.x, s.y, t.x, t.y, state.width)), Infinity)
         : 0;
 
-    // Ruins tiles can host a private recycler even if a public recycler is already operating there
+    // Ruins tiles can host a private recycler if no recycler is already operating or under construction there
     const ruinRegionTiles = state.tiles
       .filter(
         (t) =>
@@ -4349,11 +4349,9 @@ function runPrivateInvestmentAI(
           ruinsTotal(t.ruins) > 0 &&
           !state.cities.some((ct) => ct.x === t.x && ct.y === t.y) &&
           !villageSet.has(hexKey(t.x, t.y)) &&
-          t.buildings.every((b) => b.type === 'recycler') &&
-          t.buildingProjects.every((p) => p.buildingType === 'recycler') &&
-          !t.buildings.some((b) => b.type === 'recycler' && b.ownership === 'private') &&
+          !t.buildings.some((b) => b.type === 'recycler') &&
           !t.buildingProjects.some(
-            (p) => p.buildingType === 'recycler' && p.ownership === 'private'
+            (p) => p.kind === 'building' && p.buildingType === 'recycler'
           )
       )
       .sort((a, b) => distToRoad(a) - distToRoad(b));
@@ -4952,9 +4950,6 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
       proj.targetRoad
     ) {
       t.road = proj.targetRoad;
-      if (t.owner === -1) {
-        t.owner = faction;
-      }
       t.roadProject = null;
       roadCompletedAny = true;
       state.log.push(`Достроена дорога (${t.x}, ${t.y})`);

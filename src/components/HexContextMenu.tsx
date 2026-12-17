@@ -148,14 +148,9 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   const waterSrc = getWaterPumpSource(state, tile, riverSet);
   const ruinsRem = ruinsTotal(tile.ruins);
 
-  const hasHexBuilding =
-    tile.buildings.length > 0 ||
-    tile.buildingProjects.some((p) => p.kind === 'building');
-  const hasPublicRecycler =
-    tile.buildings.some((b) => b.type === 'recycler' && b.ownership === 'public') ||
-    tile.buildingProjects.some(
-      (p) => p.kind === 'building' && p.buildingType === 'recycler' && p.ownership !== 'private'
-    );
+  const hasBuildingType = (bt: HexBuildingType) =>
+    tile.buildings.some((b) => b.type === bt) ||
+    tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt);
 
   const depositExtractor = tile.deposit
     ? RAW_RESOURCE_META[tile.deposit.type].extractor
@@ -164,21 +159,24 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     tile.terrain === 2 ? 'sawmill' : null;
 
   const specialBuilds: HexBuildingType[] = [];
-  if (!hasCity && !hasHexBuilding) {
-    if (ruinsRem > 0) specialBuilds.push('recycler');
-    if (depositExtractor) specialBuilds.push(depositExtractor);
-    if (waterSrc && tile.deposit?.type !== 'water') specialBuilds.push('water_pump');
-    if (tile.terrain === 7) specialBuilds.push('glacier_water_pump');
-    if (forestSawmill) specialBuilds.push(forestSawmill);
+  if (!hasCity) {
+    if (ruinsRem > 0 && !hasBuildingType('recycler')) specialBuilds.push('recycler');
+    if (depositExtractor && !hasBuildingType(depositExtractor)) specialBuilds.push(depositExtractor);
+    if (waterSrc && tile.deposit?.type !== 'water' && !hasBuildingType('water_pump')) {
+      specialBuilds.push('water_pump');
+    }
+    if (tile.terrain === 7 && !hasBuildingType('glacier_water_pump')) {
+      specialBuilds.push('glacier_water_pump');
+    }
+    if (forestSawmill && !hasBuildingType(forestSawmill)) specialBuilds.push(forestSawmill);
   }
 
   const autoRoadPlan =
-    isOwned && !hasCity && !hasHexBuilding && tile.terrain !== 0 && tile.terrain !== 6
+    isOwned && !hasCity && tile.terrain !== 0 && tile.terrain !== 6
       ? findAutoRoadPlan(state, tile.x, tile.y, faction, buildMaterial)
       : { pathTiles: [], neededTiles: [], cost: {} };
 
-  const showMaterialToggle =
-    isOwned || Boolean(city && city.owner === faction) || (!city && tile.terrain !== 0 && tile.terrain !== 6);
+  const showMaterialToggle = isOwned || Boolean(city && city.owner === faction);
 
   return (
     <div
@@ -384,8 +382,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           </div>
         )}
 
-        {/* Roads -> starts continuous drag mode */}
-        {(!city || city.owner === faction) && (
+        {/* Roads -> starts continuous drag mode (owned territory only) */}
+        {(isOwned || Boolean(city && city.owner === faction)) && (
           <div className={`space-y-1 ${isOwned && tile.buildings.length > 0 ? 'pt-1 border-t border-[#2A3441]' : ''}`}>
             <div className="px-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#E08A3C]">
               <Route className="w-3 h-3" />
@@ -601,54 +599,17 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               }
 
               const citySpecialHexBuilds: HexBuildingType[] = [];
-              if (ruinsRem > 0 && !hasPublicRecycler) citySpecialHexBuilds.push('recycler');
-              if (
-                depositExtractor &&
-                !tile.buildings.some((b) => b.type === depositExtractor && b.ownership === 'public') &&
-                !tile.buildingProjects.some(
-                  (p) =>
-                    p.kind === 'building' &&
-                    p.buildingType === depositExtractor &&
-                    p.ownership !== 'private'
-                )
-              ) {
+              if (ruinsRem > 0 && !hasBuildingType('recycler')) citySpecialHexBuilds.push('recycler');
+              if (depositExtractor && !hasBuildingType(depositExtractor)) {
                 citySpecialHexBuilds.push(depositExtractor);
               }
-              if (
-                waterSrc &&
-                tile.deposit?.type !== 'water' &&
-                !tile.buildings.some((b) => b.type === 'water_pump' && b.ownership === 'public') &&
-                !tile.buildingProjects.some(
-                  (p) =>
-                    p.kind === 'building' &&
-                    p.buildingType === 'water_pump' &&
-                    p.ownership !== 'private'
-                )
-              ) {
+              if (waterSrc && tile.deposit?.type !== 'water' && !hasBuildingType('water_pump')) {
                 citySpecialHexBuilds.push('water_pump');
               }
-              if (
-                tile.terrain === 7 &&
-                !tile.buildings.some((b) => b.type === 'glacier_water_pump' && b.ownership === 'public') &&
-                !tile.buildingProjects.some(
-                  (p) =>
-                    p.kind === 'building' &&
-                    p.buildingType === 'glacier_water_pump' &&
-                    p.ownership !== 'private'
-                )
-              ) {
+              if (tile.terrain === 7 && !hasBuildingType('glacier_water_pump')) {
                 citySpecialHexBuilds.push('glacier_water_pump');
               }
-              if (
-                forestSawmill &&
-                !tile.buildings.some((b) => b.type === 'sawmill' && b.ownership === 'public') &&
-                !tile.buildingProjects.some(
-                  (p) =>
-                    p.kind === 'building' &&
-                    p.buildingType === 'sawmill' &&
-                    p.ownership !== 'private'
-                )
-              ) {
+              if (forestSawmill && !hasBuildingType('sawmill')) {
                 citySpecialHexBuilds.push('sawmill');
               }
               const cityEconHexList: HexBuildingType[] = [
@@ -771,8 +732,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           </div>
         )}
 
-        {/* Resource Extractor / Sawmill / Ruins Recycler / River & Sea Water Pump (only when hex has no building) */}
-        {isOwned && !hasHexBuilding && specialBuilds.length > 0 && (
+        {/* Resource Extractor / Sawmill / Ruins Recycler / River & Sea Water Pump */}
+        {isOwned && specialBuilds.length > 0 && (
           <div className="space-y-1 pt-1 border-t border-[#2A3441]">
             <div className="px-1 text-[11px] font-semibold text-[#8B98A8]">
               {hasCity ? 'Разбор городских руин' : 'Добыча ресурсов и разбор руин'}
@@ -833,8 +794,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           </div>
         )}
 
-        {/* General Controlled Territory Buildings (only when hex has no building) */}
-        {!hasCity && !hasHexBuilding && (
+        {/* General Controlled Territory Buildings */}
+        {!hasCity && (
           isOwned ? (
             <div className="space-y-1 pt-1 border-t border-[#2A3441]">
               <div className="px-1 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#8B98A8]">
@@ -959,7 +920,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             </div>
           ) : (
             <div className="px-1 pt-1 border-t border-[#2A3441] text-[11px] text-[#8B98A8]">
-              Здания можно строить только на своей территории. Дорогу можно протянуть с соседней своей клетки.
+              Здания и дороги можно строить только на своей территории.
             </div>
           )
         )}

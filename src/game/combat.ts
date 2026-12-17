@@ -4,7 +4,6 @@ import {
   CHASSIS_ENTRENCH_MULT,
   CREW_SURVIVAL_RANGE,
   MORALE_CFG,
-  RAIDER_FACTION,
   READINESS_CFG,
   RECON_RADIUS,
   REPAIR_RANGE,
@@ -17,6 +16,7 @@ import {
   TERRAIN_MOVE_COST,
   WOUNDED_RANGE,
   getHexBuildingRate,
+  isRaiderOwner,
 } from './constants';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
 import { createRng, getNeighbors, hexDistance, hexKey, tileHasRiver } from './hexMath';
@@ -293,11 +293,11 @@ export function resolveCombat(
   const atkKey = hexKey(atk.x, atk.y);
   const defKey = hexKey(def.x, def.y);
   const atkInSupply =
-    atk.owner === RAIDER_FACTION
+    isRaiderOwner(atk.owner)
       ? atk.food > 0.01 && (atkModel.fuelPerMove <= 0 || atk.fuel > 0.01)
       : (opts.atkSupply.hexes[atkKey]?.inSupply ?? false);
   const defInSupply =
-    def.owner === RAIDER_FACTION
+    isRaiderOwner(def.owner)
       ? def.food > 0.01 && (defModel.fuelPerMove <= 0 || def.fuel > 0.01)
       : (opts.defSupply.hexes[defKey]?.inSupply ?? false);
 
@@ -600,7 +600,7 @@ export function resolveCombat(
 
     // 1. Check defender first
     const defRoutLimit =
-      def.owner === RAIDER_FACTION
+      isRaiderOwner(def.owner)
         ? Math.min(0.3 * defModel.fullSize, 0.5 * defenderSrc.size)
         : 0.3 * defModel.fullSize;
     const defDestroyed =
@@ -619,7 +619,7 @@ export function resolveCombat(
 
     // 2. Check attacker
     const atkRoutLimit =
-      atk.owner === RAIDER_FACTION
+      isRaiderOwner(atk.owner)
         ? Math.min(0.3 * atkModel.fullSize, 0.5 * attackerSrc.size)
         : 0.3 * atkModel.fullSize;
     const atkDestroyed =
@@ -1055,7 +1055,7 @@ export function computeCombatPreview(
     warnings.push('Форпост (+25% защиты)');
   }
   const defInSupply =
-    def.owner === RAIDER_FACTION
+    isRaiderOwner(def.owner)
       ? def.food > 0.01 && (simDefModel.fuelPerMove <= 0 || def.fuel > 0.01)
       : (defSupply.hexes[hexKey(def.x, def.y)]?.inSupply ?? false);
   if (detInfo.level === 2 && isUnitExposed(state, def, defInSupply)) {

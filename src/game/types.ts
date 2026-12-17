@@ -142,6 +142,7 @@ export interface HexTile {
   roadProject: HexConstructionProject | null;
   breachTurn?: number;
   battleReconUntilTurn?: number;
+  lootRegionId?: number;
 }
 
 export interface RegionPolicy {
@@ -303,6 +304,7 @@ export interface Unit {
   movedThisTurn?: boolean;
   disembarkedThisTurn?: boolean;
   raiderResupplying?: boolean;
+  raiderGoalRegionId?: number | null;
   patrolTarget?: [number, number] | null;
   /** Last walked hex path (including start and destination) for canvas move animation. */
   lastMovePath?: [number, number][] | null;
@@ -573,6 +575,24 @@ export interface PlayerSlot {
 
 export type GamePhase = 'setup' | 'play';
 
+export interface BanditGang {
+  id: number; // Negative faction ID (-1, -2, -3, ...)
+  name: string;
+  color: string;
+  fillColor: string;
+}
+
+export interface LootRegion {
+  id: number;
+  centerX: number;
+  centerY: number;
+  tileCount: number;
+  loot: number;
+  maxLoot: number;
+  regenPerTurn: number;
+  hasVillage: boolean;
+}
+
 export interface GameState {
   version: number;
   phase: GamePhase;
@@ -603,6 +623,8 @@ export interface GameState {
   autoTradeRules?: Partial<Record<TradableResourceKey, AutoTradeRule>>[];
   research?: string[][]; // [faction] -> id изученных технологий (на будущее)
   lastRaiderSpawnTurn?: number;
+  banditGangs?: BanditGang[];
+  lootRegions?: LootRegion[];
   log: string[];
   winner: number | null;
 }

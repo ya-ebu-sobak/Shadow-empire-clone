@@ -4,12 +4,12 @@ import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HQ_MAX_ATTACHED,
-  RAIDER_FACTION,
-  RAIDER_FILL_COLOR,
   RAW_RESOURCE_META,
   TERRAIN_COLORS,
   UNIT_DEFS,
   getFactionColor,
+  getRaiderFillColor,
+  isRaiderOwner,
 } from '../game/constants';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
@@ -1433,7 +1433,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.fill();
 
           ctx.lineWidth = isTarget ? 2.5 : 2;
-          ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner);
+          ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner, state.banditGangs);
           ctx.stroke();
 
           ctx.fillStyle = '#CBD5E1';
@@ -1452,7 +1452,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         continue;
       }
 
-      const isRaider = u.owner === RAIDER_FACTION;
+      const isRaider = isRaiderOwner(u.owner);
       const ratio = Math.max(0, Math.min(1, u.size / Math.max(1, model.fullSize)));
       const inSupply = isRaider
         ? u.food > 0.01 && (model.fuelPerMove <= 0 || u.fuel > 0.01)
@@ -1480,7 +1480,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.stroke();
         }
 
-        ctx.fillStyle = isRaider ? RAIDER_FILL_COLOR : getFactionColor(u.owner);
+        ctx.fillStyle = isRaider
+          ? getRaiderFillColor(u.owner, state.banditGangs)
+          : getFactionColor(u.owner, state.banditGangs);
         ctx.beginPath();
         ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
         ctx.fill();
@@ -1491,7 +1493,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           : isTarget
             ? '#EF4444'
             : isRaider
-              ? getFactionColor(u.owner)
+              ? getFactionColor(u.owner, state.banditGangs)
               : '#0F1419';
         ctx.stroke();
 

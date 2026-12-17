@@ -1,4 +1,4 @@
-import { RAIDER_FACTION, TERRAIN_MOVE_COST } from './constants';
+import { TERRAIN_MOVE_COST, isRaiderOwner } from './constants';
 import { computeDetection, type DetectionInfo } from './combat';
 import { getUnitModel } from './design';
 import { getNeighbors, hexKey } from './hexMath';
@@ -53,7 +53,7 @@ function buildOccupancy(
     }
   }
   const raiderCityBlocks =
-    unit.owner === RAIDER_FACTION
+    isRaiderOwner(unit.owner)
       ? new Set(state.cities.map((c) => hexKey(c.x, c.y)))
       : null;
   return { friendly, enemy, detectedEnemy, raiderCityBlocks };
@@ -65,7 +65,6 @@ export function computeUnitReach(
   detectionMap?: Map<number, DetectionInfo>
 ): Map<string, number> {
   if (unit.carriedBy !== null) return new Map();
-  if (unit.owner === RAIDER_FACTION && unit.raiderResupplying) return new Map();
   const model = getUnitModel(state, unit);
   if (model.fuelPerMove > 0 && unit.fuel <= 0.01) return new Map();
   if (unit.mv <= 0) return new Map();

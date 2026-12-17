@@ -1,11 +1,12 @@
 import React from 'react';
 import { Award, ShieldAlert, Swords, X } from 'lucide-react';
 import { getFactionName } from '../game/constants';
-import type { BattleReport } from '../game/types';
+import type { BanditGang, BattleReport } from '../game/types';
 
 interface BattleReportModalProps {
   open: boolean;
   report: BattleReport | null;
+  banditGangs?: BanditGang[];
   onClose: () => void;
 }
 
@@ -20,6 +21,7 @@ const OUTCOME_TEXT: Record<BattleReport['outcome'], string> = {
 export const BattleReportModal: React.FC<BattleReportModalProps> = ({
   open,
   report,
+  banditGangs,
   onClose,
 }) => {
   if (!open || !report) return null;
@@ -55,7 +57,7 @@ export const BattleReportModal: React.FC<BattleReportModalProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
             <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 space-y-1">
               <div className="text-[10.5px] text-[#8B98A8]">
-                Атакующий ({getFactionName(report.attackerOwner)})
+                Атакующий ({getFactionName(report.attackerOwner, banditGangs)})
               </div>
               <div className="font-semibold text-[#E6EDF3]">{report.attackerName}</div>
               <div className="font-mono-tabular">
@@ -101,7 +103,7 @@ export const BattleReportModal: React.FC<BattleReportModalProps> = ({
 
             <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 space-y-1">
               <div className="text-[10.5px] text-[#8B98A8]">
-                Защитник ({getFactionName(report.defenderOwner)})
+                Защитник ({getFactionName(report.defenderOwner, banditGangs)})
               </div>
               <div className="font-semibold text-[#E6EDF3]">{report.defenderName}</div>
               <div className="font-mono-tabular">

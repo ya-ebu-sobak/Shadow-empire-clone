@@ -33,7 +33,7 @@ import {
 import { findRoadPath, hexKey } from './game/hexMath';
 import { computeFactionLogistics, reclaimTerritory } from './game/logistics';
 import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
-import { ensureRaiderModels } from './game/raiders';
+import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
   computeUnitTargets,
@@ -203,6 +203,7 @@ function normalizeGameState(parsed: GameState): GameState {
     autoTradeRules,
   };
   ensureRaiderModels(normalized);
+  ensureLootRegionsAndGangs(normalized);
   syncHqInvariants(normalized);
   reclaimTerritory(normalized);
   return normalized;
@@ -1108,6 +1109,7 @@ export default function App() {
           <BattleReportModal
             open={battleReportOpen}
             report={state.lastBattleReport ?? null}
+            banditGangs={state.banditGangs}
             onClose={() => setBattleReportOpen(false)}
           />
         </>

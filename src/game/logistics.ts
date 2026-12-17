@@ -1,12 +1,12 @@
 import {
   HEX_BUILDING_DEFS,
-  RAIDER_FACTION,
   ROAD_META,
   TERRAIN_MOVE_COST,
   getCityBuildingRate,
   getHexBuildingRate,
   getHexLevelOutputMult,
   getRoadBuildSpec,
+  isRaiderOwner,
   multiplyResourceCost,
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
@@ -366,15 +366,9 @@ export function computeFactionLogistics(
 export function canClaimOrControl(
   tile: HexTile,
   faction: number,
-  state: GameState
+  _state: GameState
 ): boolean {
-  if (tile.owner === faction) return true;
-  if (tile.owner !== -1) return false;
-  // Can build road onto neutral passable hex if adjacent to friendly territory
-  const hasAdjacentOwned = getNeighbors(tile.x, tile.y, state.width, state.height).some(
-    ([nx, ny]) => state.tiles[ny * state.width + nx].owner === faction
-  );
-  return hasAdjacentOwned;
+  return tile.owner === faction;
 }
 
 export function assignRegions(state: GameState): void {
@@ -504,7 +498,7 @@ export function reclaimTerritory(state: GameState): void {
 
   // Bandits capture the territory around themselves and turn it neutral.
   const raiderUnits = units.filter(
-    (u) => u.owner === RAIDER_FACTION && u.carriedBy === null
+    (u) => isRaiderOwner(u.owner) && u.carriedBy === null
   );
   if (raiderUnits.length > 0) {
     const neutralized = new Set<string>();
@@ -583,7 +577,7 @@ export function findAutoRoadPlan(
   if (!target || TERRAIN_MOVE_COST[target.terrain] > 9) {
     return { pathTiles: [], neededTiles: [], cost: {} };
   }
-  if (target.owner !== -1 && target.owner !== faction) {
+  if (target.owner !== faction) {
     return { pathTiles: [], neededTiles: [], cost: {} };
   }
 
@@ -672,19 +666,15 @@ export function findAutoRoadPlan(
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
       if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
-      if (nt.owner !== -1 && nt.owner !== faction) continue;
+      if (nt.owner !== faction) continue;
 
       const hasRoadOrProj =
         nt.road >= 1 || Boolean(nt.roadProject && (nt.roadProject.targetRoad ?? 0) >= 1);
       const stepCost = hasRoadOrProj
         ? 0.05
-        : nt.owner === faction
-          ? nt.terrain === 4
-            ? 1.4
-            : 1.0
-          : nt.terrain === 4
-            ? 2.8
-            : 2.2;
+        : nt.terrain === 4
+          ? 1.4
+          : 1.0;
 
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
