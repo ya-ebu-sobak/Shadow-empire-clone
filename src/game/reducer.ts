@@ -1374,6 +1374,7 @@ function runBasicAI(state: GameState, faction: number): void {
           turnsLeft: getTrainingTurns(infModel),
           cost: stepCost,
           popReserved: infModel.step,
+          cityId: ownedCities[0].id,
         });
       }
     }
@@ -2370,6 +2371,7 @@ export function gameReducer(
         turnsLeft,
         cost,
         popReserved: addPop,
+        cityId: hostCity?.id,
       });
       next.log.push(
         `Обучение резерва: ${model.name} (+${amount}, ${turnsLeft} ход., −${addPop} чел.)`
@@ -2392,19 +2394,29 @@ export function gameReducer(
         raw: halfCost.raw,
         derived: halfCost.derived ? { ...halfCost.derived, credits: undefined } : undefined,
       });
+      const wageCity = order.cityId
+        ? next.cities.find((c) => c.id === order.cityId && c.owner === faction)
+        : undefined;
+      const creditRefundTarget = halfCost.derived?.credits ?? 0;
+      if (creditRefundTarget > 0) {
+        if (wageCity) {
+          const reclaimable = Math.min(wageCity.privateEco.citizenCredits, creditRefundTarget);
+          wageCity.privateEco.citizenCredits = Number(
+            (wageCity.privateEco.citizenCredits - reclaimable).toFixed(1)
+          );
+          next.stockpiles[faction].derived.credits = Number(
+            (next.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
+          );
+        } else if (!order.cityId) {
+          // Legacy orders predate wage transfers; their credit cost was never paid to citizens.
+          next.stockpiles[faction].derived.credits = Number(
+            (next.stockpiles[faction].derived.credits + creditRefundTarget).toFixed(1)
+          );
+        }
+      }
       const targetCity =
         next.cities.find((c) => c.owner === faction && c.isCapital) ??
         next.cities.find((c) => c.owner === faction);
-      const creditRefundTarget = halfCost.derived?.credits ?? 0;
-      if (targetCity && creditRefundTarget > 0) {
-        const reclaimable = Math.min(targetCity.privateEco.citizenCredits, creditRefundTarget);
-        targetCity.privateEco.citizenCredits = Number(
-          (targetCity.privateEco.citizenCredits - reclaimable).toFixed(1)
-        );
-        next.stockpiles[faction].derived.credits = Number(
-          (next.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
-        );
-      }
       if (targetCity) {
         targetCity.pop += order.popReserved;
       }
