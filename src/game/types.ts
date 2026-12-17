@@ -325,6 +325,7 @@ export interface TrainingOrder {
   turnsLeft: number;
   cost: ResourceCost;
   popReserved: number;
+  cityId?: string; // City whose citizens received the training wages
   hungryPenalty?: boolean;
 }
 
