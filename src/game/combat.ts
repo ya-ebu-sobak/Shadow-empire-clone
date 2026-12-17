@@ -105,12 +105,8 @@ export function isUnitExposed(
   const hasCover = state.units.some((other) => {
     if (other.owner !== unit.owner || other.id === unit.id) return false;
     if (other.carriedBy !== null) return false;
-    const isFoot = other.type === 'inf' || other.type === 'eng';
-    const isMountedMech =
-      other.type === 'mech' &&
-      other.cargoUnitId !== null &&
-      state.units.some((p) => p.id === other.cargoUnitId);
-    if (!isFoot && !isMountedMech) return false;
+    const isFoot = other.type === 'inf';
+    if (!isFoot) return false;
     return hexDistance(unit.x, unit.y, other.x, other.y, state.width) <= 1;
   });
 
@@ -138,6 +134,9 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
   }
   const tile = state.tiles[ty * state.width + tx];
   if (tile && viewerFaction >= 0) {
+    if (typeof tile.battleReconUntilTurn === 'number' && state.turn <= tile.battleReconUntilTurn) {
+      score += 20;
+    }
     if (tile.owner === viewerFaction) score += 0.5;
     if (
       tile.owner === viewerFaction &&
@@ -216,7 +215,7 @@ export function findRetreatHex(
     if (occ.has(k)) continue;
     const tile = state.tiles[ny * state.width + nx];
     if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
-    if ((unit.type === 'tank' || unit.type === 'mech') && tile.terrain === 4) continue;
+    if ((unit.type === 'tank') && tile.terrain === 4) continue;
     // Prefer friendly/neutral hexes; avoid stepping into hostile city/tiles if possible
     const tileCity = state.cities.find((c) => c.x === nx && c.y === ny);
     if (tileCity && tileCity.owner !== -1 && tileCity.owner !== unit.owner) continue;
@@ -320,7 +319,7 @@ export function resolveCombat(
   const isAmbush = Boolean(opts.isAmbush);
   const isIndirectArtillery = atk.type === 'art' && !isAmbush;
   const dist = hexDistance(atk.x, atk.y, def.x, def.y, state.width);
-  const targetHasArtillery = def.type === 'art' || def.type === 'atomic';
+  const targetHasArtillery = def.type === 'art';
   const defCanReturnFire = isIndirectArtillery
     ? targetHasArtillery && dist <= defModel.range
     : dist <= defModel.range;
@@ -363,7 +362,7 @@ export function resolveCombat(
       ? 0.2 * clamp(atkPassenger.size / (atk.size * atkModel.cargoPerVehicle), 0, 1)
       : 0;
   const mobilityBonus =
-    atk.type === 'tank' || atk.type === 'mech' || atk.type === 'recon' ? 0.1 : 0;
+    atk.type === 'tank' || atk.type === 'recon' ? 0.1 : 0;
 
   let ap = Math.max(0, atk.mv);
   const stageCost = Math.max(0.1, getUnitMaxAp(atk, atkModel) / STAGES_AT_FULL_AP);
@@ -398,7 +397,7 @@ export function resolveCombat(
     const exposedMult = defExposed ? 1.5 : 1;
     const effArmor = defModel.armor * (defExposed ? 0.7 : 1);
     const ptAmbushMult =
-      (atk.type === 'inf' || atk.type === 'eng') && atkModel.penetration >= 25 && defExposed
+      atk.type === 'inf' && atkModel.penetration >= 25 && defExposed
         ? 1.2
         : 1;
 
@@ -726,7 +725,7 @@ export function resolveCombat(
   if (
     winner === 'attacker' &&
     breachedHex &&
-    (atk.type === 'tank' || atk.type === 'mech' || atk.type === 'recon') &&
+    (atk.type === 'tank' || atk.type === 'recon') &&
     atk.morale >= 40 &&
     finalAp > 0.01 &&
     !atkDisbanded
@@ -1044,7 +1043,7 @@ export function computeCombatPreview(
 
   const warnings: string[] = [];
   if (atk.type === 'art') {
-    if (def.type === 'art' || def.type === 'atomic') {
+    if (def.type === 'art') {
       warnings.push('Контрбатарейный огонь: у цели есть артиллерия (возможны потери)');
     } else {
       warnings.push('Обстрел без вступления в бой (потери: 0 — у цели нет артиллерии)');

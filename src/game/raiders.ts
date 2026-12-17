@@ -12,6 +12,7 @@ import {
 } from './combat';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
 import { createRng, getNeighbors, hexDistance, hexKey } from './hexMath';
+import { reclaimTerritory } from './logistics';
 import type { GameState, HexTile, Unit, UnitModel, UnitType } from './types';
 
 interface RaiderArchetype {
@@ -344,6 +345,7 @@ export function spawnInitialRaiders(state: GameState): void {
   }
 
   state.lastRaiderSpawnTurn = state.turn;
+  reclaimTerritory(state);
 }
 
 export function maybeSpawnWildRaider(state: GameState): void {
@@ -387,6 +389,7 @@ export function maybeSpawnWildRaider(state: GameState): void {
   const unit = createRaiderUnit(state, arch, sx, sy, r, initSupply);
   state.units.push(unit);
   state.lastRaiderSpawnTurn = state.turn;
+  reclaimTerritory(state);
 }
 
 function pickPatrolDestination(
@@ -666,4 +669,6 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
     surviving.recentLossFrac = 0;
     surviving.breakthrough = 0;
   }
+
+  reclaimTerritory(state);
 }

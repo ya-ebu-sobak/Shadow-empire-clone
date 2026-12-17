@@ -897,20 +897,8 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
     range: 1,
     popCost: 500,
     fuelUpkeep: 0,
-    cost: { raw: { iron: 45 }, derived: { steel: 25, credits: 70 } },
+    cost: { derived: { steel: 70, credits: 70 } },
     description: 'Универсальная пехота для захвата городов и удержания позиций (500 чел.).',
-  },
-  eng: {
-    name: 'Инженерный полк',
-    short: 'И',
-    mv: 2,
-    atk: 2,
-    def: 2,
-    range: 1,
-    popCost: 350,
-    fuelUpkeep: 1,
-    cost: { raw: { timber: 45, iron: 35 }, derived: { steel: 25, credits: 90 } },
-    description: 'Может прокладывать дороги и захватывать территории на передовой (350 чел.).',
   },
   tank: {
     name: 'Танковая бригада',
@@ -921,7 +909,7 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
     range: 1,
     popCost: 300,
     fuelUpkeep: 2,
-    cost: { raw: { iron: 70 }, derived: { steel: 70, fuel: 40, credits: 140 } },
+    cost: { derived: { steel: 140, fuel: 40, credits: 140 } },
     description: 'Быстрый ударный кулак. Не проходит через высокие горы (300 чел.).',
   },
   art: {
@@ -933,32 +921,8 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
     range: 2,
     popCost: 300,
     fuelUpkeep: 1,
-    cost: { raw: { iron: 60 }, derived: { steel: 60, fuel: 25, credits: 120 } },
+    cost: { derived: { steel: 120, fuel: 25, credits: 120 } },
     description: 'Дальнобойный обстрел на дистанции 2 гексов без ответного огня (300 чел.).',
-  },
-  mech: {
-    name: 'Штурмовой Hi-Tech',
-    short: 'Х',
-    mv: 3,
-    atk: 9,
-    def: 6,
-    range: 1,
-    popCost: 250,
-    fuelUpkeep: 2,
-    cost: { derived: { steel: 90, fuel: 45, hitech: 55, credits: 200 } },
-    description: 'Высокотехнологичная бронетехника на редкоземельной электронике (250 чел.).',
-  },
-  atomic: {
-    name: 'Спец-дивизион (Уран)',
-    short: 'Я',
-    mv: 2,
-    atk: 12,
-    def: 3,
-    range: 2,
-    popCost: 200,
-    fuelUpkeep: 2,
-    cost: { raw: { uranium: 40 }, derived: { steel: 90, hitech: 70, credits: 280 } },
-    description: 'Тактическое ядерное вооружение. Огромный урон на дистанции 2 (200 чел.).',
   },
   recon: {
     name: 'Развед-багги',
@@ -969,7 +933,7 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
     range: 1,
     popCost: 200,
     fuelUpkeep: 1,
-    cost: { raw: { iron: 30 }, derived: { steel: 35, fuel: 20, credits: 90 } },
+    cost: { derived: { steel: 65, fuel: 20, credits: 90 } },
     description: 'Лёгкая разведтехника с дальним обзором и высокой скоростью (40 машин).',
   },
 };
@@ -1190,7 +1154,7 @@ export interface ChassisOrgSpec {
   baseStepCost: ResourceCost;
 }
 
-export const UNIT_CHASSIS_LIST: UnitType[] = ['inf', 'eng', 'tank', 'art', 'mech', 'atomic', 'recon'];
+export const UNIT_CHASSIS_LIST: UnitType[] = ['inf', 'tank', 'art', 'recon'];
 
 export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
   inf: {
@@ -1211,27 +1175,7 @@ export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
     fuelPerMove: 0,
     ammoPerAttack: 4,
     supplyCapacity: 8,
-    baseStepCost: { raw: { iron: 9 }, derived: { steel: 5, credits: 14 } },
-  },
-  eng: {
-    kind: 'personnel',
-    fullSize: 500,
-    step: 100,
-    minFormSize: 300,
-    crewPerVehicle: 0,
-    cargoPerVehicle: 0,
-    softness: 1.0,
-    softDef: 3,
-    hardDef: 2,
-    recon: 1,
-    concealment: 2,
-    mv: 2,
-    range: 1,
-    foodPerTurn: 2,
-    fuelPerMove: 1,
-    ammoPerAttack: 3,
-    supplyCapacity: 8,
-    baseStepCost: { raw: { timber: 9, iron: 7 }, derived: { steel: 5, credits: 18 } },
+    baseStepCost: { derived: { steel: 14, credits: 14 } },
   },
   tank: {
     kind: 'vehicle',
@@ -1251,7 +1195,7 @@ export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
     fuelPerMove: 3,
     ammoPerAttack: 6,
     supplyCapacity: 18,
-    baseStepCost: { raw: { iron: 14 }, derived: { steel: 14, fuel: 8, credits: 28 } },
+    baseStepCost: { derived: { steel: 28, fuel: 8, credits: 28 } },
   },
   art: {
     kind: 'vehicle',
@@ -1271,47 +1215,7 @@ export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
     fuelPerMove: 2,
     ammoPerAttack: 8,
     supplyCapacity: 16,
-    baseStepCost: { raw: { iron: 12 }, derived: { steel: 12, fuel: 5, credits: 24 } },
-  },
-  mech: {
-    kind: 'vehicle',
-    fullSize: 50,
-    step: 10,
-    minFormSize: 30,
-    crewPerVehicle: 5,
-    cargoPerVehicle: 10,
-    softness: 0.5,
-    softDef: 5,
-    hardDef: 6,
-    recon: 2,
-    concealment: 1,
-    mv: 3,
-    range: 1,
-    foodPerTurn: 2,
-    fuelPerMove: 3,
-    ammoPerAttack: 6,
-    supplyCapacity: 18,
-    baseStepCost: { derived: { steel: 18, fuel: 9, hitech: 11, credits: 40 } },
-  },
-  atomic: {
-    kind: 'vehicle',
-    fullSize: 20,
-    step: 5,
-    minFormSize: 10,
-    crewPerVehicle: 10,
-    cargoPerVehicle: 0,
-    softness: 0.5,
-    softDef: 3,
-    hardDef: 4,
-    recon: 0,
-    concealment: 1,
-    mv: 2,
-    range: 2,
-    foodPerTurn: 2,
-    fuelPerMove: 2,
-    ammoPerAttack: 10,
-    supplyCapacity: 20,
-    baseStepCost: { raw: { uranium: 10 }, derived: { steel: 22, hitech: 17, credits: 70 } },
+    baseStepCost: { derived: { steel: 24, fuel: 5, credits: 24 } },
   },
   recon: {
     kind: 'vehicle',
@@ -1331,7 +1235,7 @@ export const UNIT_CHASSIS_ORG: Record<UnitType, ChassisOrgSpec> = {
     fuelPerMove: 2,
     ammoPerAttack: 3,
     supplyCapacity: 14,
-    baseStepCost: { raw: { iron: 7 }, derived: { steel: 9, fuel: 5, credits: 22 } },
+    baseStepCost: { derived: { steel: 16, fuel: 5, credits: 22 } },
   },
 };
 
@@ -1603,11 +1507,8 @@ export const READINESS_CFG = {
 export const RECON_RADIUS: Record<UnitType, number> = {
   recon: 3,
   inf: 1,
-  eng: 1,
   tank: 1,
-  mech: 1,
   art: 0,
-  atomic: 0,
 };
 
 export const TERRAIN_CONCEAL_MULT: Record<TerrainType, number> = {
@@ -1634,11 +1535,8 @@ export const TERRAIN_ENTRENCH_BASE: Record<TerrainType, number> = {
 
 export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
   inf: 1.0,
-  eng: 0.8,
   art: 0.5,
   tank: 0.25,
-  mech: 0.25,
   recon: 0.25,
-  atomic: 0.25,
 };
 

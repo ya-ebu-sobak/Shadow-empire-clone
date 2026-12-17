@@ -2270,7 +2270,7 @@ export function computeFactionEconomy(
   }
   for (const u of ownedUnits) {
     if (u.carriedBy !== null) continue;
-    const w = u.type === 'inf' || u.type === 'eng' || u.type === 'recon' ? 6 : u.type === 'atomic' ? 12 : 10;
+    const w = u.type === 'inf' || u.type === 'recon' ? 6 : 10;
     addFlowDetail(logisticsSinkMap, 'Войска (снабжение)', w);
   }
 
@@ -4909,7 +4909,7 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
   let stalledCount = 0;
 
   const roadTiles = state.tiles
-    .filter((t) => t.roadProject && t.roadProject.faction === faction)
+    .filter((t) => t.owner === faction && t.roadProject && t.roadProject.faction === faction)
     .sort((a, b) => {
       const la = logistics.hexes[hexKey(a.x, a.y)]?.storageDeliveryLis ?? 0;
       const lb = logistics.hexes[hexKey(b.x, b.y)]?.storageDeliveryLis ?? 0;
@@ -4968,6 +4968,8 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
   let builtAny = false;
   for (const t of state.tiles) {
     if (t.buildingProjects.length === 0) continue;
+    // Construction and upgrades are frozen while the hex is not controlled by the faction.
+    if (t.owner !== faction) continue;
     const remainingProjects: typeof t.buildingProjects = [];
 
     for (const proj of t.buildingProjects) {

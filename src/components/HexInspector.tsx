@@ -570,44 +570,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   )
                 : [];
 
-            const adjacentCarriers =
-              isOwnActive && (activeUnit.type === 'inf' || activeUnit.type === 'eng') && activeUnit.mv >= 1
-                ? state.units.filter((c) => {
-                    if (
-                      c.owner !== activeUnit.owner ||
-                      c.type !== 'mech' ||
-                      c.cargoUnitId !== null ||
-                      c.carriedBy !== null ||
-                      c.mv < 1
-                    ) {
-                      return false;
-                    }
-                    const cm = getUnitModel(state, c);
-                    return (
-                      hexDistance(activeUnit.x, activeUnit.y, c.x, c.y, state.width) <= 1 &&
-                      c.size * cm.cargoPerVehicle >= activeUnit.size
-                    );
-                  })
-                : [];
-
-            const passengerUnit =
-              activeUnit.cargoUnitId !== null
-                ? state.units.find((u) => u.id === activeUnit.cargoUnitId) ?? null
-                : null;
-            const passengerModel = passengerUnit ? getUnitModel(state, passengerUnit) : null;
-            const disembarkSpots =
-              isOwnActive && passengerUnit && (passengerUnit.mv >= 1 || activeUnit.mv >= 1)
-                ? getNeighbors(activeUnit.x, activeUnit.y, state.width, state.height).filter(
-                    ([nx, ny]) => {
-                      const t = state.tiles[ny * state.width + nx];
-                      if (!t || TERRAIN_MOVE_COST[t.terrain] > 9) return false;
-                      return !state.units.some(
-                        (u) => u.carriedBy === null && u.x === nx && u.y === ny
-                      );
-                    }
-                  )
-                : [];
-
             const mergeTargets =
               isOwnActive && !activeUnit.isHq && activeUnit.cargoUnitId === null
                 ? state.units.filter((t) => {
@@ -868,65 +830,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 </div>
                 )}
 
-                {/* Mech Cargo / Embark / Disembark */}
-                {passengerUnit && passengerModel && (
-                  <div className="bg-[#141A21] border border-[#38BDF8]/40 rounded px-2.5 py-2 space-y-1.5 text-[11px]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#38BDF8] font-medium">
-                        Десант на борту: {passengerModel.name}
-                      </span>
-                      <span className="font-mono-tabular text-[#E6EDF3]">
-                        {passengerUnit.size} чел.
-                      </span>
-                    </div>
-                    {disembarkSpots.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {disembarkSpots.map(([nx, ny]) => (
-                          <button
-                            key={`${nx},${ny}`}
-                            type="button"
-                            onClick={() =>
-                              onDispatch({
-                                type: 'DISEMBARK_UNIT',
-                                unitId: passengerUnit.id,
-                                x: nx,
-                                y: ny,
-                              })
-                            }
-                            className="px-2 py-0.5 rounded border border-[#2A3441] bg-[#182028] hover:border-[#38BDF8] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
-                          >
-                            Высадить [{nx},{ny}]
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {adjacentCarriers.length > 0 && (
-                  <div className="space-y-1">
-                    {adjacentCarriers.map((car) => {
-                      const cm = getUnitModel(state, car);
-                      return (
-                        <button
-                          key={car.id}
-                          type="button"
-                          onClick={() =>
-                            onDispatch({
-                              type: 'EMBARK_UNIT',
-                              unitId: activeUnit.id,
-                              carrierId: car.id,
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#38BDF8] text-[11px] text-[#38BDF8] text-left"
-                        >
-                          Погрузить десантом в {cm.name} #{car.id} (−1 ОД)
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
                 {/* Merge Units */}
                 {mergeTargets.length > 0 && (
                   <div className="space-y-1">
@@ -1012,7 +915,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           {artTargets.map((tgt) => {
                             const detLevel = detMap.get(tgt.id)?.level ?? 0;
                             const tgtModel = getUnitModel(state, tgt);
-                            const hasArt = detLevel === 2 && (tgt.type === 'art' || tgt.type === 'atomic');
+                            const hasArt = detLevel === 2 && tgt.type === 'art';
                             const d = hexDistance(activeUnit.x, activeUnit.y, tgt.x, tgt.y, state.width);
                             return (
                               <div
@@ -1050,71 +953,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   );
                 })()}
 
-                {isOwnActive && activeUnit.type === 'eng' && (
-                  <div className="pt-1 space-y-1.5">
-                    <div className="text-[11px] text-[#8B98A8]">Инженерная прокладка дороги:</div>
-                    {renderMaterialSelector(true)}
-                    <div className="grid grid-cols-1 gap-1.5">
-                      {([1, 2, 3] as RoadTier[]).map((tier) => {
-                        const check = validateBuildRoad(
-                          state,
-                          tile,
-                          tier,
-                          activeUnit.owner,
-                          true,
-                          buildMaterial
-                        );
-                        const resolvedRoad = resolveRoadMaterial(
-                          stockpile,
-                          tier,
-                          buildMaterial,
-                          privStock,
-                          autoProcure
-                        );
-                        return (
-                          <button
-                            key={tier}
-                            type="button"
-                            disabled={!check.ok || activeUnit.mv < 1}
-                            onClick={() =>
-                              onDispatch({
-                                type: 'ENGINEER_ROAD',
-                                unitId: activeUnit.id,
-                                tier,
-                                material: resolvedRoad.material,
-                              })
-                            }
-                            className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                              <span className="text-[11px] font-medium text-[#E6EDF3] truncate">
-                                {ROAD_META[tier].name}
-                                {resolvedRoad.autoSwitched && (
-                                  <span className="text-[#F59E0B] font-mono-tabular font-normal">
-                                    {' '}
-                                    [{resolvedRoad.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                                  </span>
-                                )}
-                              </span>
-                              <span className="font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-                                Спад −{ROAD_META[tier].baseDecay} Лог.
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                              <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                              <CostLabel cost={resolvedRoad.cost} stockpile={stockpile} compact />
-                              {resolvedRoad.procurementCredits > 0 && (
-                                <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                                  рынок +{resolvedRoad.procurementCredits} Кр
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
               </div>
             );
           })()}

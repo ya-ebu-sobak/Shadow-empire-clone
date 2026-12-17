@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArrowUpCircle, Pause, Play, Trash2, Users } from 'lucide-react';
 import {
+  FACTION_NAMES,
   HEX_BUILDING_DEFS,
   HEX_LEVEL_OUTPUT_MULT,
   MAX_HEX_LEVEL,
@@ -67,6 +68,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
   const hx = tile.x;
   const hy = tile.y;
   const isOwnedByCurrent = tile.owner === state.currentFaction;
+  const isControlledByViewer = tile.owner === viewerFaction;
   const stockpile = state.stockpiles[state.currentFaction];
   const privStock = getPrivateStockpile(state, state.currentFaction);
   const autoProcure = isAutoProcureEnabled(state, state.currentFaction);
@@ -90,29 +92,28 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
   const requiredWorkers = getHexBuildingWorkers(b.type, b.level);
   const rate = getHexBuildingRate(b);
   const ratePct = Math.round(rate * 100);
-  const effectiveWorkers = Math.round(requiredWorkers * rate);
+  const effectiveWorkers = isControlledByViewer ? Math.round(requiredWorkers * rate) : 0;
   const bWfRatio = regSnap
     ? isPriv
       ? regSnap.privateWorkforceRatio
       : regSnap.publicWorkforceRatio
     : 1;
 
-  const extractionForecast =
-    tile.owner === viewerFaction
-      ? computeHexExtractionForecast(
-          tile,
-          b,
-          state,
-          logistics,
-          economy.energyRatio,
-          bWfRatio,
-          waterBonus,
-          riverSet
-        )
-      : null;
+  const extractionForecast = isControlledByViewer
+    ? computeHexExtractionForecast(
+        tile,
+        b,
+        state,
+        logistics,
+        economy.energyRatio,
+        bWfRatio,
+        waterBonus,
+        riverSet
+      )
+    : null;
 
   const recyclerForecast =
-    b.type === 'recycler' && tile.owner === viewerFaction
+    b.type === 'recycler' && isControlledByViewer
       ? computeRecyclerForecast(tile, b, logistics, economy.energyRatio, bWfRatio)
       : null;
 
@@ -152,8 +153,9 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
       : [];
 
   const allocRatio = economy.buildingAllocations[b.id] ?? 1;
-  const buildingFlows =
-    b.type === 'recycler'
+  const buildingFlows = !isControlledByViewer
+    ? []
+    : b.type === 'recycler'
       ? recyclerFlows
       : getExistingHexBuildingFlows(tile, b, extractionForecast?.delivered, allocRatio);
 
@@ -226,19 +228,30 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
       <div className="bg-[#141A21] border border-[#2A3441] rounded p-2.5 text-xs space-y-1.5">
         <div className="flex items-start gap-2">
           <span className="w-9 shrink-0 text-[10px] text-[#64748B] pt-0.5">Ход</span>
-          <FlowLabel flows={buildingFlows} compact />
+          {isControlledByViewer ? (
+            <FlowLabel flows={buildingFlows} compact />
+          ) : (
+            <span className="text-[11px] font-medium text-[#EF4444]">Объект не работает</span>
+          )}
         </div>
-        {b.paused && (
+        {!isControlledByViewer && (
+          <div className="text-[11px] leading-snug text-[#FCA5A5]">
+            {tile.owner < 0
+              ? 'Гекс потерян (нейтральная зона / бандиты): выпуск, расход сырья и энергии остановлены.'
+              : `Гекс контролирует ${FACTION_NAMES[tile.owner]}: выпуск, расход сырья и энергии остановлены.`}
+          </div>
+        )}
+        {isControlledByViewer && b.paused && (
           <div className="text-[11px] text-[#F59E0B]">
             Здание отключено: освобождено {requiredWorkers} раб., энергия и сырьё не расходуются.
           </div>
         )}
-        {!b.paused && ratePct < 100 && (
+        {isControlledByViewer && !b.paused && ratePct < 100 && (
           <div className="text-[11px] text-[#38BDF8]">
             Мощность {ratePct}%: занято {effectiveWorkers} из {requiredWorkers} раб., выпуск и расход снижены.
           </div>
         )}
-        {!b.paused && allocRatio < 0.99 && (
+        {isControlledByViewer && !b.paused && allocRatio < 0.99 && (
           <div className="text-[11px] text-[#EF4444]">
             Дефицит сырья: загрузка {Math.round(allocRatio * 100)}%
           </div>
@@ -248,7 +261,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
             Руины полностью разобраны — постройку можно снести.
           </div>
         )}
-        {b.type === 'farm' && onRiver && (
+        {isControlledByViewer && b.type === 'farm' && onRiver && (
           <div className="text-[11px] text-[#38BDF8]">
             Река: бесплатный полив (+25% урожая)
           </div>

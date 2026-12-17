@@ -14,6 +14,7 @@ import {
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
+import type { UnitMoveArrow } from '../game/movement';
 import {
   DIRS_ODD_R,
   EDGE_TO_DIR,
@@ -31,6 +32,7 @@ import type {
   LogisticsSnapshot,
   MapLayerMode,
   RoadTier,
+  Unit,
 } from '../game/types';
 
 interface HexMapCanvasProps {
@@ -44,6 +46,7 @@ interface HexMapCanvasProps {
   selectedUnitIds: number[];
   reachable: Map<string, number> | null;
   targets: Set<number> | null;
+  moveArrows?: UnitMoveArrow[];
   roadPreviewPath?: [number, number][] | null;
   disableBoxSelect?: boolean;
   focusHex?: { x: number; y: number; seq: number } | null;
@@ -137,6 +140,33 @@ function drawRoadLink(
   ctx.restore();
 }
 
+interface UnitAnim {
+  centers: [number, number][];
+  startTime: number;
+  duration: number;
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function buildUnwrappedCenters(
+  path: [number, number][],
+  wrapW: number
+): [number, number][] {
+  const centers: [number, number][] = [];
+  for (let i = 0; i < path.length; i++) {
+    const [rawX, rawY] = hexCenter(path[i][0], path[i][1]);
+    if (i === 0) {
+      centers.push([rawX, rawY]);
+    } else {
+      const prevX = centers[i - 1][0];
+      centers.push([prevX + wrapDeltaX(rawX - prevX, wrapW), rawY]);
+    }
+  }
+  return centers;
+}
+
 export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   state,
   layer,
@@ -148,6 +178,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   selectedUnitIds,
   reachable,
   targets,
+  moveArrows,
   roadPreviewPath,
   disableBoxSelect = false,
   focusHex,
@@ -190,6 +221,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   } | null>(null);
   const lastDimsRef = useRef<string>('');
   const drawRef = useRef<() => void>(() => {});
+  const unitAnimsRef = useRef<Map<number, UnitAnim>>(new Map());
+  const prevUnitPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const animRafRef = useRef<number | null>(null);
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
@@ -289,7 +323,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const minK = Math.floor((visMinWx - wrapW - HEX_SIZE * 2) / wrapW);
     const maxK = Math.ceil((visMaxWx + HEX_SIZE * 2) / wrapW);
     const shifts: number[] = [];
-    for (let k = minK; k <= maxK; k++) {
+    for (let k = minK - 1; k <= maxK + 1; k++) {
       shifts.push(k * wrapW);
     }
 
@@ -1137,6 +1171,88 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
+    // 6.6 Move Preview Arrows (white = reachable part, red = beyond AP)
+    if (moveArrows && moveArrows.length > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const arrow of moveArrows) {
+        if (!arrow.path || arrow.path.length < 2) continue;
+        const pts = buildUnwrappedCenters(arrow.path, wrapW);
+        let minPx = Infinity;
+        let maxPx = -Infinity;
+        for (const p of pts) {
+          if (p[0] < minPx) minPx = p[0];
+          if (p[0] > maxPx) maxPx = p[0];
+        }
+
+        const last = pts[pts.length - 1];
+        const before = pts[pts.length - 2];
+        const dx = last[0] - before[0];
+        const dy = last[1] - before[1];
+        const segLen = Math.hypot(dx, dy) || 1;
+        const ux = dx / segLen;
+        const uy = dy / segLen;
+        const headLen = Math.max(8, Math.min(12, segLen * 0.42));
+        const headHalf = headLen * 0.56;
+        // Stop the shaft at the arrowhead base so the line never runs through the head.
+        const base: [number, number] = [last[0] - ux * headLen, last[1] - uy * headLen];
+        const shaftPts: [number, number][] = pts.slice(0, -1).concat([base]);
+        const lastReachable = arrow.segmentReachable[arrow.segmentReachable.length - 1] !== false;
+
+        for (const shiftX of shifts) {
+          if (maxPx + shiftX < visMinWx || minPx + shiftX > visMaxWx) continue;
+
+          // Dark halo under the shaft
+          ctx.strokeStyle = 'rgba(15, 20, 25, 0.72)';
+          ctx.lineWidth = 7;
+          ctx.beginPath();
+          shaftPts.forEach(([px, py], i) => {
+            if (i === 0) ctx.moveTo(px + shiftX, py);
+            else ctx.lineTo(px + shiftX, py);
+          });
+          ctx.stroke();
+
+          // Colored shaft segments (reachable white / too far red)
+          ctx.lineWidth = 3.5;
+          for (let i = 1; i < shaftPts.length; i++) {
+            const reachable = arrow.segmentReachable[i - 1] !== false;
+            ctx.strokeStyle = reachable ? '#FFFFFF' : '#EF4444';
+            ctx.beginPath();
+            ctx.moveTo(shaftPts[i - 1][0] + shiftX, shaftPts[i - 1][1]);
+            ctx.lineTo(shaftPts[i][0] + shiftX, shaftPts[i][1]);
+            ctx.stroke();
+          }
+
+          // Arrowhead at the hovered target hex center
+          const tipX = last[0] + shiftX;
+          const tipY = last[1];
+          const baseX = base[0] + shiftX;
+          const baseY = base[1];
+          const perpX = -uy * headHalf;
+          const perpY = ux * headHalf;
+          const halo = 1.5;
+
+          ctx.fillStyle = 'rgba(15, 20, 25, 0.78)';
+          ctx.beginPath();
+          ctx.moveTo(tipX + ux * halo, tipY + uy * halo);
+          ctx.lineTo(baseX + perpX - ux * halo, baseY + perpY - uy * halo);
+          ctx.lineTo(baseX - perpX - ux * halo, baseY - perpY - uy * halo);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.fillStyle = lastReachable ? '#FFFFFF' : '#EF4444';
+          ctx.beginPath();
+          ctx.moveTo(tipX, tipY);
+          ctx.lineTo(baseX + perpX, baseY + perpY);
+          ctx.lineTo(baseX - perpX, baseY - perpY);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
     // 6.8 Breach & Command Lines (drawn under unit tokens)
     for (const tile of state.tiles) {
       if (tile.breachTurn !== state.turn) continue;
@@ -1240,17 +1356,59 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
     // 7. Units (with Detection & HQ/Cargo/Exposed Overlays)
     const detMap = computeDetection(state, viewerFaction);
+    const nowMs = performance.now();
+    const visibleUnitStacks = new Map<string, Unit[]>();
+    for (const u of state.units) {
+      if (u.carriedBy !== null) continue;
+      const det = detMap.get(u.id);
+      if (u.owner !== viewerFaction && (!det || det.level === 0)) continue;
+      const uk = hexKey(u.x, u.y);
+      const arr = visibleUnitStacks.get(uk);
+      if (arr) arr.push(u);
+      else visibleUnitStacks.set(uk, [u]);
+    }
+    const unitStackInfo = new Map<number, { index: number; count: number }>();
+    for (const arr of visibleUnitStacks.values()) {
+      if (arr.length > 1) {
+        arr.forEach((u, index) => unitStackInfo.set(u.id, { index, count: arr.length }));
+      }
+    }
+    const getRenderCenter = (u: Unit): [number, number] => {
+      const anim = unitAnimsRef.current.get(u.id);
+      if (!anim) return hexCenter(u.x, u.y);
+      const t = Math.max(0, Math.min(1, (nowMs - anim.startTime) / anim.duration));
+      const eased = easeInOutCubic(t);
+      const centers = anim.centers;
+      if (centers.length <= 1) return centers[0] ?? hexCenter(u.x, u.y);
+      const segF = eased * (centers.length - 1);
+      const idx = Math.min(centers.length - 2, Math.max(0, Math.floor(segF)));
+      const segT = segF - idx;
+      const a = centers[idx];
+      const b = centers[idx + 1];
+      return [a[0] + (b[0] - a[0]) * segT, a[1] + (b[1] - a[1]) * segT];
+    };
+
     for (const u of state.units) {
       if (u.carriedBy !== null) continue;
       const det = detMap.get(u.id);
       if (u.owner !== viewerFaction && (!det || det.level === 0)) continue;
 
-      const [baseCx, cy] = hexCenter(u.x, u.y);
+      const [baseCx, cy] = getRenderCenter(u);
       const uDef = UNIT_DEFS[u.type];
       const model = getUnitModel(state, u);
       const isSel = selectedSet.has(u.id);
       const isTarget = targets?.has(u.id);
       const k = hexKey(u.x, u.y);
+
+      const stackInfo = unitStackInfo.get(u.id);
+      let stackOx = 0;
+      let stackOy = 0;
+      if (stackInfo && stackInfo.count > 1) {
+        const radius = stackInfo.count === 2 ? 7 : 8.5;
+        const angle = -Math.PI / 2 + (2 * Math.PI * stackInfo.index) / stackInfo.count;
+        stackOx = Math.cos(angle) * radius;
+        stackOy = Math.sin(angle) * radius;
+      }
 
       if (u.owner !== viewerFaction && det?.level === 1) {
         const h = deterministicUnitHash(u.id, state.turn, viewerFaction);
@@ -1268,6 +1426,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           // Low detection contact: '?' silhouette + deterministic approximate size range
           ctx.save();
           ctx.globalAlpha = 0.85;
+          ctx.translate(stackOx, stackOy);
           ctx.fillStyle = '#1E2732';
           ctx.beginPath();
           ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
@@ -1311,6 +1470,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             : isRaider && u.raiderResupplying
               ? 0.88
               : 1;
+        ctx.translate(stackOx, stackOy);
 
         if (u.isHq) {
           ctx.strokeStyle = '#FACC15';
@@ -1439,12 +1599,83 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     selectedUnitIds,
     reachable,
     targets,
+    moveArrows,
     roadPreviewPath,
   ]);
 
   useEffect(() => {
     drawRef.current = draw;
   }, [draw]);
+
+  const ensureAnimLoop = useCallback(() => {
+    if (animRafRef.current !== null) return;
+    const tick = () => {
+      animRafRef.current = null;
+      const now = performance.now();
+      for (const [id, anim] of unitAnimsRef.current) {
+        if (now >= anim.startTime + anim.duration) {
+          unitAnimsRef.current.delete(id);
+        }
+      }
+      drawRef.current();
+      if (unitAnimsRef.current.size > 0) {
+        animRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+    animRafRef.current = requestAnimationFrame(tick);
+  }, []);
+
+  // Track position changes and start smooth path animation along lastMovePath
+  useEffect(() => {
+    const wrapW = wrapWorldWidth(state.width);
+    const prevMap = prevUnitPosRef.current;
+    const aliveIds = new Set<number>();
+    const now = performance.now();
+    let started = false;
+    for (const u of state.units) {
+      if (u.carriedBy !== null) continue;
+      aliveIds.add(u.id);
+      const prev = prevMap.get(u.id);
+      prevMap.set(u.id, { x: u.x, y: u.y });
+      if (!prev) continue;
+      if (prev.x === u.x && prev.y === u.y) continue;
+      let rawPath: [number, number][] | null = null;
+      const stored = u.lastMovePath;
+      if (
+        stored &&
+        stored.length >= 2 &&
+        stored[0][0] === prev.x &&
+        stored[0][1] === prev.y &&
+        stored[stored.length - 1][0] === u.x &&
+        stored[stored.length - 1][1] === u.y
+      ) {
+        rawPath = stored;
+      } else {
+        rawPath = [[prev.x, prev.y], [u.x, u.y]];
+      }
+      const centers = buildUnwrappedCenters(rawPath, wrapW);
+      const duration = Math.max(220, Math.min(1100, (centers.length - 1) * 180));
+      unitAnimsRef.current.set(u.id, { centers, startTime: now, duration });
+      started = true;
+    }
+    for (const id of Array.from(unitAnimsRef.current.keys())) {
+      if (!aliveIds.has(id)) unitAnimsRef.current.delete(id);
+    }
+    for (const id of Array.from(prevMap.keys())) {
+      if (!aliveIds.has(id)) prevMap.delete(id);
+    }
+    if (started) ensureAnimLoop();
+  }, [state.units, state.width, ensureAnimLoop]);
+
+  useEffect(
+    () => () => {
+      if (animRafRef.current !== null) {
+        cancelAnimationFrame(animRafRef.current);
+        animRafRef.current = null;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     const id = requestAnimationFrame(draw);

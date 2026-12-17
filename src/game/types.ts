@@ -62,7 +62,7 @@ export type CityBuildingType =
   | 'hitech_fab'
   | 'power_grid';
 
-export type UnitType = 'inf' | 'eng' | 'tank' | 'art' | 'mech' | 'atomic' | 'recon';
+export type UnitType = 'inf' | 'tank' | 'art' | 'recon';
 
 export type MapLayerMode = 'terrain' | 'resources' | 'logistics' | 'territory';
 
@@ -141,6 +141,7 @@ export interface HexTile {
   buildingProjects: HexConstructionProject[];
   roadProject: HexConstructionProject | null;
   breachTurn?: number;
+  battleReconUntilTurn?: number;
 }
 
 export interface RegionPolicy {
@@ -303,6 +304,8 @@ export interface Unit {
   disembarkedThisTurn?: boolean;
   raiderResupplying?: boolean;
   patrolTarget?: [number, number] | null;
+  /** Last walked hex path (including start and destination) for canvas move animation. */
+  lastMovePath?: [number, number][] | null;
 }
 
 export interface ReservePool {
@@ -660,14 +663,11 @@ export type GameAction =
   | { type: 'MERGE_UNITS'; fromId: number; toId: number }
   | { type: 'ATTACH_UNIT'; unitId: number; hqId: number }
   | { type: 'DETACH_UNIT'; unitId: number }
-  | { type: 'EMBARK_UNIT'; unitId: number; carrierId: number }
-  | { type: 'DISEMBARK_UNIT'; unitId: number; x: number; y: number }
   | { type: 'MOVE_UNIT'; unitId: number; x: number; y: number; remainingMv: number }
   | { type: 'ATTACK_UNIT'; attackerId: number; defenderId: number }
   | { type: 'GROUP_MOVE'; unitIds: number[]; x: number; y: number }
   | { type: 'GROUP_ATTACK'; unitIds: number[]; defenderId: number }
   | { type: 'CLEAR_BATTLE_REPORT' }
-  | { type: 'ENGINEER_ROAD'; unitId: number; tier: RoadTier; material?: BuildMaterial }
   | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }
   | { type: 'SUBSIDIZE_REGION'; cityId: string; amount: number }
   | { type: 'TOGGLE_AUTO_PROCURE' }

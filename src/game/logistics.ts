@@ -1,5 +1,6 @@
 import {
   HEX_BUILDING_DEFS,
+  RAIDER_FACTION,
   ROAD_META,
   TERRAIN_MOVE_COST,
   getCityBuildingRate,
@@ -247,12 +248,7 @@ export function computeFactionLogistics(
   for (const u of units) {
     if (u.owner !== faction || u.carriedBy !== null) continue;
     const uIdx = u.y * width + u.x;
-    const unitWeight =
-      u.type === 'inf' || u.type === 'eng' || u.type === 'recon'
-        ? 6
-        : u.type === 'atomic'
-          ? 12
-          : 10;
+    const unitWeight = u.type === 'inf' || u.type === 'recon' ? 6 : 10;
     localDemand[uIdx] += unitWeight;
   }
 
@@ -503,6 +499,66 @@ export function reclaimTerritory(state: GameState): void {
         for (const b of t.buildings) b.demolishPending = false;
         t.owner = bestF;
       }
+    }
+  }
+
+  // Bandits capture the territory around themselves and turn it neutral.
+  const raiderUnits = units.filter(
+    (u) => u.owner === RAIDER_FACTION && u.carriedBy === null
+  );
+  if (raiderUnits.length > 0) {
+    const neutralized = new Set<string>();
+    const neutralizeTile = (tx: number, ty: number) => {
+      if (tx < 0 || ty < 0 || tx >= width || ty >= height) return;
+      const key = hexKey(tx, ty);
+      if (neutralized.has(key)) return;
+      neutralized.add(key);
+      const t = tiles[ty * width + tx];
+      if (!t || TERRAIN_MOVE_COST[t.terrain] > 9) return;
+      if (cityAt.has(key)) return;
+      if (t.owner !== -1) {
+        for (const b of t.buildings) b.demolishPending = false;
+        t.owner = -1;
+      }
+      t.regionCityId = null;
+    };
+    for (const u of raiderUnits) {
+      neutralizeTile(u.x, u.y);
+      for (const [nx, ny] of getNeighbors(u.x, u.y, width, height)) {
+        neutralizeTile(nx, ny);
+      }
+    }
+  }
+
+  // The hex a regular faction's unit stands on always belongs to that unit's faction.
+  // Direct presence overrides nearby influence and raider neutralization around the unit.
+  const ownersByTile = new Map<string, Map<number, number>>();
+  for (const u of units) {
+    if (u.owner < 0 || u.carriedBy !== null) continue;
+    const key = hexKey(u.x, u.y);
+    let owners = ownersByTile.get(key);
+    if (!owners) {
+      owners = new Map<number, number>();
+      ownersByTile.set(key, owners);
+    }
+    const hc = getUnitHeadcount(state, u);
+    owners.set(u.owner, (owners.get(u.owner) ?? 0) + hc);
+  }
+  for (const [key, owners] of ownersByTile) {
+    const [tx, ty] = key.split(',').map(Number);
+    const t = tiles[ty * width + tx];
+    if (!t) continue;
+    let winner = -1;
+    let bestHc = -1;
+    for (const [owner, hc] of owners) {
+      if (hc > bestHc) {
+        bestHc = hc;
+        winner = owner;
+      }
+    }
+    if (winner >= 0 && t.owner !== winner) {
+      for (const b of t.buildings) b.demolishPending = false;
+      t.owner = winner;
     }
   }
 

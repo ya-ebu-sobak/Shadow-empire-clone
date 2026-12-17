@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Compass, Download, RotateCcw, Route, X } from 'lucide-react';
 import { BattleReportModal } from './components/BattleReportModal';
 import { CombatPreviewTooltip } from './components/CombatPreviewTooltip';
@@ -31,7 +31,8 @@ import {
   isAutoProcureEnabled,
 } from './game/economy';
 import { findRoadPath, hexKey } from './game/hexMath';
-import { computeFactionLogistics } from './game/logistics';
+import { computeFactionLogistics, reclaimTerritory } from './game/logistics';
+import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
 import { ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
@@ -120,6 +121,7 @@ function normalizeGameState(parsed: GameState): GameState {
 
   let models: UnitModel[] = Array.isArray(parsed.models) ? [...parsed.models] : [];
   let nextModelId = parsed.nextModelId ?? 1;
+  models = models.filter((m) => m.chassis in UNIT_DEFS);
   if (models.length === 0) {
     for (let f = 0; f < count; f++) {
       const starter = createStarterModelsForFaction(f, nextModelId);
@@ -128,8 +130,11 @@ function normalizeGameState(parsed: GameState): GameState {
     }
   }
 
+  const validModelIds = new Set(models.map((m) => m.id));
   const migratedUnits: Unit[] = Array.isArray(parsed.units)
-    ? parsed.units.map((u) => {
+    ? parsed.units
+        .filter((u) => u.type in UNIT_DEFS)
+        .map((u) => {
         const model =
           (u.modelId ? models.find((m) => m.id === u.modelId) : undefined) ??
           models.find((m) => m.faction === u.owner && m.chassis === u.type) ??
@@ -182,8 +187,12 @@ function normalizeGameState(parsed: GameState): GameState {
     models,
     nextModelId,
     units: migratedUnits,
-    reserves: Array.isArray(parsed.reserves) ? parsed.reserves : [],
-    trainingQueue: Array.isArray(parsed.trainingQueue) ? parsed.trainingQueue : [],
+    reserves: Array.isArray(parsed.reserves)
+      ? parsed.reserves.filter((r) => validModelIds.has(r.modelId))
+      : [],
+    trainingQueue: Array.isArray(parsed.trainingQueue)
+      ? parsed.trainingQueue.filter((o) => validModelIds.has(o.modelId))
+      : [],
     nextOrderId: parsed.nextOrderId ?? 1,
     returnQueue: Array.isArray(parsed.returnQueue) ? parsed.returnQueue : [],
     lastBattleReport: parsed.lastBattleReport ?? null,
@@ -195,6 +204,7 @@ function normalizeGameState(parsed: GameState): GameState {
   };
   ensureRaiderModels(normalized);
   syncHqInvariants(normalized);
+  reclaimTerritory(normalized);
   return normalized;
 }
 
@@ -246,6 +256,13 @@ export default function App() {
     material?: BuildMaterial;
   } | null>(null);
   const [hoveredHex, setHoveredHex] = useState<[number, number] | null>(null);
+  const handleHexHover = useCallback((hex: [number, number] | null) => {
+    setHoveredHex((prev) => {
+      if (prev === hex) return prev;
+      if (prev && hex && prev[0] === hex[0] && prev[1] === hex[1]) return prev;
+      return hex;
+    });
+  }, []);
   const [advisorOpen, setAdvisorOpen] = useState(true);
   const [focusHex, setFocusHex] = useState<{ x: number; y: number; seq: number } | null>(null);
 
@@ -410,6 +427,18 @@ export default function App() {
     return combined;
   }, [state, selectedOwnUnits, canAct, visible, detectionMap]);
 
+  const moveArrows = useMemo<UnitMoveArrow[]>(() => {
+    if (!canAct || selectedOwnUnits.length === 0 || !hoveredHex) return [];
+    const [hx, hy] = hoveredHex;
+    const arrows: UnitMoveArrow[] = [];
+    for (const u of selectedOwnUnits) {
+      if (u.carriedBy !== null) continue;
+      const arrow = computeUnitMoveArrow(state, u, hx, hy, detectionMap);
+      if (arrow) arrows.push(arrow);
+    }
+    return arrows;
+  }, [state, canAct, selectedOwnUnits, detectionMap, hoveredHex?.[0], hoveredHex?.[1]]);
+
   const hoveredCombat = useMemo(() => {
     if (
       state.phase !== 'play' ||
@@ -501,13 +530,14 @@ export default function App() {
       return;
     }
 
-    const unitHere = state.units.find(
+    const unitsHere = state.units.filter(
       (u) =>
         u.carriedBy === null &&
         u.x === x &&
         u.y === y &&
         (u.owner === viewerFaction || (detectionMap.get(u.id)?.level ?? 0) >= 1)
     );
+    const unitHere = unitsHere[0];
 
     if (shiftKey) {
       if (unitHere && unitHere.owner === viewerFaction) {
@@ -529,7 +559,15 @@ export default function App() {
     }
 
     setSelectedHex([x, y]);
-    setSelectedUnitIds(unitHere ? [unitHere.id] : []);
+    if (unitsHere.length <= 1) {
+      setSelectedUnitIds(unitHere ? [unitHere.id] : []);
+      return;
+    }
+    // Multiple (friendly-stacked or visible) units on one hex: cycle selection on repeated clicks.
+    const curIdx =
+      selectedUnitIds.length === 1 ? unitsHere.findIndex((u) => u.id === selectedUnitIds[0]) : -1;
+    const nextUnit = unitsHere[(curIdx + 1) % unitsHere.length];
+    setSelectedUnitIds([nextUnit.id]);
   };
 
   const handleBoxSelect = (unitIds: number[], append: boolean) => {
@@ -844,13 +882,14 @@ export default function App() {
             selectedUnitIds={selectedUnitIds}
             reachable={reachable}
             targets={targets}
+            moveArrows={moveArrows}
             roadPreviewPath={roadPreviewPath}
             disableBoxSelect={Boolean(roadTool)}
             focusHex={focusHex}
             onHexClick={handleHexLeftClick}
             onBoxSelect={handleBoxSelect}
             onHexRightClick={handleHexRightClick}
-            onHexHover={setHoveredHex}
+            onHexHover={handleHexHover}
             onAttachUnit={(unitId, hqId) =>
               dispatch({ type: 'ATTACH_UNIT', unitId, hqId })
             }
