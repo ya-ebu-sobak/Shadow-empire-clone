@@ -1288,6 +1288,16 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(label, cx, cy + 18);
+
+        // City population is shown directly below its name for quick map-level comparison.
+        const populationLabel = city.pop.toLocaleString('ru-RU');
+        ctx.font = '600 7px "JetBrains Mono", monospace';
+        const popWidth = ctx.measureText(populationLabel).width + 7;
+        ctx.fillStyle = 'rgba(15, 20, 25, 0.82)';
+        ctx.fillRect(cx - popWidth / 2, cy + 25, popWidth, 10);
+        ctx.fillStyle = '#AEBBC8';
+        ctx.fillText(populationLabel, cx, cy + 30);
+
         ctx.restore();
       }
     }
