@@ -574,8 +574,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             if (cx < visMinWx || cx > visMaxWx) continue;
             ctx.save();
             ctx.strokeStyle = 'rgba(230, 237, 243, 0.55)';
-            ctx.lineWidth = 1.4;
-            ctx.setLineDash([3, 3]);
+            ctx.lineWidth = 0.9;
+            ctx.setLineDash([]);
             ctx.beginPath();
             ctx.moveTo(cx + ox1, cy + oy1);
             ctx.lineTo(cx + ox2, cy + oy2);
