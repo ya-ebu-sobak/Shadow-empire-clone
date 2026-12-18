@@ -1169,7 +1169,17 @@ export function reclaimTerritory(state: GameState): void {
 
   for (const c of cities) {
     if (c.owner < 0) continue;
-    tiles[c.y * width + c.x].owner = c.owner;
+    const activatePrivateProjects = (tile: HexTile) => {
+      for (const project of tile.buildingProjects) {
+        if (project.faction < 0) project.faction = c.owner;
+      }
+      if (tile.roadProject && tile.roadProject.faction < 0) {
+        tile.roadProject.faction = c.owner;
+      }
+    };
+    const cityTile = tiles[c.y * width + c.x];
+    cityTile.owner = c.owner;
+    activatePrivateProjects(cityTile);
     const rad = c.isCapital ? 2 : 1;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -1177,6 +1187,7 @@ export function reclaimTerritory(state: GameState): void {
           const t = tiles[y * width + x];
           if (TERRAIN_MOVE_COST[t.terrain] < 9 && t.owner === -1) {
             t.owner = c.owner;
+            activatePrivateProjects(t);
           }
         }
       }
