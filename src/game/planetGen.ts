@@ -102,8 +102,8 @@ function makeInitialCity(
     },
     policy: {
       publicWage: 25,
-      incomeTaxRate: 15,
-      salesTaxRate: 10,
+      incomeTaxRate: owner === -1 ? 0 : 15,
+      salesTaxRate: owner === -1 ? 0 : 10,
       subsidyPerTurn: 0,
     },
     privateEco: {
