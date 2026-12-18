@@ -5148,7 +5148,13 @@ function runNeutralCityEconomy(state: GameState): void {
     const jobs = Math.max(250, city.privateEco.privateJobsNeeded || city.privateEco.privateBuildingsCount * 400);
     const employed = Math.min(workers, jobs);
     const wage = Math.max(2, city.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
-    const wages = Math.min(city.privateEco.regionalPool, Number(((employed / 1000) * wage).toFixed(1)));
+    // Neutral towns trade with an abstract outside market; this keeps their local economy
+    // autonomous without borrowing from any playable faction's treasury.
+    const marketRevenue = Number(((employed / 1000) * wage * 1.35).toFixed(1));
+    const wages = Math.min(
+      city.privateEco.regionalPool + marketRevenue,
+      Number(((employed / 1000) * wage).toFixed(1))
+    );
     const householdSpending = Math.min(
       city.privateEco.citizenCredits + wages,
       Number(((city.pop / 1000) * 5.5).toFixed(1))
@@ -5156,8 +5162,10 @@ function runNeutralCityEconomy(state: GameState): void {
 
     city.privateEco.regionalPool = Math.max(
       0,
-      Number((city.privateEco.regionalPool - wages + householdSpending).toFixed(1))
+      Number((city.privateEco.regionalPool + marketRevenue - wages + householdSpending).toFixed(1))
     );
+    city.privateEco.lastPrivateRevenue = marketRevenue;
+    city.privateEco.lastWagesPaidPrivate = wages;
     const cashAfterTrade = Number((city.privateEco.citizenCredits + wages - householdSpending).toFixed(1));
     const savingsRate = cashAfterTrade < 0 ? 0.1 : 0.2;
     const savings = Math.min(
