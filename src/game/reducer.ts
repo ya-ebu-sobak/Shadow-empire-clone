@@ -1,4 +1,7 @@
 import {
+  ARTISANAL_AMMO_CREDITS_PER_10,
+  ARTISANAL_AMMO_STEEL_PER_UNIT,
+  ARTISANAL_AMMO_STEP,
   CITY_BUILDING_DEFS,
   FACTION_COLORS,
   FACTION_NAMES,
@@ -8,6 +11,7 @@ import {
   HQ_SURCHARGE,
   MAX_HEX_LEVEL,
   MORALE_CFG,
+  PHYSICAL_RESOURCE_KEYS,
   PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_META,
   READINESS_CFG,
@@ -18,11 +22,15 @@ import {
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
+  addStockpilePhysicalValue,
   getHexBuildingInvestedCost,
   getHexBuildingRate,
   getMaterialBuildSpec,
+  getPhysicalResourceCategory,
   getResourceMarketPrice,
   getRoadBuildSpec,
+  getStockpilePhysicalTotal,
+  getStockpilePhysicalValue,
   getHalfResourceCost,
 } from './constants';
 import {
@@ -53,7 +61,6 @@ import {
   computeCostMaterialWeight,
   createEmptyPrivateStockpile,
   createStarterStockpile,
-  deductCost,
   getPrivateStockpile,
   getWaterPumpSource,
   isAutoProcureEnabled,
@@ -69,11 +76,20 @@ import {
 } from './economy';
 import { getNeighbors, hexDistance, hexKey, planetName } from './hexMath';
 import {
+  addResourceToCityWarehouse,
+  advanceCargoShipments,
   canClaimOrControl,
   computeFactionLogistics,
+  createEmptyCityLogisticsStats,
+  ensureCityStocks,
+  extractPhysicalCostMap,
   findAutoRoadPlan,
+  findLogisticsRoute,
+  getCityPrivateCapacity,
+  getCityPublicCapacity,
   getUnitHeadcount,
   reclaimTerritory,
+  syncFactionStockpilesFromCities,
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
 import {
@@ -96,6 +112,7 @@ import {
 } from './movement';
 import type {
   BuildMaterial,
+  City,
   DerivedResourceType,
   GameAction,
   GameState,
@@ -103,8 +120,10 @@ import type {
   HexTile,
   HexUpgradeLevel,
   LogisticsSnapshot,
+  PhysicalResourceKey,
   PlanetConfig,
   RawResourceType,
+  ResourceCost,
   RoadTier,
   Unit,
   UnitModel,
@@ -254,6 +273,8 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     nextReportId: 1,
     stockpiles: players.map(() => createStarterStockpile()),
     privateStockpiles: players.map(() => createEmptyPrivateStockpile()),
+    cargoShipments: [],
+    nextShipmentId: 1,
     autoProcurePrivate: players.map(() => true),
     autoTradeRules: players.map(() => ({})),
     research: players.map(() => []),
@@ -348,6 +369,8 @@ export function startGameState(state: GameState): GameState {
     nextReportId: 1,
     stockpiles: state.players.map(() => createStarterStockpile()),
     privateStockpiles: state.players.map(() => createEmptyPrivateStockpile()),
+    cargoShipments: [],
+    nextShipmentId: 1,
     autoProcurePrivate: state.players.map(() => true),
     autoTradeRules: state.players.map(() => ({})),
     research: state.players.map(() => []),
@@ -358,6 +381,21 @@ export function startGameState(state: GameState): GameState {
     winner: null,
   };
   reclaimTerritory(next);
+  for (const c of next.cities) {
+    ensureCityStocks(c);
+  }
+  for (let f = 0; f < next.players.length; f++) {
+    const capCity =
+      next.cities.find((c) => c.owner === f && c.isCapital) ??
+      next.cities.find((c) => c.owner === f);
+    if (capCity) {
+      const starter = createStarterStockpile();
+      for (const r of PHYSICAL_RESOURCE_KEYS) {
+        addStockpilePhysicalValue(capCity.publicStock, r, getStockpilePhysicalValue(starter, r));
+      }
+    }
+  }
+  syncFactionStockpilesFromCities(next);
   ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
   syncHqInvariants(next);
@@ -429,16 +467,19 @@ export function validateBuildOnHex(
   }
 
   const resolved = resolveHexBuildWithRoad(state, tile, def, material, faction);
-  if (!resolved.affordable) {
-    const steelSpec = getMaterialBuildSpec(def, 'steel');
-    const woodSpec = getMaterialBuildSpec(def, 'timber');
-    const canAffordBase =
-      canAffordCost(state.stockpiles[faction], steelSpec.cost) ||
-      canAffordCost(state.stockpiles[faction], woodSpec.cost);
-    if (resolved.roadPlan.neededTiles.length > 0 && canAffordBase) {
-      return { ok: false, reason: 'Недостаточно ресурсов на автодорогу' };
+  const minCredits =
+    Math.min(
+      getMaterialBuildSpec(def, 'steel').cost.derived?.credits ?? 0,
+      getMaterialBuildSpec(def, 'timber').cost.derived?.credits ?? 0
+    ) + (resolved.roadPlan.cost.derived?.credits ?? 0);
+  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < minCredits) {
+    return { ok: false, reason: 'Недостаточно кредитов' };
+  }
+  if (!resolved.affordable && (resolved.totalCost.derived?.credits ?? 0) > (state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6) {
+    if (resolved.roadPlan.neededTiles.length > 0) {
+      return { ok: false, reason: 'Недостаточно кредитов на автодорогу' };
     }
-    return { ok: false, reason: 'Недостаточно ресурсов' };
+    return { ok: false, reason: 'Недостаточно кредитов' };
   }
   return { ok: true };
 }
@@ -464,15 +505,10 @@ export function validateBuildRoad(
     return { ok: false, reason: 'Дороги можно строить только на своей территории' };
   }
   void allowEngineerFrontier;
-  const resolved = resolveRoadMaterial(
-    state.stockpiles[faction],
-    tier,
-    material,
-    getPrivateStockpile(state, faction),
-    isAutoProcureEnabled(state, faction)
-  );
-  if (!resolved.affordable) {
-    return { ok: false, reason: 'Недостаточно ресурсов для дороги' };
+  const spec = getRoadBuildSpec(tier, tier === 1 ? material : 'steel');
+  const creditsNeed = spec.cost.derived?.credits ?? 0;
+  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < creditsNeed) {
+    return { ok: false, reason: 'Недостаточно кредитов для дороги' };
   }
   return { ok: true };
 }
@@ -594,67 +630,235 @@ function ensurePrivateMarketFields(state: GameState): void {
 function applyProcurementCost(
   state: GameState,
   faction: number,
-  cost: { raw?: Partial<Record<RawResourceType, number>>; derived?: Partial<Record<string, number>> },
+  cost: ResourceCost,
   x: number,
   y: number,
   preferredCityId?: string
 ): ReturnType<typeof resolveCostWithProcurement> | null {
   ensurePrivateMarketFields(state);
+  const ownedCities = state.cities.filter((c) => c.owner === faction);
+  for (const c of ownedCities) ensureCityStocks(c);
+  syncFactionStockpilesFromCities(state, faction);
+
   const privStock = state.privateStockpiles[faction];
   const autoProc = isAutoProcureEnabled(state, faction);
   const proc = resolveCostWithProcurement(state.stockpiles[faction], privStock, cost, autoProc);
   if (!proc.affordable) return null;
 
-  deductCost(state.stockpiles[faction], proc.stateCost);
-  deductCost(privStock, proc.privateCost);
-  if (proc.procurementCredits > 0) {
-    const city = findRegionCityForTile(state, faction, x, y, preferredCityId);
-    if (city) {
-      city.privateEco.regionalPool = Number(
-        (city.privateEco.regionalPool + proc.procurementCredits).toFixed(1)
-      );
-      city.privateEco.lastStateSalesRevenue = Number(
-        ((city.privateEco.lastStateSalesRevenue ?? 0) + proc.procurementCredits).toFixed(1)
-      );
+  const anchorCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
+  const orderedCities = [...ownedCities].sort((a, b) => {
+    if (anchorCity && a.id === anchorCity.id) return -1;
+    if (anchorCity && b.id === anchorCity.id) return 1;
+    const ra = anchorCity ? findLogisticsRoute(state, [a.x, a.y], [anchorCity.x, anchorCity.y], faction) : null;
+    const rb = anchorCity ? findLogisticsRoute(state, [b.x, b.y], [anchorCity.x, anchorCity.y], faction) : null;
+    if (ra && !rb) return -1;
+    if (!ra && rb) return 1;
+    if (ra && rb && ra.turns !== rb.turns) return ra.turns - rb.turns;
+    return hexDistance(x, y, a.x, a.y, state.width) - hexDistance(x, y, b.x, b.y, state.width);
+  });
+
+  const deductPhysicalFromCities = (
+    sector: 'public' | 'private',
+    matMap: Partial<Record<PhysicalResourceKey, number>>
+  ) => {
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      let rem = matMap[r] ?? 0;
+      if (rem <= 0.001) continue;
+      for (const c of orderedCities) {
+        if (rem <= 0.001) break;
+        const st = sector === 'public' ? c.publicStock : c.privateStock;
+        const have = getStockpilePhysicalValue(st, r);
+        const take = Math.min(rem, have);
+        if (take > 0.001) {
+          addStockpilePhysicalValue(st, r, -take);
+          rem = Number((rem - take).toFixed(2));
+          if (sector === 'private') {
+            const pay = Number((take * getResourceMarketPrice(getPhysicalResourceCategory(r), r)).toFixed(2));
+            c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(1));
+            c.privateEco.lastStateSalesRevenue = Number(
+              ((c.privateEco.lastStateSalesRevenue ?? 0) + pay).toFixed(1)
+            );
+          }
+        }
+      }
+    }
+  };
+
+  deductPhysicalFromCities('public', extractPhysicalCostMap(proc.stateCost));
+  deductPhysicalFromCities('private', extractPhysicalCostMap(proc.privateCost));
+
+  const totalCredits = proc.totalStateCredits;
+  if (totalCredits > 0) {
+    state.stockpiles[faction].derived.credits = Math.max(
+      0,
+      Number((state.stockpiles[faction].derived.credits - totalCredits).toFixed(1))
+    );
+  }
+
+  syncFactionStockpilesFromCities(state, faction);
+  return proc;
+}
+
+function reserveProjectMaterialsInSectorCity(
+  state: GameState,
+  faction: number,
+  cost: ResourceCost,
+  x: number,
+  y: number,
+  preferredCityId?: string,
+  onSite = false
+): {
+  ok: boolean;
+  supplyCityId?: string;
+  requiredMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  reservedMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  deliveredMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  procurementCredits: number;
+} {
+  ensurePrivateMarketFields(state);
+  const supplyCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
+  if (supplyCity) ensureCityStocks(supplyCity);
+  const baseCredits = cost.derived?.credits ?? 0;
+  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < baseCredits) {
+    return {
+      ok: false,
+      requiredMaterials: {},
+      reservedMaterials: {},
+      deliveredMaterials: {},
+      procurementCredits: 0,
+    };
+  }
+
+  const reqMap = extractPhysicalCostMap(cost);
+  const reserved: Partial<Record<PhysicalResourceKey, number>> = {};
+  let procurementCredits = 0;
+  const autoProc = isAutoProcureEnabled(state, faction);
+
+  if (supplyCity) {
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const req = reqMap[r] ?? 0;
+      if (req <= 0.001) continue;
+      const pubHave = getStockpilePhysicalValue(supplyCity.publicStock, r);
+      const fromPub = Math.min(req, pubHave);
+      if (fromPub > 0.001) {
+        addStockpilePhysicalValue(supplyCity.publicStock, r, -fromPub);
+        reserved[r] = Number(((reserved[r] ?? 0) + fromPub).toFixed(2));
+      }
+      const shortfall = Math.max(0, req - fromPub);
+      if (shortfall > 0.01 && autoProc) {
+        const privHave = getStockpilePhysicalValue(supplyCity.privateStock, r);
+        const price = getResourceMarketPrice(getPhysicalResourceCategory(r), r);
+        const remCred = Math.max(
+          0,
+          state.stockpiles[faction].derived.credits - baseCredits - procurementCredits
+        );
+        const maxBuy = price > 0 ? Math.min(shortfall, privHave, remCred / price) : 0;
+        if (maxBuy > 0.01) {
+          addStockpilePhysicalValue(supplyCity.privateStock, r, -maxBuy);
+          const pay = Number((maxBuy * price).toFixed(2));
+          supplyCity.privateEco.regionalPool = Number(
+            (supplyCity.privateEco.regionalPool + pay).toFixed(1)
+          );
+          supplyCity.privateEco.lastStateSalesRevenue = Number(
+            ((supplyCity.privateEco.lastStateSalesRevenue ?? 0) + pay).toFixed(1)
+          );
+          procurementCredits += pay;
+          reserved[r] = Number(((reserved[r] ?? 0) + maxBuy).toFixed(2));
+        }
+      }
     }
   }
-  return proc;
+
+  const totalCredits = Number((baseCredits + procurementCredits).toFixed(1));
+  if (totalCredits > 0) {
+    state.stockpiles[faction].derived.credits = Math.max(
+      0,
+      Number((state.stockpiles[faction].derived.credits - totalCredits).toFixed(1))
+    );
+  }
+
+  const delivered: Partial<Record<PhysicalResourceKey, number>> = onSite ? { ...reserved } : {};
+  syncFactionStockpilesFromCities(state, faction);
+  return {
+    ok: true,
+    supplyCityId: supplyCity?.id,
+    requiredMaterials: reqMap,
+    reservedMaterials: reserved,
+    deliveredMaterials: delivered,
+    procurementCredits: Number(procurementCredits.toFixed(1)),
+  };
 }
 
 function refundProjectWithWages(
   state: GameState,
   faction: number,
-  cost: { raw?: Partial<Record<RawResourceType, number>>; derived?: Partial<Record<string, number>> },
+  cost: ResourceCost,
   turnsDone: number,
   turnsTotal: number,
   x: number,
   y: number,
-  regionCityId?: string
+  regionCityId?: string,
+  opts?: {
+    projectId?: string;
+    reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  }
 ): void {
-  const materialOnly = {
-    raw: cost.raw,
-    derived: cost.derived ? { ...cost.derived, credits: undefined } : undefined,
-  };
-  refundCost(state.stockpiles[faction], materialOnly);
+  const city = findRegionCityForTile(state, faction, x, y, regionCityId);
+  const unspentShare = turnsDone <= 0 ? 1 : Math.max(0, 1 - turnsDone / Math.max(1, turnsTotal));
+
+  // Cancel any in-transit cargo shipments for this project and return cargo to target/source warehouse
+  if (opts?.projectId && state.cargoShipments?.length) {
+    const kept = [];
+    for (const s of state.cargoShipments) {
+      if (s.faction === faction && s.targetProjectId === opts.projectId) {
+        const retCity =
+          state.cities.find((c) => c.id === s.sourceCityId && c.owner === faction) ?? city;
+        if (retCity) {
+          addResourceToCityWarehouse(state, retCity, s.sector, s.resource, s.amount, true);
+        }
+      } else {
+        kept.push(s);
+      }
+    }
+    state.cargoShipments = kept;
+  }
+
+  const matSource = opts?.reservedMaterials ?? extractPhysicalCostMap(cost);
+  if (city) {
+    ensureCityStocks(city);
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const amt = Number(((matSource[r] ?? 0) * unspentShare).toFixed(2));
+      if (amt > 0.01) {
+        addResourceToCityWarehouse(state, city, 'public', r, amt, true);
+      }
+    }
+  } else {
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const amt = Number(((matSource[r] ?? 0) * unspentShare).toFixed(2));
+      if (amt > 0.01) {
+        addStockpilePhysicalValue(state.stockpiles[faction], r, amt);
+      }
+    }
+  }
 
   const credits = cost.derived?.credits ?? 0;
-  if (credits <= 0) return;
-  const city = findRegionCityForTile(state, faction, x, y, regionCityId);
-  if (!city) {
-    state.stockpiles[faction].derived.credits = Number(
-      (state.stockpiles[faction].derived.credits + credits).toFixed(1)
-    );
-    return;
+  if (credits > 0) {
+    if (!city) {
+      state.stockpiles[faction].derived.credits = Number(
+        (state.stockpiles[faction].derived.credits + credits * unspentShare).toFixed(1)
+      );
+    } else {
+      const targetRefund = Number((credits * unspentShare).toFixed(1));
+      const reclaimable = Math.min(city.privateEco.citizenCredits, targetRefund);
+      city.privateEco.citizenCredits = Number(
+        (city.privateEco.citizenCredits - reclaimable).toFixed(1)
+      );
+      state.stockpiles[faction].derived.credits = Number(
+        (state.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
+      );
+    }
   }
-  const unspentShare = turnsDone <= 0 ? 1 : Math.max(0, 1 - turnsDone / Math.max(1, turnsTotal));
-  const targetRefund = Number((credits * unspentShare).toFixed(1));
-  const reclaimable = Math.min(city.privateEco.citizenCredits, targetRefund);
-  city.privateEco.citizenCredits = Number(
-    (city.privateEco.citizenCredits - reclaimable).toFixed(1)
-  );
-  state.stockpiles[faction].derived.credits = Number(
-    (state.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
-  );
+  syncFactionStockpilesFromCities(state, faction);
 }
 
 function applyResolvedBattle(
@@ -965,10 +1169,31 @@ function moveUnitStepToTile(
       city.owner !== unit.owner &&
       unit.type !== 'art'
     ) {
+      const prevOwner = city.owner;
       city.owner = unit.owner;
       city.pendingDemolishes = {};
+      city.construction = null;
       city.pop = Math.max(500, Math.round(city.pop * 0.85));
       tile.road = Math.max(1, tile.road) as RoadTier;
+      ensureCityStocks(city);
+      if (next.cargoShipments?.length) {
+        for (const s of next.cargoShipments) {
+          if (s.faction === prevOwner && s.targetCityId === city.id) {
+            const srcCity = next.cities.find((c) => c.id === s.sourceCityId && c.owner === prevOwner);
+            if (srcCity) {
+              s.targetCityId = srcCity.id;
+              s.targetX = srcCity.x;
+              s.targetY = srcCity.y;
+              s.purpose = 'city_order';
+              s.targetProjectId = undefined;
+            } else {
+              s.stalled = true;
+              s.stallReason = 'Город захвачен';
+            }
+          }
+        }
+      }
+      syncFactionStockpilesFromCities(next);
       next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
     }
   }
@@ -1127,41 +1352,89 @@ function refillUnitSupplies(
   faction: number,
   logistics: LogisticsSnapshot
 ): void {
-  const sp = next.stockpiles[faction];
+  const ownedCities = next.cities.filter((c) => c.owner === faction);
+  for (const c of ownedCities) {
+    ensureCityStocks(c);
+    if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(next, c);
+  }
+  const routeCache = new Map<string, ReturnType<typeof findLogisticsRoute>>();
+
+  const drawFromReachableCities = (
+    u: Unit,
+    res: 'food' | 'ammo' | 'fuel',
+    need: number
+  ): number => {
+    if (need <= 0.001) return 0;
+    const hex = hexKey(u.x, u.y);
+    const info = logistics.hexes[hex];
+    const inOwnedCity = ownedCities.find((c) => c.x === u.x && c.y === u.y);
+    if (!(info?.inSupply) && !inOwnedCity) return 0;
+
+    const tileRegionId = next.tiles[u.y * next.width + u.x]?.regionCityId;
+    const candidates: { city: City; dist: number }[] = [];
+    for (const c of ownedCities) {
+      if (getStockpilePhysicalValue(c.publicStock, res) <= 0.001) continue;
+      if (c.x === u.x && c.y === u.y) {
+        candidates.push({ city: c, dist: 0 });
+        continue;
+      }
+      const cacheKey = `${c.id}->${u.x},${u.y}`;
+      let route = routeCache.get(cacheKey);
+      if (route === undefined) {
+        route = findLogisticsRoute(next, [c.x, c.y], [u.x, u.y], faction);
+        routeCache.set(cacheKey, route);
+      }
+      if (route) {
+        const regionBias = c.id === tileRegionId ? -0.2 : 0;
+        candidates.push({ city: c, dist: route.turns + regionBias });
+      }
+    }
+    candidates.sort((a, b) => a.dist - b.dist);
+
+    let remaining = need;
+    let supplied = 0;
+    for (const cand of candidates) {
+      if (remaining <= 0.001) break;
+      const avail = getStockpilePhysicalValue(cand.city.publicStock, res);
+      const take = Math.min(remaining, avail);
+      if (take > 0.001) {
+        addStockpilePhysicalValue(cand.city.publicStock, res, -take);
+        cand.city.logisticsStats!.publicCons[res] = Number(
+          ((cand.city.logisticsStats!.publicCons[res] ?? 0) + take).toFixed(2)
+        );
+        remaining -= take;
+        supplied += take;
+      }
+    }
+    return Number(supplied.toFixed(2));
+  };
+
   for (const u of next.units) {
     if (u.owner !== faction) continue;
-    const hex = hexKey(u.x, u.y);
-    const inSupply =
-      (logistics.hexes[hex]?.inSupply ?? false) ||
-      next.cities.some((c) => c.x === u.x && c.y === u.y && c.owner === faction);
-    if (!inSupply) continue;
-
     const model = getUnitModel(next, u);
     const cap = model.supplyCapacity * (u.size / Math.max(1, model.fullSize));
 
     const needFood = Math.max(0, cap - u.food);
-    if (needFood > 0 && sp.derived.food > 0) {
-      const give = Math.min(needFood, sp.derived.food);
-      sp.derived.food = Number((sp.derived.food - give).toFixed(2));
-      u.food = Number((u.food + give).toFixed(2));
+    if (needFood > 0) {
+      const give = drawFromReachableCities(u, 'food', needFood);
+      if (give > 0) u.food = Number((u.food + give).toFixed(2));
     }
 
     const needAmmo = Math.max(0, cap - u.ammo);
-    if (needAmmo > 0 && sp.derived.ammo > 0) {
-      const give = Math.min(needAmmo, sp.derived.ammo);
-      sp.derived.ammo = Number((sp.derived.ammo - give).toFixed(2));
-      u.ammo = Number((u.ammo + give).toFixed(2));
+    if (needAmmo > 0) {
+      const give = drawFromReachableCities(u, 'ammo', needAmmo);
+      if (give > 0) u.ammo = Number((u.ammo + give).toFixed(2));
     }
 
     if (model.fuelPerMove > 0) {
       const needFuel = Math.max(0, cap - u.fuel);
-      if (needFuel > 0 && sp.derived.fuel > 0) {
-        const give = Math.min(needFuel, sp.derived.fuel);
-        sp.derived.fuel = Number((sp.derived.fuel - give).toFixed(2));
-        u.fuel = Number((u.fuel + give).toFixed(2));
+      if (needFuel > 0) {
+        const give = drawFromReachableCities(u, 'fuel', needFuel);
+        if (give > 0) u.fuel = Number((u.fuel + give).toFixed(2));
       }
     }
   }
+  syncFactionStockpilesFromCities(next, faction);
 }
 
 function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): void {
@@ -1242,12 +1515,27 @@ function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): 
 }
 
 function beginActiveFactionTurn(next: GameState, active: number): void {
-  processTrainingAndReturns(next, active);
-  advanceConstructionTurn(next, active);
-  applyEconomyTurn(next, active);
+  for (const c of next.cities) {
+    if (c.owner !== active) continue;
+    ensureCityStocks(c);
+    if (!c.logisticsStats) {
+      c.logisticsStats = createEmptyCityLogisticsStats(next, c);
+    } else {
+      c.logisticsStats.imports = {};
+      c.logisticsStats.exports = {};
+      c.logisticsStats.publicCons = {};
+      c.logisticsStats.overflowBlocked = {};
+      c.logisticsStats.overflowSold = {};
+    }
+  }
+
+  advanceCargoShipments(next, active);
   const supLogi = computeFactionLogistics(next, active);
+  processTrainingAndReturns(next, active);
   autoReinforceUnits(next, active, supLogi);
   refillUnitSupplies(next, active, supLogi);
+  advanceConstructionTurn(next, active);
+  applyEconomyTurn(next, active);
 
   for (const u of next.units) {
     if (u.owner !== active) continue;
@@ -1297,21 +1585,22 @@ function runBasicAI(state: GameState, faction: number): void {
     const bt = depositBuildingType(depositTile);
     const plan = findAutoRoadPlan(state, depositTile.x, depositTile.y, faction, 'steel');
     const totalCost = addResourceCosts(HEX_BUILDING_DEFS[bt].cost, plan.cost);
-    deductCost(sp, totalCost);
-    payBuilderWages(state, faction, depositTile.x, depositTile.y, totalCost.derived?.credits ?? 0);
-    depositTile.buildings.push({
-      id: `ai-${depositTile.x}-${depositTile.y}-${state.turn}-${depositTile.buildings.length}`,
-      type: bt,
-      level: 1,
-      builtTurn: state.turn,
-      ownership: 'public',
-    });
-    for (const rt of plan.neededTiles) {
-      if (rt.owner !== faction) continue;
-      rt.road = Math.max(1, rt.road) as RoadTier;
-      rt.roadProject = null;
+    if (applyProcurementCost(state, faction, totalCost, depositTile.x, depositTile.y, depositTile.regionCityId ?? undefined)) {
+      payBuilderWages(state, faction, depositTile.x, depositTile.y, totalCost.derived?.credits ?? 0);
+      depositTile.buildings.push({
+        id: `ai-${depositTile.x}-${depositTile.y}-${state.turn}-${depositTile.buildings.length}`,
+        type: bt,
+        level: 1,
+        builtTurn: state.turn,
+        ownership: 'public',
+      });
+      for (const rt of plan.neededTiles) {
+        if (rt.owner !== faction) continue;
+        rt.road = Math.max(1, rt.road) as RoadTier;
+        rt.roadProject = null;
+      }
+      reclaimTerritory(state);
     }
-    reclaimTerritory(state);
   } else {
     const forestTile = state.tiles.find((t) => {
       if (
@@ -1328,21 +1617,22 @@ function runBasicAI(state: GameState, faction: number): void {
     if (forestTile) {
       const plan = findAutoRoadPlan(state, forestTile.x, forestTile.y, faction, 'steel');
       const totalCost = addResourceCosts(HEX_BUILDING_DEFS.sawmill.cost, plan.cost);
-      deductCost(sp, totalCost);
-      payBuilderWages(state, faction, forestTile.x, forestTile.y, totalCost.derived?.credits ?? 0);
-      forestTile.buildings.push({
-        id: `ai-${forestTile.x}-${forestTile.y}-${state.turn}-${forestTile.buildings.length}`,
-        type: 'sawmill',
-        level: 1,
-        builtTurn: state.turn,
-        ownership: 'public',
-      });
-      for (const rt of plan.neededTiles) {
-        if (rt.owner !== faction) continue;
-        rt.road = Math.max(1, rt.road) as RoadTier;
-        rt.roadProject = null;
+      if (applyProcurementCost(state, faction, totalCost, forestTile.x, forestTile.y, forestTile.regionCityId ?? undefined)) {
+        payBuilderWages(state, faction, forestTile.x, forestTile.y, totalCost.derived?.credits ?? 0);
+        forestTile.buildings.push({
+          id: `ai-${forestTile.x}-${forestTile.y}-${state.turn}-${forestTile.buildings.length}`,
+          type: 'sawmill',
+          level: 1,
+          builtTurn: state.turn,
+          ownership: 'public',
+        });
+        for (const rt of plan.neededTiles) {
+          if (rt.owner !== faction) continue;
+          rt.road = Math.max(1, rt.road) as RoadTier;
+          rt.roadProject = null;
+        }
+        reclaimTerritory(state);
       }
-      reclaimTerritory(state);
     }
   }
 
@@ -1361,21 +1651,21 @@ function runBasicAI(state: GameState, faction: number): void {
     const curResPop = getTotalReservePopulation(state, faction);
     if (infReserve < infModel.step * 2 && curResPop + infModel.step <= maxResPop) {
       const stepCost = getModelStepsCost(infModel, 1);
-      if (canAffordCost(sp, stepCost) && ownedCities[0].pop - infModel.step >= 800) {
-        deductCost(sp, stepCost);
-        // Reserve training credits are paid to local instructors and workers.
-        payBuilderWages(state, faction, ownedCities[0].x, ownedCities[0].y, stepCost.derived?.credits ?? 0, ownedCities[0].id);
-        ownedCities[0].pop -= infModel.step;
-        state.trainingQueue.push({
-          id: state.nextOrderId++,
-          faction,
-          modelId: infModel.id,
-          amount: infModel.step,
-          turnsLeft: getTrainingTurns(infModel),
-          cost: stepCost,
-          popReserved: infModel.step,
-          cityId: ownedCities[0].id,
-        });
+      if (canAffordCost(state.stockpiles[faction], stepCost) && ownedCities[0].pop - infModel.step >= 800) {
+        if (applyProcurementCost(state, faction, stepCost, ownedCities[0].x, ownedCities[0].y, ownedCities[0].id)) {
+          payBuilderWages(state, faction, ownedCities[0].x, ownedCities[0].y, stepCost.derived?.credits ?? 0, ownedCities[0].id);
+          ownedCities[0].pop -= infModel.step;
+          state.trainingQueue.push({
+            id: state.nextOrderId++,
+            faction,
+            modelId: infModel.id,
+            amount: infModel.step,
+            turnsLeft: getTrainingTurns(infModel),
+            cost: stepCost,
+            popReserved: infModel.step,
+            cityId: ownedCities[0].id,
+          });
+        }
       }
     }
   }
@@ -1534,41 +1824,52 @@ export function gameReducer(
       if (!check.ok) return state;
       const def = HEX_BUILDING_DEFS[action.building];
       const resolved = resolveHexBuildWithRoad(next, tile, def, preferredMat, faction);
-      if (!resolved.affordable) return state;
-      const proc = applyProcurementCost(
-        next,
-        faction,
-        resolved.totalCost,
-        tile.x,
-        tile.y,
-        tile.regionCityId ?? undefined
-      );
-      if (!proc) return state;
-
+      const onSite = next.cities.some((c) => c.owner === faction && c.x === tile.x && c.y === tile.y);
       const roadPlan = resolved.roadPlan;
 
-      const buildingCredits = resolved.buildingCost.derived?.credits ?? 0;
+      const bRes = reserveProjectMaterialsInSectorCity(
+        next,
+        faction,
+        resolved.buildingCost,
+        tile.x,
+        tile.y,
+        tile.regionCityId ?? undefined,
+        onSite
+      );
+      if (!bRes.ok) return state;
+
+      // Reserve roads separately if needed
+      let totalProcCredits = bRes.procurementCredits;
+      let totalWages = resolved.buildingCost.derived?.credits ?? 0;
+
+      const uniqueSuffix = `${tile.buildings.length + tile.buildingProjects.length}-${Math.random().toString(36).slice(2, 6)}`;
+      const projId = `b-${tile.x}-${tile.y}-${next.turn}-${uniqueSuffix}`;
       const bRegionId = payBuilderWages(
         next,
         faction,
         tile.x,
         tile.y,
-        buildingCredits,
-        tile.regionCityId ?? undefined
+        totalWages,
+        bRes.supplyCityId ?? tile.regionCityId ?? undefined
       );
 
-      const uniqueSuffix = `${tile.buildings.length + tile.buildingProjects.length}-${Math.random().toString(36).slice(2, 6)}`;
       tile.buildingProjects.push({
-        id: `b-${tile.x}-${tile.y}-${next.turn}-${uniqueSuffix}`,
+        id: projId,
         faction,
         kind: 'building',
         buildingType: action.building,
         ownership: 'public',
         regionCityId: bRegionId,
+        supplyCityId: bRes.supplyCityId ?? bRegionId,
         turnsDone: 0,
         turnsTotal: resolved.buildTurns,
         materialsTotal: computeCostMaterialWeight(resolved.buildingCost),
-        materialsDelivered: 0,
+        materialsDelivered: onSite
+          ? Math.round(Object.values(bRes.deliveredMaterials).reduce((s, v) => s + (v ?? 0), 0))
+          : 0,
+        requiredMaterials: bRes.requiredMaterials,
+        reservedMaterials: bRes.reservedMaterials,
+        deliveredMaterials: bRes.deliveredMaterials,
         cost: resolved.buildingCost,
         resource: action.resource,
         material: resolved.material,
@@ -1579,13 +1880,25 @@ export function gameReducer(
         const roadMat = computeCostMaterialWeight(roadSpec.cost);
         const roadCredits = roadSpec.cost.derived?.credits ?? 0;
         for (const rt of roadPlan.neededTiles) {
+          const rRes = reserveProjectMaterialsInSectorCity(
+            next,
+            faction,
+            roadSpec.cost,
+            rt.x,
+            rt.y,
+            rt.regionCityId ?? undefined,
+            false
+          );
+          if (!rRes.ok) break;
+          totalProcCredits += rRes.procurementCredits;
+          totalWages += roadCredits;
           const rRegionId = payBuilderWages(
             next,
             faction,
             rt.x,
             rt.y,
             roadCredits,
-            rt.regionCityId ?? undefined
+            rRes.supplyCityId ?? rt.regionCityId ?? undefined
           );
           rt.roadProject = {
             id: `r-${rt.x}-${rt.y}-${next.turn}`,
@@ -1594,14 +1907,19 @@ export function gameReducer(
             targetRoad: 1,
             material: roadSpec.material,
             regionCityId: rRegionId,
+            supplyCityId: rRes.supplyCityId ?? rRegionId,
             turnsDone: 0,
             turnsTotal: roadSpec.buildTurns,
             materialsTotal: roadMat,
             materialsDelivered: 0,
+            requiredMaterials: rRes.requiredMaterials,
+            reservedMaterials: rRes.reservedMaterials,
+            deliveredMaterials: rRes.deliveredMaterials,
             cost: roadSpec.cost,
           };
         }
       }
+
       const resLabel =
         action.building === 'deep_extractor' && action.resource
           ? ` [${RAW_RESOURCE_META[action.resource].symbol}]`
@@ -1611,10 +1929,9 @@ export function gameReducer(
         roadPlan.neededTiles.length > 0
           ? ` + автодорога (${roadPlan.neededTiles.length} гекс.)`
           : '';
-      const totalWages = resolved.totalCost.derived?.credits ?? 0;
       const wageNote = totalWages > 0 ? ` · з/п жителям +${totalWages}` : '';
       const procNote =
-        proc.procurementCredits > 0 ? ` · докупка с рынка ${proc.procurementCredits} Кред` : '';
+        totalProcCredits > 0 ? ` · докупка с рынка ${totalProcCredits.toFixed(1)} Кред` : '';
       next.log.push(
         `Заложено: ${def.name}${resLabel}${matLabel} (${tile.x}, ${tile.y}) · ${resolved.buildTurns} ход.${roadNote}${wageNote}${procNote}`
       );
@@ -1650,25 +1967,27 @@ export function gameReducer(
         getPrivateStockpile(next, faction),
         isAutoProcureEnabled(next, faction)
       );
-      if (!resolved || !resolved.affordable) return state;
-
-      const proc = applyProcurementCost(
+      if (!resolved) return state;
+      const onSite = next.cities.some((c) => c.owner === faction && c.x === tile.x && c.y === tile.y);
+      const uRes = reserveProjectMaterialsInSectorCity(
         next,
         faction,
-        resolved.totalCost,
+        resolved.buildingCost,
         tile.x,
         tile.y,
-        tile.regionCityId ?? undefined
+        tile.regionCityId ?? undefined,
+        onSite
       );
-      if (!proc) return state;
-      const upgradeCredits = resolved.totalCost.derived?.credits ?? 0;
+      if (!uRes.ok) return state;
+
+      const upgradeCredits = resolved.buildingCost.derived?.credits ?? 0;
       const uRegionId = payBuilderWages(
         next,
         faction,
         tile.x,
         tile.y,
         upgradeCredits,
-        tile.regionCityId ?? undefined
+        uRes.supplyCityId ?? tile.regionCityId ?? undefined
       );
       tile.buildingProjects.push({
         id: `u-${building.id}-${next.turn}`,
@@ -1679,16 +1998,22 @@ export function gameReducer(
         targetLevel: nextLevel,
         ownership: 'public',
         regionCityId: uRegionId,
+        supplyCityId: uRes.supplyCityId ?? uRegionId,
         turnsDone: 0,
         turnsTotal: resolved.buildTurns,
         materialsTotal: computeCostMaterialWeight(resolved.buildingCost),
-        materialsDelivered: 0,
+        materialsDelivered: onSite
+          ? Math.round(Object.values(uRes.deliveredMaterials).reduce((s, v) => s + (v ?? 0), 0))
+          : 0,
+        requiredMaterials: uRes.requiredMaterials,
+        reservedMaterials: uRes.reservedMaterials,
+        deliveredMaterials: uRes.deliveredMaterials,
         cost: resolved.buildingCost,
         material: resolved.material,
       });
       const matLabel = resolved.material === 'timber' ? ' (дерево)' : '';
       const wageNote = upgradeCredits > 0 ? ` · з/п жителям +${upgradeCredits}` : '';
-      const procNote = proc.procurementCredits > 0 ? ` · рынок +${proc.procurementCredits}` : '';
+      const procNote = uRes.procurementCredits > 0 ? ` · рынок +${uRes.procurementCredits}` : '';
       next.log.push(
         `Модернизация ${def.name} до ур. ${nextLevel}${matLabel} (${resolved.buildTurns} ход.)${wageNote}${procNote}`
       );
@@ -1716,7 +2041,8 @@ export function gameReducer(
             proj.turnsTotal,
             tile.x,
             tile.y,
-            proj.regionCityId ?? tile.regionCityId ?? undefined
+            proj.supplyCityId ?? proj.regionCityId ?? tile.regionCityId ?? undefined,
+            { projectId: proj.id, reservedMaterials: proj.reservedMaterials }
           );
           tile.buildingProjects.splice(idx, 1);
           next.log.push(`Стройка объекта отменена (${tile.x}, ${tile.y})`);
@@ -1735,7 +2061,8 @@ export function gameReducer(
           rp.turnsTotal,
           tile.x,
           tile.y,
-          rp.regionCityId ?? tile.regionCityId ?? undefined
+          rp.supplyCityId ?? rp.regionCityId ?? tile.regionCityId ?? undefined,
+          { projectId: rp.id, reservedMaterials: rp.reservedMaterials }
         );
         tile.roadProject = null;
         next.log.push(`Прокладка дороги отменена (${tile.x}, ${tile.y})`);
@@ -1793,7 +2120,8 @@ export function gameReducer(
               p.turnsTotal,
               tile.x,
               tile.y,
-              p.regionCityId ?? tile.regionCityId ?? undefined
+              p.supplyCityId ?? p.regionCityId ?? tile.regionCityId ?? undefined,
+              { projectId: p.id, reservedMaterials: p.reservedMaterials }
             );
           }
           return false;
@@ -1874,6 +2202,8 @@ export function gameReducer(
           upgradeCredits,
           tile.regionCityId ?? undefined
         );
+        const reqNat = extractPhysicalCostMap(res.upgradeCost);
+        const onSiteNat = next.cities.some((c) => c.owner === faction && c.x === tile.x && c.y === tile.y);
         tile.buildingProjects.push({
           id: `u-${pubPartner.id}-${next.turn}`,
           faction,
@@ -1883,10 +2213,16 @@ export function gameReducer(
           targetLevel: res.targetLevel,
           ownership: 'public',
           regionCityId: uRegionId,
+          supplyCityId: uRegionId ?? tile.regionCityId ?? undefined,
           turnsDone: 0,
           turnsTotal: res.buildTurns,
           materialsTotal: computeCostMaterialWeight(res.upgradeCost),
-          materialsDelivered: 0,
+          materialsDelivered: onSiteNat
+            ? Math.round(Object.values(reqNat).reduce((s, v) => s + (v ?? 0), 0))
+            : 0,
+          requiredMaterials: reqNat,
+          reservedMaterials: { ...reqNat },
+          deliveredMaterials: onSiteNat ? { ...reqNat } : {},
           cost: res.upgradeCost,
           material: res.material,
         });
@@ -1972,7 +2308,8 @@ export function gameReducer(
           tile.roadProject.turnsTotal,
           tile.x,
           tile.y,
-          tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined
+          tile.roadProject.supplyCityId ?? tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined,
+          { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials }
         );
       }
       const resolved = resolveRoadMaterial(
@@ -1982,17 +2319,17 @@ export function gameReducer(
         getPrivateStockpile(next, faction),
         isAutoProcureEnabled(next, faction)
       );
-      if (!resolved.affordable) return state;
       const meta = ROAD_META[action.tier];
-      const proc = applyProcurementCost(
+      const rRes = reserveProjectMaterialsInSectorCity(
         next,
         faction,
         resolved.cost,
         tile.x,
         tile.y,
-        tile.regionCityId ?? undefined
+        tile.regionCityId ?? undefined,
+        false
       );
-      if (!proc) return state;
+      if (!rRes.ok) return state;
       const roadCredits = resolved.cost.derived?.credits ?? 0;
       const rRegionId = payBuilderWages(
         next,
@@ -2000,7 +2337,7 @@ export function gameReducer(
         tile.x,
         tile.y,
         roadCredits,
-        tile.regionCityId ?? undefined
+        rRes.supplyCityId ?? tile.regionCityId ?? undefined
       );
       tile.roadProject = {
         id: `r-${tile.x}-${tile.y}-${next.turn}`,
@@ -2009,10 +2346,14 @@ export function gameReducer(
         targetRoad: action.tier,
         material: resolved.material,
         regionCityId: rRegionId,
+        supplyCityId: rRes.supplyCityId ?? rRegionId,
         turnsDone: 0,
         turnsTotal: resolved.buildTurns,
         materialsTotal: computeCostMaterialWeight(resolved.cost),
         materialsDelivered: 0,
+        requiredMaterials: rRes.requiredMaterials,
+        reservedMaterials: rRes.reservedMaterials,
+        deliveredMaterials: rRes.deliveredMaterials,
         cost: resolved.cost,
       };
       const wageNote = roadCredits > 0 ? ` · з/п жителям +${roadCredits}` : '';
@@ -2027,7 +2368,6 @@ export function gameReducer(
       const prefMat: BuildMaterial = action.material ?? 'steel';
       let queuedCount = 0;
       let totalRoadCredits = 0;
-      const queuedTiles: HexTile[] = [];
       for (const [rx, ry] of action.path) {
         const tile = next.tiles[ry * next.width + rx];
         if (!tile) break;
@@ -2043,7 +2383,9 @@ export function gameReducer(
           getPrivateStockpile(next, faction),
           isAutoProcureEnabled(next, faction)
         );
-        if (!resolved.affordable) break;
+        if ((next.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < (resolved.cost.derived?.credits ?? 0)) {
+          break;
+        }
         if (tile.roadProject && !tile.roadProject.fundedByPool) {
           refundProjectWithWages(
             next,
@@ -2053,49 +2395,50 @@ export function gameReducer(
             tile.roadProject.turnsTotal,
             tile.x,
             tile.y,
-            tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined
+            tile.roadProject.supplyCityId ?? tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined,
+            { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials }
           );
         }
-        const proc = applyProcurementCost(
+        const rRes = reserveProjectMaterialsInSectorCity(
           next,
           faction,
           resolved.cost,
           tile.x,
           tile.y,
-          tile.regionCityId ?? undefined
+          tile.regionCityId ?? undefined,
+          false
         );
-        if (!proc) break;
-        // Each queued road project pays its construction credits to local workers.
-        payBuilderWages(next, faction, tile.x, tile.y, resolved.cost.derived?.credits ?? 0, tile.regionCityId ?? undefined);
+        if (!rRes.ok) break;
+        const roadCredits = resolved.cost.derived?.credits ?? 0;
+        const rRegionId = payBuilderWages(
+          next,
+          faction,
+          tile.x,
+          tile.y,
+          roadCredits,
+          rRes.supplyCityId ?? tile.regionCityId ?? undefined
+        );
         tile.roadProject = {
           id: `r-${tile.x}-${tile.y}-${next.turn}`,
           faction,
           kind: 'road',
           targetRoad: action.tier,
           material: resolved.material,
+          regionCityId: rRegionId,
+          supplyCityId: rRes.supplyCityId ?? rRegionId,
           turnsDone: 0,
           turnsTotal: resolved.buildTurns,
           materialsTotal: computeCostMaterialWeight(resolved.cost),
           materialsDelivered: 0,
+          requiredMaterials: rRes.requiredMaterials,
+          reservedMaterials: rRes.reservedMaterials,
+          deliveredMaterials: rRes.deliveredMaterials,
           cost: resolved.cost,
         };
-        queuedTiles.push(tile);
+        totalRoadCredits += roadCredits;
         queuedCount++;
       }
       if (queuedCount === 0) return state;
-      for (const qt of queuedTiles) {
-        const credits = qt.roadProject?.cost.derived?.credits ?? 0;
-        const rRegionId = payBuilderWages(
-          next,
-          faction,
-          qt.x,
-          qt.y,
-          credits,
-          qt.regionCityId ?? undefined
-        );
-        if (qt.roadProject) qt.roadProject.regionCityId = rRegionId;
-        totalRoadCredits += credits;
-      }
       const wageNote = totalRoadCredits > 0 ? ` · з/п жителям +${totalRoadCredits}` : '';
       next.log.push(`Заложена ${meta.name}: ${queuedCount} гекс. (${meta.buildTurns} ход.)${wageNote}`);
       next.log = next.log.slice(-10);
@@ -2115,22 +2458,34 @@ export function gameReducer(
         getPrivateStockpile(next, faction),
         isAutoProcureEnabled(next, faction)
       );
-      if (!resolved.affordable) return state;
-      const proc = applyProcurementCost(next, faction, resolved.totalCost, city.x, city.y, city.id);
-      if (!proc) return state;
-      const cityCredits = resolved.totalCost.derived?.credits ?? 0;
+      const cRes = reserveProjectMaterialsInSectorCity(
+        next,
+        faction,
+        resolved.buildingCost,
+        city.x,
+        city.y,
+        city.id,
+        true
+      );
+      if (!cRes.ok) return state;
+      const cityCredits = resolved.buildingCost.derived?.credits ?? 0;
       payBuilderWages(next, faction, city.x, city.y, cityCredits, city.id);
       city.construction = {
+        id: `cproj-${city.id}-${next.turn}`,
         building: action.building,
         turnsDone: 0,
         turnsTotal: resolved.buildTurns,
         cost: resolved.buildingCost,
         fundedByPrivate: false,
         material: resolved.material,
+        supplyCityId: city.id,
+        requiredMaterials: cRes.requiredMaterials,
+        reservedMaterials: cRes.reservedMaterials,
+        deliveredMaterials: cRes.deliveredMaterials,
       };
       const matLabel = resolved.material === 'timber' ? ' (дерево)' : '';
       const wageNote = cityCredits > 0 ? ` · з/п жителям +${cityCredits}` : '';
-      const procNote = proc.procurementCredits > 0 ? ` · рынок +${proc.procurementCredits}` : '';
+      const procNote = cRes.procurementCredits > 0 ? ` · рынок +${cRes.procurementCredits}` : '';
       next.log.push(`${city.name}: заложено «${def.name}»${matLabel} (${resolved.buildTurns} ход.)${wageNote}${procNote}`);
       next.log = next.log.slice(-10);
       return next;
@@ -2224,7 +2579,11 @@ export function gameReducer(
         city.construction.turnsTotal,
         city.x,
         city.y,
-        city.id
+        city.construction.supplyCityId ?? city.id,
+        {
+          projectId: city.construction.id,
+          reservedMaterials: city.construction.reservedMaterials,
+        }
       );
       city.construction = null;
       next.log.push(`${city.name}: строительство отменено`);
@@ -2388,12 +2747,24 @@ export function gameReducer(
       if (idx < 0) return state;
       const order = next.trainingQueue[idx];
       const halfCost = getHalfResourceCost(order.cost);
-      // Refund half of the material cost. Credit costs were paid as wages, so
-      // reclaim them only from the recipients' remaining cash to avoid creating money.
-      refundCost(next.stockpiles[faction], {
-        raw: halfCost.raw,
-        derived: halfCost.derived ? { ...halfCost.derived, credits: undefined } : undefined,
-      });
+      const targetCity =
+        (order.cityId ? next.cities.find((c) => c.id === order.cityId && c.owner === faction) : undefined) ??
+        next.cities.find((c) => c.owner === faction && c.isCapital) ??
+        next.cities.find((c) => c.owner === faction);
+      // Refund half of the material cost into local sector warehouse
+      if (targetCity) {
+        ensureCityStocks(targetCity);
+        const matMap = extractPhysicalCostMap(halfCost);
+        for (const r of PHYSICAL_RESOURCE_KEYS) {
+          const amt = matMap[r] ?? 0;
+          if (amt > 0.01) addResourceToCityWarehouse(next, targetCity, 'public', r, amt, true);
+        }
+      } else {
+        refundCost(next.stockpiles[faction], {
+          raw: halfCost.raw,
+          derived: halfCost.derived ? { ...halfCost.derived, credits: undefined } : undefined,
+        });
+      }
       const wageCity = order.cityId
         ? next.cities.find((c) => c.id === order.cityId && c.owner === faction)
         : undefined;
@@ -2408,20 +2779,66 @@ export function gameReducer(
             (next.stockpiles[faction].derived.credits + reclaimable).toFixed(1)
           );
         } else if (!order.cityId) {
-          // Legacy orders predate wage transfers; their credit cost was never paid to citizens.
           next.stockpiles[faction].derived.credits = Number(
             (next.stockpiles[faction].derived.credits + creditRefundTarget).toFixed(1)
           );
         }
       }
-      const targetCity =
-        next.cities.find((c) => c.owner === faction && c.isCapital) ??
-        next.cities.find((c) => c.owner === faction);
       if (targetCity) {
         targetCity.pop += order.popReserved;
       }
       next.trainingQueue.splice(idx, 1);
+      syncFactionStockpilesFromCities(next, faction);
       next.log.push(`Заказ резерва отменён (возврат 50% ресурсов и ${order.popReserved} чел.)`);
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'CRAFT_ARTISANAL_AMMO': {
+      if (state.phase !== 'play' || state.winner !== null) return state;
+      const amount = action.amount;
+      if (
+        !Number.isInteger(amount) ||
+        amount < ARTISANAL_AMMO_STEP ||
+        amount % ARTISANAL_AMMO_STEP !== 0
+      ) {
+        return state;
+      }
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const ownedCities = next.cities
+        .filter((c) => c.owner === faction)
+        .sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop);
+      const targetCity = ownedCities[0];
+      if (!targetCity) return state;
+
+      const steelNeed = amount * ARTISANAL_AMMO_STEEL_PER_UNIT;
+      const creditCost = (amount / ARTISANAL_AMMO_STEP) * ARTISANAL_AMMO_CREDITS_PER_10;
+      const cost = { derived: { steel: steelNeed, credits: creditCost } };
+
+      const proc = applyProcurementCost(
+        next,
+        faction,
+        cost,
+        targetCity.x,
+        targetCity.y,
+        targetCity.id
+      );
+      if (!proc) return state;
+
+      payBuilderWages(
+        next,
+        faction,
+        targetCity.x,
+        targetCity.y,
+        creditCost,
+        targetCity.id
+      );
+
+      addResourceToCityWarehouse(next, targetCity, 'public', 'ammo', amount, true);
+      syncFactionStockpilesFromCities(next, faction);
+      next.log.push(
+        `Кустарное производство: +${amount} Боепр (−${steelNeed} Стали, ${creditCost} Кред → зарплата ${targetCity.name})`
+      );
       next.log = next.log.slice(-10);
       return next;
     }
@@ -2666,6 +3083,31 @@ export function gameReducer(
       next.log = next.log.slice(-10);
       return next;
     }
+    case 'SET_CITY_OVERFLOW_MODE': {
+      const next = structuredClone(state);
+      const city = next.cities.find((c) => c.id === action.cityId);
+      if (!city || city.owner !== next.currentFaction) return state;
+      ensureCityStocks(city);
+      city.overflowMode = action.mode;
+      next.log.push(
+        `${city.name}: режим переполнения склада — ${action.mode === 'sell' ? 'Автосбыт излишков' : 'Блокировка приёма'}`
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'UPDATE_CITY_AUTO_ORDERS': {
+      const next = structuredClone(state);
+      const city = next.cities.find((c) => c.id === action.cityId);
+      if (!city || city.owner !== next.currentFaction) return state;
+      ensureCityStocks(city);
+      const prev = city.autoOrderConfig ?? { enabled: true, criticalTurns: 3, normalTurns: 2 };
+      city.autoOrderConfig = {
+        enabled: action.patch.enabled ?? prev.enabled,
+        criticalTurns: Math.max(1, Math.min(8, Math.round(action.patch.criticalTurns ?? prev.criticalTurns))),
+        normalTurns: Math.max(1, Math.min(8, Math.round(action.patch.normalTurns ?? prev.normalTurns))),
+      };
+      return next;
+    }
     case 'TOGGLE_AUTO_PROCURE': {
       const next = structuredClone(state);
       ensurePrivateMarketFields(next);
@@ -2736,81 +3178,116 @@ export function gameReducer(
       ensurePrivateMarketFields(next);
       const faction = next.currentFaction;
       if (action.amount <= 0) return state;
-      const stateSp = next.stockpiles[faction];
-      const privSp = next.privateStockpiles[faction];
-      const price = getResourceMarketPrice(action.category, action.resource);
       const ownedCities = next.cities.filter((c) => c.owner === faction);
       if (ownedCities.length === 0) return state;
+      for (const c of ownedCities) ensureCityStocks(c);
+      syncFactionStockpilesFromCities(next, faction);
+
+      const stateSp = next.stockpiles[faction];
+      const price = getResourceMarketPrice(action.category, action.resource);
+      const resKey = action.resource as PhysicalResourceKey;
+      const prefCity = action.cityId
+        ? ownedCities.find((c) => c.id === action.cityId)
+        : undefined;
+      const ordered = [...ownedCities].sort((a, b) => {
+        if (prefCity && a.id === prefCity.id) return -1;
+        if (prefCity && b.id === prefCity.id) return 1;
+        return Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop;
+      });
 
       if (action.direction === 'buy') {
-        const privAvail =
-          action.category === 'raw'
-            ? privSp.raw[action.resource as RawResourceType]
-            : privSp.derived[action.resource as Exclude<DerivedResourceType, 'credits'>];
+        const privAvail = ordered.reduce(
+          (s, c) => s + getStockpilePhysicalValue(c.privateStock, resKey),
+          0
+        );
+        const pubSpace = ordered.reduce(
+          (s, c) =>
+            s + Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalTotal(c.publicStock)),
+          0
+        );
         const maxAfford = stateSp.derived.credits / price;
-        const qty = Number(Math.min(action.amount, privAvail, maxAfford).toFixed(1));
+        const qty = Number(Math.min(action.amount, privAvail, maxAfford, pubSpace).toFixed(1));
         if (qty <= 0.1) return state;
         const totalCredits = Number((qty * price).toFixed(1));
 
-        if (action.category === 'raw') {
-          const r = action.resource as RawResourceType;
-          privSp.raw[r] = Math.max(0, Number((privSp.raw[r] - qty).toFixed(1)));
-          stateSp.raw[r] = Number((stateSp.raw[r] + qty).toFixed(1));
-        } else {
-          const d = action.resource as Exclude<DerivedResourceType, 'credits'>;
-          privSp.derived[d] = Math.max(0, Number((privSp.derived[d] - qty).toFixed(1)));
-          stateSp.derived[d] = Number((stateSp.derived[d] + qty).toFixed(1));
+        let remTake = qty;
+        for (const c of ordered) {
+          if (remTake <= 0.01) break;
+          const have = getStockpilePhysicalValue(c.privateStock, resKey);
+          const take = Math.min(remTake, have);
+          if (take > 0.01) {
+            addStockpilePhysicalValue(c.privateStock, resKey, -take);
+            const pay = Number((take * price).toFixed(1));
+            c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(1));
+            remTake = Number((remTake - take).toFixed(2));
+          }
         }
+        let remPut = qty;
+        for (const c of ordered) {
+          if (remPut <= 0.01) break;
+          const free = Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalTotal(c.publicStock));
+          const put = Math.min(remPut, free);
+          if (put > 0.01) {
+            addStockpilePhysicalValue(c.publicStock, resKey, put);
+            remPut = Number((remPut - put).toFixed(2));
+          }
+        }
+
         stateSp.derived.credits = Math.max(
           0,
           Number((stateSp.derived.credits - totalCredits).toFixed(1))
         );
-
-        const totalPop = Math.max(
-          1,
-          ownedCities.reduce((s, c) => s + c.pop, 0)
-        );
-        for (const c of ownedCities) {
-          const share = c.pop / totalPop;
-          const cut = Number((totalCredits * share).toFixed(1));
-          c.privateEco.regionalPool = Number((c.privateEco.regionalPool + cut).toFixed(1));
-        }
+        syncFactionStockpilesFromCities(next, faction);
         next.log.push(`Госзакупка с частн. рынка: +${qty} за ${totalCredits} Кред`);
         next.log = next.log.slice(-10);
         return next;
       } else {
-        const stateAvail =
-          action.category === 'raw'
-            ? stateSp.raw[action.resource as RawResourceType]
-            : stateSp.derived[action.resource as Exclude<DerivedResourceType, 'credits'>];
-        const totalPool = ownedCities.reduce((s, c) => s + c.privateEco.regionalPool, 0);
+        const stateAvail = ordered.reduce(
+          (s, c) => s + getStockpilePhysicalValue(c.publicStock, resKey),
+          0
+        );
+        const privSpace = ordered.reduce(
+          (s, c) =>
+            s + Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalTotal(c.privateStock)),
+          0
+        );
+        const totalPool = ordered.reduce((s, c) => s + c.privateEco.regionalPool, 0);
         const maxAfford = totalPool / price;
-        const qty = Number(Math.min(action.amount, stateAvail, maxAfford).toFixed(1));
+        const qty = Number(Math.min(action.amount, stateAvail, maxAfford, privSpace).toFixed(1));
         if (qty <= 0.1) return state;
         const totalCredits = Number((qty * price).toFixed(1));
 
-        if (action.category === 'raw') {
-          const r = action.resource as RawResourceType;
-          stateSp.raw[r] = Math.max(0, Number((stateSp.raw[r] - qty).toFixed(1)));
-          privSp.raw[r] = Number((privSp.raw[r] + qty).toFixed(1));
-        } else {
-          const d = action.resource as Exclude<DerivedResourceType, 'credits'>;
-          stateSp.derived[d] = Math.max(0, Number((stateSp.derived[d] - qty).toFixed(1)));
-          privSp.derived[d] = Number((privSp.derived[d] + qty).toFixed(1));
+        let remTake = qty;
+        for (const c of ordered) {
+          if (remTake <= 0.01) break;
+          const have = getStockpilePhysicalValue(c.publicStock, resKey);
+          const take = Math.min(remTake, have);
+          if (take > 0.01) {
+            addStockpilePhysicalValue(c.publicStock, resKey, -take);
+            remTake = Number((remTake - take).toFixed(2));
+          }
         }
-        stateSp.derived.credits = Number((stateSp.derived.credits + totalCredits).toFixed(1));
-
-        let remainingToDeduct = totalCredits;
-        const sortedPools = [...ownedCities].sort(
+        let remCredits = totalCredits;
+        let remPut = qty;
+        const sortedPools = [...ordered].sort(
           (a, b) => b.privateEco.regionalPool - a.privateEco.regionalPool
         );
         for (const c of sortedPools) {
-          if (remainingToDeduct <= 0) break;
-          const take = Math.min(c.privateEco.regionalPool, remainingToDeduct);
-          c.privateEco.regionalPool = Number((c.privateEco.regionalPool - take).toFixed(1));
-          remainingToDeduct = Number((remainingToDeduct - take).toFixed(1));
+          if (remPut <= 0.01 || remCredits <= 0.01) break;
+          const free = Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalTotal(c.privateStock));
+          const maxCanBuy = Math.min(remPut, free, c.privateEco.regionalPool / price);
+          if (maxCanBuy > 0.01) {
+            const pay = Number((maxCanBuy * price).toFixed(1));
+            addStockpilePhysicalValue(c.privateStock, resKey, maxCanBuy);
+            c.privateEco.regionalPool = Number((c.privateEco.regionalPool - pay).toFixed(1));
+            remPut = Number((remPut - maxCanBuy).toFixed(2));
+            remCredits = Number((remCredits - pay).toFixed(1));
+          }
         }
-        next.log.push(`Продажа частн. рынку: −${qty} за +${totalCredits} Кред`);
+        const actualPaid = Number((totalCredits - Math.max(0, remCredits)).toFixed(1));
+        stateSp.derived.credits = Number((stateSp.derived.credits + actualPaid).toFixed(1));
+        syncFactionStockpilesFromCities(next, faction);
+        next.log.push(`Продажа частн. рынку: −${qty} за +${actualPaid} Кред`);
         next.log = next.log.slice(-10);
         return next;
       }

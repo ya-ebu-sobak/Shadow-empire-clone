@@ -389,15 +389,28 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             }
           } else if (layer === 'logistics') {
             const logi = logistics.hexes[k];
-            if (tile.owner === viewerFaction && logi && logi.availableLis > 0) {
-              ctx.fillStyle = logi.isBottleneck
-                ? 'rgba(239, 68, 68, 0.36)'
-                : logi.efficiency < 0.9
-                  ? 'rgba(245, 158, 11, 0.28)'
-                  : 'rgba(34, 197, 94, 0.22)';
+            if (tile.owner === viewerFaction && logi) {
+              if (logi.supplyRouteCut) {
+                ctx.fillStyle = 'rgba(239, 68, 68, 0.34)';
+              } else if (logi.availableLis > 0) {
+                ctx.fillStyle = logi.isBottleneck
+                  ? 'rgba(239, 68, 68, 0.34)'
+                  : (logi.loadRatio ?? 0) >= 0.75 || logi.efficiency < 0.9
+                    ? 'rgba(245, 158, 11, 0.28)'
+                    : logi.inSupply
+                      ? 'rgba(56, 189, 248, 0.20)'
+                      : 'rgba(34, 197, 94, 0.18)';
+              } else if (logi.inSupply) {
+                ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+              } else {
+                ctx.fillStyle = 'rgba(15, 20, 25, 0.48)';
+              }
+              ctx.fill();
+            } else if (logi?.inSupply) {
+              ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
               ctx.fill();
             } else {
-              ctx.fillStyle = 'rgba(10, 14, 18, 0.35)';
+              ctx.fillStyle = 'rgba(10, 14, 18, 0.38)';
               ctx.fill();
             }
           }
@@ -1066,17 +1079,59 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
-    // 5. Logistics Numerical Overlay
+    // 5. Logistics Edges, Supply Zones, Bottlenecks, Cut Markers & Shipments Overlay
     if (layer === 'logistics') {
       ctx.save();
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+
+      // 5.1 Edge Load & Cut Visualization
+      for (const edge of Object.values(logistics.edges ?? {})) {
+        const [ax, ay] = edge.a;
+        const [bx, by] = edge.b;
+        const [baseAx, ayPx] = hexCenter(ax, ay);
+        const [rawBx, byPx] = hexCenter(bx, by);
+        const dx = wrapDeltaX(rawBx - baseAx, wrapW);
+        for (const shiftX of shifts) {
+          const sx = baseAx + shiftX;
+          const ex = sx + dx;
+          if (Math.max(sx, ex) < visMinWx || Math.min(sx, ex) > visMaxWx) continue;
+          ctx.save();
+          ctx.lineCap = 'round';
+          if (edge.cut) {
+            ctx.strokeStyle = '#EF4444';
+            ctx.lineWidth = 2.8;
+            ctx.setLineDash([4, 3]);
+          } else {
+            ctx.strokeStyle =
+              edge.bottleneck || edge.ratio >= 1
+                ? '#EF4444'
+                : edge.ratio >= 0.75
+                  ? '#F59E0B'
+                  : edge.load > 0
+                    ? '#38BDF8'
+                    : '#22C55E';
+            ctx.lineWidth = Math.min(5.2, 1.8 + edge.ratio * 2.4);
+          }
+          ctx.beginPath();
+          ctx.moveTo(sx, ayPx);
+          ctx.lineTo(ex, byPx);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 5.2 Numerical LIS Capacity on Tiles
       for (const tile of state.tiles) {
         const k = hexKey(tile.x, tile.y);
         if (!visible.has(k) || tile.owner !== viewerFaction) continue;
         const logi = logistics.hexes[k];
         if (!logi || logi.availableLis <= 0) continue;
-        if (tile.road === 0 && tile.buildings.length === 0 && !state.cities.some((c) => c.x === tile.x && c.y === tile.y)) {
+        if (
+          tile.road === 0 &&
+          tile.buildings.length === 0 &&
+          !state.cities.some((c) => c.x === tile.x && c.y === tile.y)
+        ) {
           continue;
         }
         const [baseCx, cy] = hexCenter(tile.x, tile.y);
@@ -1090,6 +1145,96 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.fillText(`${logi.availableLis}`, cx, cy - 11.5);
         }
       }
+
+      // 5.3 Non-City Supply Nodes (HQ, Depot, Outpost)
+      for (const node of logistics.supplyNodes ?? []) {
+        if (node.kind === 'city') continue;
+        const k = hexKey(node.x, node.y);
+        if (!visible.has(k)) continue;
+        const [baseCx, cy] = hexCenter(node.x, node.y);
+        const badge = node.kind === 'hq' ? 'Ш' : node.kind === 'depot' ? 'Д' : 'Ф';
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.fillStyle = '#0F1419';
+          ctx.strokeStyle = node.connectedToNetwork ? '#38BDF8' : '#EF4444';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(cx + 12, cy - 12, 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = node.connectedToNetwork ? '#38BDF8' : '#FCA5A5';
+          ctx.font = '700 7px "JetBrains Mono", monospace';
+          ctx.fillText(badge, cx + 12, cy - 11.5);
+        }
+      }
+
+      // 5.4 Bottleneck & Cut Route Markers
+      for (const hk of logistics.bottleneckHexes ?? []) {
+        if (!visible.has(hk)) continue;
+        const [bx, by] = hk.split(',').map(Number);
+        const [baseCx, cy] = hexCenter(bx, by);
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.arc(cx - 12, cy - 12, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = 'bold 7.5px sans-serif';
+          ctx.fillText('!', cx - 12, cy - 11.5);
+        }
+      }
+      for (const hk of logistics.cutHexes ?? []) {
+        if (!visible.has(hk)) continue;
+        const [bx, by] = hk.split(',').map(Number);
+        const [baseCx, cy] = hexCenter(bx, by);
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.strokeStyle = '#EF4444';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(cx - 4, cy - 4);
+          ctx.lineTo(cx + 4, cy + 4);
+          ctx.moveTo(cx + 4, cy - 4);
+          ctx.lineTo(cx - 4, cy + 4);
+          ctx.stroke();
+        }
+      }
+
+      // 5.5 Cargo Shipments in Transit
+      for (const sh of state.cargoShipments ?? []) {
+        if (sh.faction !== viewerFaction || sh.route.length === 0) continue;
+        const [sx, sy] = sh.route[Math.min(sh.stepIndex, sh.route.length - 1)];
+        const [baseCx, cy] = hexCenter(sx, sy);
+        const color = sh.stalled
+          ? '#EF4444'
+          : sh.priority === 'critical'
+            ? '#FACC15'
+            : '#38BDF8';
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          const my = cy + 7;
+          ctx.fillStyle = '#0F1419';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(cx, my - 5.5);
+          ctx.lineTo(cx + 5.5, my);
+          ctx.lineTo(cx, my + 5.5);
+          ctx.lineTo(cx - 5.5, my);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.font = '700 6px "JetBrains Mono", monospace';
+          ctx.fillText(sh.stalled ? '!' : 'Г', cx, my + 0.3);
+        }
+      }
+
       ctx.restore();
     }
 
@@ -1099,6 +1244,10 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const isVis = city.owner === viewerFaction || city.owner < 0 || visible.has(k);
       const [baseCx, cy] = hexCenter(city.x, city.y);
       const color = isVis && city.owner >= 0 ? FACTION_COLORS[city.owner] : '#64748B';
+      const isUnreachableCity =
+        layer === 'logistics' &&
+        city.owner === viewerFaction &&
+        Boolean(logistics.unreachableCities?.includes(city.id));
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
@@ -1116,6 +1265,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
+        }
+
+        if (isUnreachableCity) {
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.arc(cx + 11, cy - 11, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = 'bold 8px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('!', cx + 11, cy - 10.5);
         }
 
         ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';

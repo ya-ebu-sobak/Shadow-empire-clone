@@ -314,29 +314,37 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             {tile.roadProject && (() => {
               const rp = tile.roadProject;
               return (
-                <div className="px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] flex items-center justify-between gap-2 text-[11px]">
-                  <span className="flex items-center gap-1.5 text-[#E6EDF3] truncate">
-                    <Truck className="w-3 h-3 text-[#E08A3C] shrink-0" />
-                    <span className="truncate">
-                      {ROAD_META[rp.targetRoad ?? 1].name} · {rp.turnsDone}/{rp.turnsTotal} х.
+                <div className="px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] space-y-0.5 text-[11px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[#E6EDF3] truncate">
+                      <Truck className="w-3 h-3 text-[#E08A3C] shrink-0" />
+                      <span className="truncate">
+                        {ROAD_META[rp.targetRoad ?? 1].name} · {rp.turnsDone}/{rp.turnsTotal} х.
+                        {rp.materialsTotal > 0 ? ` (${rp.materialsDelivered}/${rp.materialsTotal})` : ''}
+                      </span>
                     </span>
-                  </span>
-                  {rp.faction === faction && !rp.fundedByPool && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDispatch({
-                          type: 'CANCEL_HEX_PROJECT',
-                          x,
-                          y,
-                          projectKind: 'road',
-                        });
-                        onClose();
-                      }}
-                      className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
-                    >
-                      Отмена
-                    </button>
+                    {rp.faction === faction && !rp.fundedByPool && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDispatch({
+                            type: 'CANCEL_HEX_PROJECT',
+                            x,
+                            y,
+                            projectKind: 'road',
+                          });
+                          onClose();
+                        }}
+                        className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
+                      >
+                        Отмена
+                      </button>
+                    )}
+                  </div>
+                  {(rp.waitingForMaterials || rp.stalledReason) && (
+                    <div className="text-[10px] text-[#F59E0B] truncate">
+                      {rp.stalledReason ?? 'Ожидание доставки материалов'}
+                    </div>
                   )}
                 </div>
               );
@@ -350,31 +358,39 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               return (
                 <div
                   key={bp.id}
-                  className="px-2.5 py-1.5 rounded border border-[#E08A3C]/50 bg-[#141A21] flex items-center justify-between gap-2 text-[11px]"
+                  className="px-2.5 py-1.5 rounded border border-[#E08A3C]/50 bg-[#141A21] space-y-0.5 text-[11px]"
                 >
-                  <span className="flex items-center gap-1.5 text-[#E6EDF3] truncate">
-                    <Truck className="w-3 h-3 text-[#E08A3C] shrink-0" />
-                    <span className="truncate">
-                      {title} · {bp.turnsDone}/{bp.turnsTotal} х.
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[#E6EDF3] truncate">
+                      <Truck className="w-3 h-3 text-[#E08A3C] shrink-0" />
+                      <span className="truncate">
+                        {title} · {bp.turnsDone}/{bp.turnsTotal} х.
+                        {bp.materialsTotal > 0 ? ` (${bp.materialsDelivered}/${bp.materialsTotal})` : ''}
+                      </span>
                     </span>
-                  </span>
-                  {bp.faction === faction && !bp.fundedByPool && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDispatch({
-                          type: 'CANCEL_HEX_PROJECT',
-                          x,
-                          y,
-                          projectKind: 'building',
-                          projectId: bp.id,
-                        });
-                        onClose();
-                      }}
-                      className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
-                    >
-                      Отмена
-                    </button>
+                    {bp.faction === faction && !bp.fundedByPool && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDispatch({
+                            type: 'CANCEL_HEX_PROJECT',
+                            x,
+                            y,
+                            projectKind: 'building',
+                            projectId: bp.id,
+                          });
+                          onClose();
+                        }}
+                        className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
+                      >
+                        Отмена
+                      </button>
+                    )}
+                  </div>
+                  {(bp.waitingForMaterials || bp.stalledReason) && (
+                    <div className="text-[10px] text-[#F59E0B] truncate">
+                      {bp.stalledReason ?? 'Ожидание доставки материалов'}
+                    </div>
                   )}
                 </div>
               );
@@ -459,21 +475,31 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               )}
             </div>
             {city.construction && (
-              <div className="px-2.5 py-1.5 rounded border border-[#E08A3C]/50 bg-[#141A21] flex items-center justify-between gap-2 text-[11px]">
-                <span className="text-[#E6EDF3] truncate">
-                  {CITY_BUILDING_DEFS[city.construction.building].name} · {city.construction.turnsDone}/{city.construction.turnsTotal} х.
-                </span>
-                {!city.construction.fundedByPrivate && onCancelCityProject && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onCancelCityProject(city.id);
-                      onClose();
-                    }}
-                    className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
-                  >
-                    Отмена
-                  </button>
+              <div className="px-2.5 py-1.5 rounded border border-[#E08A3C]/50 bg-[#141A21] space-y-0.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#E6EDF3] truncate">
+                    {CITY_BUILDING_DEFS[city.construction.building].name} · {city.construction.turnsDone}/{city.construction.turnsTotal} х.
+                    {city.construction.materialsTotal
+                      ? ` (${city.construction.materialsDelivered ?? 0}/${city.construction.materialsTotal})`
+                      : ''}
+                  </span>
+                  {!city.construction.fundedByPrivate && onCancelCityProject && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onCancelCityProject(city.id);
+                        onClose();
+                      }}
+                      className="text-[#8B98A8] hover:text-[#EF4444] shrink-0"
+                    >
+                      Отмена
+                    </button>
+                  )}
+                </div>
+                {(city.construction.waitingForMaterials || city.construction.stalledReason) && (
+                  <div className="text-[10px] text-[#F59E0B] truncate">
+                    {city.construction.stalledReason ?? 'Ожидание доставки материалов'}
+                  </div>
                 )}
               </div>
             )}
@@ -491,7 +517,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   privStock,
                   autoProcure
                 );
-                const locked = Boolean(city.construction) || !resolved.affordable;
+                const creditsOk = stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0);
+                const locked = Boolean(city.construction) || !creditsOk;
                 const cityPreview = getCityBuildingPreview(cbKey);
                 const demolishRefund = getCityBuildingDemolishRefund(city, cbKey, 0);
                 return (
@@ -534,11 +561,15 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
                         <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
                         <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                        {resolved.procurementCredits > 0 && (
+                        {resolved.procurementCredits > 0 ? (
                           <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
                             рынок +{resolved.procurementCredits} Кр
                           </span>
-                        )}
+                        ) : !resolved.affordable && creditsOk ? (
+                          <span className="text-[10px] text-[#F59E0B] shrink-0">
+                            под заказ
+                          </span>
+                        ) : null}
                       </div>
                     </button>
                     {count > 0 && (
@@ -716,11 +747,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
                             <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
                             <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                            {resolved.procurementCredits > 0 && (
+                            {resolved.procurementCredits > 0 ? (
                               <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
                                 рынок +{resolved.procurementCredits} Кр
                               </span>
-                            )}
+                            ) : !resolved.affordable &&
+                              stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
+                              <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
+                            ) : null}
                           </div>
                         </button>
                       </div>
@@ -782,11 +816,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
                     <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
                     <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                    {resolved.procurementCredits > 0 && (
+                    {resolved.procurementCredits > 0 ? (
                       <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
                         рынок +{resolved.procurementCredits} Кр
                       </span>
-                    )}
+                    ) : !resolved.affordable &&
+                      stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
+                      <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
+                    ) : null}
                   </div>
                 </button>
               );
@@ -907,11 +944,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
                         <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
                         <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                        {resolved.procurementCredits > 0 && (
+                        {resolved.procurementCredits > 0 ? (
                           <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
                             рынок +{resolved.procurementCredits} Кр
                           </span>
-                        )}
+                        ) : !resolved.affordable &&
+                          stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
+                          <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
+                        ) : null}
                       </div>
                     </button>
                   </div>

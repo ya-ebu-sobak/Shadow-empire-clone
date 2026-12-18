@@ -5,10 +5,13 @@ import type {
   CityBuildingType,
   CivTier,
   DerivedResourceType,
+  FactionStockpile,
   HexBuilding,
   HexBuildingLevel,
   HexBuildingType,
   HexUpgradeLevel,
+  PhysicalDerivedResourceType,
+  PhysicalResourceKey,
   RawResourceType,
   ResourceCost,
   RoadTier,
@@ -17,7 +20,7 @@ import type {
   UnitType,
 } from './types';
 
-export const STATE_VERSION = 14;
+export const STATE_VERSION = 15;
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 
@@ -62,6 +65,17 @@ export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   7: 15,
 };
 export const SOLAR_PANEL_ENERGY = 6;
+export const ANCIENT_GEN_MIN_ENERGY = 8;
+export const ANCIENT_GEN_MAX_ENERGY = 20;
+export function rollAncientGeneratorOutput(rng: () => number = Math.random): number {
+  return (
+    ANCIENT_GEN_MIN_ENERGY +
+    Math.floor(rng() * (ANCIENT_GEN_MAX_ENERGY - ANCIENT_GEN_MIN_ENERGY + 1))
+  );
+}
+export const ARTISANAL_AMMO_STEP = 10;
+export const ARTISANAL_AMMO_STEEL_PER_UNIT = 2; // В 3 раза менее эффективно, чем Оружейный завод (8 стали -> 12 боепр = 0.67 стали/боепр)
+export const ARTISANAL_AMMO_CREDITS_PER_10 = 5;
 export const HEX_UPGRADE_COST_DISCOUNT = 0.8;
 export const HEX_UPGRADE_COST_MULT: Record<HexUpgradeLevel, number> = {
   2: 0.8,
@@ -113,6 +127,7 @@ export const CITY_INFRA_BUILDINGS: CityBuildingType[] = [
   'security_hq',
   'entertainment_hub',
   'city_logistics',
+  'warehouse',
 ];
 
 export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [
@@ -418,6 +433,14 @@ export const RAW_RESOURCE_META: Record<
   },
 };
 
+export const PHYSICAL_DERIVED_LIST: PhysicalDerivedResourceType[] = [
+  'food',
+  'steel',
+  'fuel',
+  'ammo',
+  'hitech',
+];
+
 export const DERIVED_RESOURCE_LIST: DerivedResourceType[] = [
   'food',
   'steel',
@@ -426,6 +449,24 @@ export const DERIVED_RESOURCE_LIST: DerivedResourceType[] = [
   'hitech',
   'credits',
 ];
+
+export const PHYSICAL_RESOURCE_KEYS: PhysicalResourceKey[] = [
+  ...RAW_RESOURCE_LIST,
+  ...PHYSICAL_DERIVED_LIST,
+];
+
+export const CRITICAL_RESOURCES: ReadonlySet<PhysicalResourceKey> = new Set<PhysicalResourceKey>([
+  'food',
+  'water',
+  'ammo',
+  'fuel',
+]);
+
+export const WAREHOUSE_BASE_PUBLIC_CAP = 1100;
+export const WAREHOUSE_CAPITAL_BONUS = 400;
+export const WAREHOUSE_BUILDING_CAP = 650;
+export const CITY_LOGISTICS_STORAGE_CAP = 250;
+export const DEPOT_STORAGE_CAP = 450;
 
 export const TRADABLE_RESOURCE_KEYS: TradableResourceKey[] = [
   ...RAW_RESOURCE_LIST,
@@ -561,7 +602,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'iron',
     buildTurns: 2,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 60 }, derived: { credits: 100 } },
+    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 3,
     lisDemand: 10,
     baseOutput: 24,
@@ -574,7 +615,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     requiresForest: true,
     buildTurns: 1,
     cost: { derived: { steel: 15, credits: 80 } },
-    woodCost: { raw: { timber: 25 }, derived: { credits: 80 } },
+    woodCost: { raw: { timber: 50 }, derived: { credits: 80 } },
     energyNeed: 1,
     lisDemand: 8,
     baseOutput: 24,
@@ -587,7 +628,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'water',
     buildTurns: 2,
     cost: { derived: { steel: 25, credits: 90 } },
-    woodCost: { raw: { timber: 50 }, derived: { credits: 90 } },
+    woodCost: { raw: { timber: 100 }, derived: { credits: 90 } },
     energyNeed: 2,
     lisDemand: 7,
     baseOutput: 32,
@@ -599,7 +640,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Растапливает полярный лёд и качает воду (H₂O) в общий склад. Строится только на ледниках.',
     buildTurns: 2,
     cost: { derived: { steel: 25, credits: 90 } },
-    woodCost: { raw: { timber: 50 }, derived: { credits: 90 } },
+    woodCost: { raw: { timber: 100 }, derived: { credits: 90 } },
     energyNeed: 2,
     lisDemand: 7,
     baseOutput: 32,
@@ -611,7 +652,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Конденсирует влагу из атмосферы и добывает воду (H₂O) в любом гексе. Дешевле водокачки, но уступает ей в эффективности.',
     buildTurns: 2,
     cost: { derived: { steel: 35, credits: 120 } },
-    woodCost: { raw: { timber: 65 }, derived: { credits: 120 } },
+    woodCost: { raw: { timber: 130 }, derived: { credits: 120 } },
     energyNeed: 2,
     lisDemand: 8,
     baseOutput: 16,
@@ -624,7 +665,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'coal',
     buildTurns: 2,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 60 }, derived: { credits: 100 } },
+    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 2,
     lisDemand: 10,
     baseOutput: 24,
@@ -637,7 +678,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'oil',
     buildTurns: 3,
     cost: { derived: { steel: 50, credits: 140 } },
-    woodCost: { raw: { timber: 95 }, derived: { credits: 140 } },
+    woodCost: { raw: { timber: 190 }, derived: { credits: 140 } },
     energyNeed: 4,
     lisDemand: 12,
     baseOutput: 24,
@@ -650,7 +691,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'rare',
     buildTurns: 3,
     cost: { derived: { steel: 90, credits: 180 } },
-    woodCost: { raw: { timber: 175 }, derived: { credits: 180 } },
+    woodCost: { raw: { timber: 350 }, derived: { credits: 180 } },
     energyNeed: 5,
     lisDemand: 10,
     baseOutput: 16,
@@ -663,7 +704,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'uranium',
     buildTurns: 3,
     cost: { derived: { steel: 115, credits: 240 } },
-    woodCost: { raw: { timber: 220 }, derived: { credits: 240 } },
+    woodCost: { raw: { timber: 440 }, derived: { credits: 240 } },
     energyNeed: 6,
     lisDemand: 9,
     baseOutput: 12,
@@ -676,7 +717,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
       'Неисчерпаемый источник выбранного сырья (глубинный бур / синтез). Низкая отдача, огромный расход энергии и цена.',
     buildTurns: 6,
     cost: { derived: { steel: 550, hitech: 200, credits: 1500 } },
-    woodCost: { raw: { timber: 1100 }, derived: { hitech: 200, credits: 1500 } },
+    woodCost: { raw: { timber: 2200 }, derived: { hitech: 200, credits: 1500 } },
     energyNeed: 16,
     lisDemand: 14,
     baseOutput: 20,
@@ -691,7 +732,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     requiresRuins: true,
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
-    woodCost: { raw: { timber: 45 }, derived: { credits: 80 } },
+    woodCost: { raw: { timber: 90 }, derived: { credits: 80 } },
     energyNeed: 1,
     lisDemand: 6,
     baseOutput: 30,
@@ -703,7 +744,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Строится на плодородной земле. Река по краю гекса даёт бесплатный полив без расхода H₂O.',
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
-    woodCost: { raw: { timber: 45 }, derived: { credits: 80 } },
+    woodCost: { raw: { timber: 90 }, derived: { credits: 80 } },
     energyNeed: 1,
     lisDemand: 7,
     baseOutput: 32,
@@ -715,7 +756,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Генерирует +80 пропускной способности логистики в дорожную сеть. Расходует топливо.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
-    woodCost: { raw: { timber: 120 }, derived: { credits: 120 } },
+    woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
     energyNeed: 2,
     lisDemand: 0,
     lisGen: 80,
@@ -725,10 +766,10 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     name: 'Склад снабжения',
     short: 'Скл',
     category: 'logistics',
-    description: 'Локальный узел (+30 Лог.) и буфер снабжения для войск в радиусе 4 гексов.',
+    description: 'Узел снабжения войск (+4 гекса), +30 Лог. и +450 к гос. вместимости складов города.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 100 } },
-    woodCost: { raw: { timber: 75 }, derived: { credits: 100 } },
+    woodCost: { raw: { timber: 150 }, derived: { credits: 100 } },
     energyNeed: 1,
     lisDemand: 0,
     lisGen: 30,
@@ -741,7 +782,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Сжигает 16 Древесины и 4 Воды в ход, вырабатывая +8 Энергии.',
     buildTurns: 2,
     cost: { derived: { steel: 45, credits: 90 } },
-    woodCost: { raw: { timber: 85 }, derived: { credits: 90 } },
+    woodCost: { raw: { timber: 170 }, derived: { credits: 90 } },
     energyNeed: 0,
     energyProd: 8,
     lisDemand: 6,
@@ -754,7 +795,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Сжигает 12 Угля и 4 Воды в ход, вырабатывая +14 Энергии.',
     buildTurns: 2,
     cost: { derived: { steel: 75, credits: 140 } },
-    woodCost: { raw: { timber: 140 }, derived: { credits: 140 } },
+    woodCost: { raw: { timber: 280 }, derived: { credits: 140 } },
     energyNeed: 0,
     energyProd: 14,
     lisDemand: 8,
@@ -767,7 +808,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Потребляет 8 Урана и 16 Воды в ход, давая +38 Энергии.',
     buildTurns: 3,
     cost: { derived: { steel: 185, hitech: 50, credits: 320 } },
-    woodCost: { raw: { timber: 350 }, derived: { hitech: 50, credits: 320 } },
+    woodCost: { raw: { timber: 700 }, derived: { hitech: 50, credits: 320 } },
     energyNeed: 0,
     energyProd: 38,
     lisDemand: 10,
@@ -780,7 +821,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Дорогая высокотехнологичная электростанция: требует Hi-Tech и даёт +6 Энергии каждый ход без топлива — неисчерпаемый источник.',
     buildTurns: 3,
     cost: { derived: { steel: 120, hitech: 45, credits: 260 } },
-    woodCost: { raw: { timber: 230 }, derived: { hitech: 45, credits: 260 } },
+    woodCost: { raw: { timber: 460 }, derived: { hitech: 45, credits: 260 } },
     energyNeed: 0,
     energyProd: SOLAR_PANEL_ENERGY,
     lisDemand: 5,
@@ -793,7 +834,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 16 Железа + 8 Угля → 24 Сталь/конструкции.',
     buildTurns: 2,
     cost: { derived: { steel: 50, credits: 160 } },
-    woodCost: { raw: { timber: 95 }, derived: { credits: 160 } },
+    woodCost: { raw: { timber: 190 }, derived: { credits: 160 } },
     energyNeed: 4,
     lisDemand: 10,
     baseOutput: 24,
@@ -805,7 +846,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 16 Нефти + 4 Воды → 24 Топлива.',
     buildTurns: 3,
     cost: { derived: { steel: 90, credits: 180 } },
-    woodCost: { raw: { timber: 170 }, derived: { credits: 180 } },
+    woodCost: { raw: { timber: 340 }, derived: { credits: 180 } },
     energyNeed: 4,
     lisDemand: 10,
     baseOutput: 24,
@@ -818,7 +859,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
       'Перерабатывает 36 Еды → 12 Топлива. Альтернатива нефти и НПЗ: высокий расход еды при скромной отдаче.',
     buildTurns: 2,
     cost: { derived: { steel: 55, credits: 130 } },
-    woodCost: { raw: { timber: 100 }, derived: { credits: 130 } },
+    woodCost: { raw: { timber: 200 }, derived: { credits: 130 } },
     energyNeed: 4,
     lisDemand: 10,
     baseOutput: 12,
@@ -830,7 +871,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 8 Стали + Энергию → 12 Боеприпасов в ход для снабжения армии.',
     buildTurns: 2,
     cost: { derived: { steel: 55, credits: 150 } },
-    woodCost: { raw: { timber: 105 }, derived: { credits: 150 } },
+    woodCost: { raw: { timber: 210 }, derived: { credits: 150 } },
     energyNeed: 3,
     lisDemand: 10,
     baseOutput: 12,
@@ -842,7 +883,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Закрепляет территорию вокруг себя и даёт +25% к защите гекса.',
     buildTurns: 1,
     cost: { derived: { steel: 35, credits: 110 } },
-    woodCost: { raw: { timber: 65 }, derived: { credits: 110 } },
+    woodCost: { raw: { timber: 130 }, derived: { credits: 110 } },
     energyNeed: 0,
     lisDemand: 3,
     baseOutput: 1,
@@ -865,7 +906,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: '+8 000 к мягкому лимиту населения региона.',
     buildTurns: 1,
     cost: { derived: { steel: 35, credits: 100 } },
-    woodCost: { raw: { timber: 70 }, derived: { credits: 100 } },
+    woodCost: { raw: { timber: 140 }, derived: { credits: 100 } },
     energyNeed: 1,
   },
   hospital: {
@@ -873,7 +914,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Здравоохранение региона, снижает смертность и поднимает УЖ.',
     buildTurns: 2,
     cost: { derived: { steel: 40, credits: 120 } },
-    woodCost: { raw: { timber: 80 }, derived: { credits: 120 } },
+    woodCost: { raw: { timber: 160 }, derived: { credits: 120 } },
     energyNeed: 2,
   },
   security_hq: {
@@ -881,7 +922,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Безопасность региона, УЖ и доверие частного бизнеса.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 110 } },
-    woodCost: { raw: { timber: 75 }, derived: { credits: 110 } },
+    woodCost: { raw: { timber: 150 }, derived: { credits: 110 } },
     energyNeed: 1,
   },
   entertainment_hub: {
@@ -889,33 +930,41 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Развлечение жителей, УЖ и привлекательность города для мигрантов.',
     buildTurns: 1,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 60 }, derived: { credits: 100 } },
+    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 2,
   },
   city_logistics: {
     name: 'Логистический терминал',
-    description: '+65 к пропускной способности городских магистралей.',
+    description: '+65 к пропускной способности городских магистралей и +250 к гос. складу.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
-    woodCost: { raw: { timber: 120 }, derived: { credits: 120 } },
+    woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
     energyNeed: 2,
+  },
+  warehouse: {
+    name: 'Гос. складской комплекс',
+    description: '+650 к вместимости государственного склада города.',
+    buildTurns: 1,
+    cost: { derived: { steel: 30, credits: 85 } },
+    woodCost: { raw: { timber: 110 }, derived: { credits: 85 } },
+    energyNeed: 1,
   },
   hitech_fab: {
     name: 'Завод электроники',
     description: 'Перерабатывает 12 Редкозем. + 8 Нефти + Энергию → 16 Hi-Tech.',
     buildTurns: 2,
     cost: { derived: { steel: 95, credits: 200 } },
-    woodCost: { raw: { timber: 180 }, derived: { credits: 200 } },
+    woodCost: { raw: { timber: 360 }, derived: { credits: 200 } },
     energyNeed: 5,
   },
   power_grid: {
-    name: 'Городская ТЭЦ',
-    description: 'Сжигает 8 Угля (или 12 Древесины) → +10 Энергии.',
+    name: 'Древний генератор',
+    description: 'Статично вырабатывает от 8 до 20 Энергии в ход (выпуск случайно меняется каждый ход). Без топлива.',
     buildTurns: 1,
     cost: { derived: { steel: 35, credits: 120 } },
-    woodCost: { raw: { timber: 70 }, derived: { credits: 120 } },
+    woodCost: { raw: { timber: 140 }, derived: { credits: 120 } },
     energyNeed: 0,
-    energyProd: 10,
+    energyProd: 14,
   },
 };
 
@@ -1015,9 +1064,92 @@ export const PRIVATE_POOL_CITY_COST: Record<CityBuildingType, number> = {
   security_hq: 220,
   entertainment_hub: 200,
   city_logistics: 280,
+  warehouse: 210,
   hitech_fab: 460,
   power_grid: 260,
 };
+
+export function makeEmptyStockpile(): FactionStockpile {
+  return {
+    raw: {
+      iron: 0,
+      timber: 0,
+      water: 0,
+      coal: 0,
+      oil: 0,
+      rare: 0,
+      uranium: 0,
+    },
+    derived: {
+      food: 0,
+      fuel: 0,
+      steel: 0,
+      hitech: 0,
+      ammo: 0,
+      credits: 0,
+    },
+  };
+}
+
+export function cloneStockpile(s?: Partial<FactionStockpile>): FactionStockpile {
+  const base = makeEmptyStockpile();
+  if (s?.raw) {
+    for (const r of RAW_RESOURCE_LIST) {
+      base.raw[r] = Number(s.raw[r] ?? 0);
+    }
+  }
+  if (s?.derived) {
+    for (const d of DERIVED_RESOURCE_LIST) {
+      base.derived[d] = Number(s.derived[d] ?? 0);
+    }
+  }
+  return base;
+}
+
+export function isRawResourceKey(r: string): r is RawResourceType {
+  return (RAW_RESOURCE_LIST as readonly string[]).includes(r);
+}
+
+export function getPhysicalResourceCategory(r: PhysicalResourceKey): 'raw' | 'derived' {
+  return isRawResourceKey(r) ? 'raw' : 'derived';
+}
+
+export function getPhysicalResourceName(r: PhysicalResourceKey): string {
+  if (isRawResourceKey(r)) return RAW_RESOURCE_META[r].name;
+  return DERIVED_RESOURCE_META[r].name;
+}
+
+export function getPhysicalResourceShort(r: PhysicalResourceKey): string {
+  if (isRawResourceKey(r)) return RAW_RESOURCE_META[r].short;
+  return DERIVED_RESOURCE_META[r].short;
+}
+
+export function getStockpilePhysicalValue(
+  sp: Pick<FactionStockpile, 'raw' | 'derived'>,
+  r: PhysicalResourceKey
+): number {
+  return isRawResourceKey(r) ? sp.raw[r] ?? 0 : sp.derived[r] ?? 0;
+}
+
+export function addStockpilePhysicalValue(
+  sp: FactionStockpile,
+  r: PhysicalResourceKey,
+  delta: number
+): void {
+  if (isRawResourceKey(r)) {
+    sp.raw[r] = Math.max(0, Number(((sp.raw[r] ?? 0) + delta).toFixed(2)));
+  } else {
+    sp.derived[r] = Math.max(0, Number(((sp.derived[r] ?? 0) + delta).toFixed(2)));
+  }
+}
+
+export function getStockpilePhysicalTotal(sp?: Pick<FactionStockpile, 'raw' | 'derived'>): number {
+  if (!sp) return 0;
+  let total = 0;
+  for (const r of RAW_RESOURCE_LIST) total += Math.max(0, sp.raw[r] ?? 0);
+  for (const d of PHYSICAL_DERIVED_LIST) total += Math.max(0, sp.derived[d] ?? 0);
+  return Math.round(total);
+}
 
 export function isRawResourceBuilding(type: HexBuildingType): boolean {
   const category = HEX_BUILDING_DEFS[type].category;

@@ -1,24 +1,47 @@
 import {
+  CITY_LOGISTICS_STORAGE_CAP,
+  CRITICAL_RESOURCES,
+  DEPOT_STORAGE_CAP,
+  DERIVED_RESOURCE_LIST,
   HEX_BUILDING_DEFS,
+  PHYSICAL_DERIVED_LIST,
+  PHYSICAL_RESOURCE_KEYS,
+  RAW_RESOURCE_LIST,
   ROAD_META,
   TERRAIN_MOVE_COST,
+  WAREHOUSE_BASE_PUBLIC_CAP,
+  WAREHOUSE_BUILDING_CAP,
+  WAREHOUSE_CAPITAL_BONUS,
+  addStockpilePhysicalValue,
   getCityBuildingRate,
   getHexBuildingRate,
   getHexLevelOutputMult,
+  getPhysicalResourceCategory,
+  getPhysicalResourceShort,
+  getResourceMarketPrice,
   getRoadBuildSpec,
+  getStockpilePhysicalTotal,
+  getStockpilePhysicalValue,
   isRaiderOwner,
+  makeEmptyStockpile,
   multiplyResourceCost,
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
-import { getNeighbors, hexDistance, hexKey } from './hexMath';
+import { getNeighbors, hexDistance, hexKey, riverEdgeKey } from './hexMath';
 import type {
   BuildMaterial,
+  CargoShipment,
+  City,
   GameState,
   HexLogisticsInfo,
   HexTile,
+  LogisticsEdgeInfo,
   LogisticsSnapshot,
+  OrderPriority,
+  PhysicalResourceKey,
   ResourceCost,
   RoadTier,
+  SupplyNodeInfo,
   Unit,
 } from './types';
 
@@ -31,15 +54,373 @@ const ROAD_CAP: Record<RoadTier, number> = {
 
 const OFFROAD_ENTRY_CAP = 44;
 
+export function getCityPublicCapacity(state: Pick<GameState, 'tiles'>, city: City): number {
+  const activeWarehouse =
+    Math.max(0, (city.buildings.warehouse ?? 0) - (city.pausedBuildings?.warehouse ?? 0)) *
+    getCityBuildingRate(city, 'warehouse');
+  const activeLogi =
+    Math.max(0, (city.buildings.city_logistics ?? 0) - (city.pausedBuildings?.city_logistics ?? 0)) *
+    getCityBuildingRate(city, 'city_logistics');
+
+  let depotBonus = 0;
+  for (const t of state.tiles) {
+    if (t.owner !== city.owner || t.regionCityId !== city.id) continue;
+    for (const b of t.buildings) {
+      if (b.type === 'depot' && !b.paused) {
+        depotBonus += DEPOT_STORAGE_CAP * b.level;
+      }
+    }
+  }
+
+  return Math.round(
+    WAREHOUSE_BASE_PUBLIC_CAP +
+      (city.isCapital ? WAREHOUSE_CAPITAL_BONUS : 0) +
+      activeWarehouse * WAREHOUSE_BUILDING_CAP +
+      activeLogi * CITY_LOGISTICS_STORAGE_CAP +
+      depotBonus
+  );
+}
+
+export function getCityPrivateCapacity(city: City): number {
+  const privCount = city.privateEco?.privateBuildingsCount ?? 0;
+  return Math.round(
+    500 +
+      (city.pop / 1000) * 85 +
+      city.civTier * 260 +
+      (city.buildings.housing ?? 0) * 120 +
+      privCount * 90
+  );
+}
+
+export function ensureCityStocks(city: City): void {
+  if (!city.publicStock) city.publicStock = makeEmptyStockpile();
+  if (!city.privateStock) city.privateStock = makeEmptyStockpile();
+  if (!city.overflowMode) city.overflowMode = 'block';
+  if (!city.autoOrderConfig) {
+    city.autoOrderConfig = { enabled: true, criticalTurns: 3, normalTurns: 2 };
+  }
+  if (!city.avgConsumption) city.avgConsumption = {};
+  if (city.buildings.warehouse === undefined) city.buildings.warehouse = 0;
+}
+
+export function syncFactionStockpilesFromCities(state: GameState, faction?: number): void {
+  const startF = faction !== undefined ? faction : 0;
+  const endF = faction !== undefined ? faction + 1 : state.players.length;
+  for (let f = startF; f < endF; f++) {
+    if (f < 0 || f >= state.players.length) continue;
+    const credits = state.stockpiles[f]?.derived?.credits ?? 0;
+    const pubSum = makeEmptyStockpile();
+    pubSum.derived.credits = credits;
+    const privSum = makeEmptyStockpile();
+
+    for (const c of state.cities) {
+      if (c.owner !== f) continue;
+      ensureCityStocks(c);
+      c.publicCapacity = getCityPublicCapacity(state, c);
+      c.privateCapacity = getCityPrivateCapacity(c);
+      for (const r of RAW_RESOURCE_LIST) {
+        pubSum.raw[r] += c.publicStock.raw[r] ?? 0;
+        privSum.raw[r] += c.privateStock.raw[r] ?? 0;
+      }
+      for (const d of PHYSICAL_DERIVED_LIST) {
+        pubSum.derived[d] += c.publicStock.derived[d] ?? 0;
+        privSum.derived[d] += c.privateStock.derived[d] ?? 0;
+      }
+    }
+
+    for (const r of RAW_RESOURCE_LIST) {
+      pubSum.raw[r] = Number(pubSum.raw[r].toFixed(2));
+      privSum.raw[r] = Number(privSum.raw[r].toFixed(2));
+    }
+    for (const d of DERIVED_RESOURCE_LIST) {
+      pubSum.derived[d] = Number(pubSum.derived[d].toFixed(2));
+      privSum.derived[d] = Number(privSum.derived[d].toFixed(2));
+    }
+
+    state.stockpiles[f] = pubSum;
+    state.privateStockpiles[f] = privSum;
+  }
+}
+
+export interface WarehouseDepositResult {
+  added: number;
+  blocked: number;
+  sold: number;
+  revenue: number;
+}
+
+export function addResourceToCityWarehouse(
+  state: GameState,
+  city: City,
+  sector: 'public' | 'private',
+  resource: PhysicalResourceKey,
+  amount: number,
+  allowOverflowSell = true
+): WarehouseDepositResult {
+  if (amount <= 0) return { added: 0, blocked: 0, sold: 0, revenue: 0 };
+  ensureCityStocks(city);
+  const stock = sector === 'public' ? city.publicStock : city.privateStock;
+  const cap =
+    sector === 'public' ? getCityPublicCapacity(state, city) : getCityPrivateCapacity(city);
+  const used = getStockpilePhysicalTotal(stock);
+  const free = Math.max(0, cap - used);
+  const accepted = Math.min(amount, free);
+  if (accepted > 0) {
+    addStockpilePhysicalValue(stock, resource, accepted);
+  }
+
+  let excess = Math.max(0, amount - accepted);
+  let sold = 0;
+  let revenue = 0;
+  if (excess > 0.01 && allowOverflowSell && city.overflowMode === 'sell') {
+    const unitPrice = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource) * 0.75;
+    if (sector === 'public' && city.owner >= 0) {
+      // Regional private pool buys discounted state surplus (conservation of money: regionalPool -> state treasury)
+      const buyerBudget = Math.max(0, city.privateEco.regionalPool);
+      const maxUnits = unitPrice > 0 ? Math.min(excess, buyerBudget / unitPrice) : 0;
+      if (maxUnits > 0.01) {
+        const pay = Number((maxUnits * unitPrice).toFixed(2));
+        city.privateEco.regionalPool = Number((city.privateEco.regionalPool - pay).toFixed(2));
+        if (state.stockpiles[city.owner]) {
+          state.stockpiles[city.owner].derived.credits = Number(
+            (state.stockpiles[city.owner].derived.credits + pay).toFixed(2)
+          );
+        }
+        sold = Number(maxUnits.toFixed(2));
+        revenue = pay;
+        excess = Math.max(0, excess - sold);
+      }
+    } else if (sector === 'private') {
+      // Citizens buy discounted private clearance surplus (conservation of money: citizenCredits -> regionalPool)
+      const buyerBudget = Math.max(0, city.privateEco.citizenCredits);
+      const maxUnits = unitPrice > 0 ? Math.min(excess, buyerBudget / unitPrice) : 0;
+      if (maxUnits > 0.01) {
+        const pay = Number((maxUnits * unitPrice).toFixed(2));
+        city.privateEco.citizenCredits = Number((city.privateEco.citizenCredits - pay).toFixed(2));
+        city.privateEco.regionalPool = Number((city.privateEco.regionalPool + pay).toFixed(2));
+        sold = Number(maxUnits.toFixed(2));
+        revenue = pay;
+        excess = Math.max(0, excess - sold);
+      }
+    }
+  }
+
+  return {
+    added: Number(accepted.toFixed(2)),
+    blocked: Number(excess.toFixed(2)),
+    sold: Number(sold.toFixed(2)),
+    revenue: Number(revenue.toFixed(2)),
+  };
+}
+
+export function getEdgeSpeedStepCost(from: HexTile, to: HexTile): number {
+  const linkTier = Math.min(from.road, to.road) as RoadTier;
+  if (linkTier === 3) return 0.25;
+  if (linkTier === 2) return 0.4;
+  if (linkTier === 1) return 0.7;
+  return to.terrain === 4 ? 1.8 : to.terrain === 2 || to.terrain === 3 ? 1.45 : 1.25;
+}
+
+export function canHexPassLogistics(
+  state: Pick<GameState, 'units' | 'cities'>,
+  tile: HexTile,
+  faction: number
+): boolean {
+  if (TERRAIN_MOVE_COST[tile.terrain] > 9) return false;
+  const hasEnemyUnit = state.units.some(
+    (u) => u.carriedBy === null && u.owner !== faction && u.x === tile.x && u.y === tile.y
+  );
+  if (hasEnemyUnit) return false;
+  if (tile.owner === faction) return true;
+  if (tile.owner !== -1 && tile.owner !== faction) {
+    return state.units.some(
+      (u) => u.carriedBy === null && u.owner === faction && u.x === tile.x && u.y === tile.y
+    );
+  }
+  return false;
+}
+
+export interface LogisticsRouteResult {
+  route: [number, number][];
+  turns: number;
+  travelTime: number;
+  minRoadTier: RoadTier;
+  bottleneckPenalty: number;
+}
+
+export function findLogisticsRoute(
+  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities'>,
+  from: [number, number],
+  to: [number, number],
+  faction: number
+): LogisticsRouteResult | null {
+  const { width, height, tiles } = state;
+  const startKey = hexKey(from[0], from[1]);
+  const endKey = hexKey(to[0], to[1]);
+  if (startKey === endKey) {
+    return {
+      route: [from],
+      turns: 0,
+      travelTime: 0,
+      minRoadTier: tiles[from[1] * width + from[0]]?.road ?? 0,
+      bottleneckPenalty: 1,
+    };
+  }
+
+  const startTile = tiles[from[1] * width + from[0]];
+  const endTile = tiles[to[1] * width + to[0]];
+  if (!startTile || !endTile) return null;
+  if (!canHexPassLogistics(state, startTile, faction) || !canHexPassLogistics(state, endTile, faction)) {
+    return null;
+  }
+
+  const distMap = new Map<string, number>([[startKey, 0]]);
+  const prev = new Map<string, [number, number] | null>([[startKey, null]]);
+  const queue: [number, number, number][] = [[from[0], from[1], 0]];
+
+  while (queue.length > 0) {
+    queue.sort((a, b) => a[2] - b[2]);
+    const [cx, cy, cost] = queue.shift()!;
+    const ck = hexKey(cx, cy);
+    if (ck === endKey) break;
+    if ((distMap.get(ck) ?? Infinity) < cost - 1e-6) continue;
+    const fromTile = tiles[cy * width + cx];
+
+    for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
+      const nt = tiles[ny * width + nx];
+      if (!nt || !canHexPassLogistics(state, nt, faction)) continue;
+      const stepCost = getEdgeSpeedStepCost(fromTile, nt);
+      const nk = hexKey(nx, ny);
+      const nextCost = cost + stepCost;
+      if (nextCost < (distMap.get(nk) ?? Infinity) - 1e-6) {
+        distMap.set(nk, nextCost);
+        prev.set(nk, [cx, cy]);
+        queue.push([nx, ny, nextCost]);
+      }
+    }
+  }
+
+  if (!prev.has(endKey)) return null;
+  const route: [number, number][] = [];
+  let cur: [number, number] | null = to;
+  while (cur) {
+    route.push(cur);
+    cur = prev.get(hexKey(cur[0], cur[1])) ?? null;
+  }
+  route.reverse();
+
+  let minRoadTier: RoadTier = 3;
+  let totalTravelTime = 0;
+  for (let i = 0; i < route.length - 1; i++) {
+    const a = tiles[route[i][1] * width + route[i][0]];
+    const b = tiles[route[i + 1][1] * width + route[i + 1][0]];
+    const linkTier = Math.min(a.road, b.road) as RoadTier;
+    if (linkTier < minRoadTier) minRoadTier = linkTier;
+    totalTravelTime += getEdgeSpeedStepCost(a, b);
+  }
+
+  // City logistics & truck stations speed up dispatch/unloading up to 15%
+  const startCity = state.cities.find((c) => c.x === from[0] && c.y === from[1] && c.owner === faction);
+  const endCity = state.cities.find((c) => c.x === to[0] && c.y === to[1] && c.owner === faction);
+  const logiLevels =
+    (startCity?.buildings.city_logistics ?? 0) + (endCity?.buildings.city_logistics ?? 0);
+  const speedMult = Math.max(0.8, 1 - Math.min(0.2, logiLevels * 0.05));
+  const adjustedTime = Number((totalTravelTime * speedMult).toFixed(2));
+  const turns = Math.max(1, Math.ceil(adjustedTime));
+
+  return {
+    route,
+    turns,
+    travelTime: adjustedTime,
+    minRoadTier,
+    bottleneckPenalty: 1,
+  };
+}
+
+export function getShipmentPriority(resource: PhysicalResourceKey): OrderPriority {
+  return CRITICAL_RESOURCES.has(resource) ? 'critical' : 'normal';
+}
+
+export function getShipmentCapacityWeight(shipment: Pick<CargoShipment, 'amount'>): number {
+  return Math.max(2, Math.round(shipment.amount * 0.35));
+}
+
+export function dispatchCargoShipment(
+  state: GameState,
+  params: {
+    faction: number;
+    sector: 'public' | 'private';
+    purpose: 'city_order' | 'construction' | 'military';
+    sourceCity: City;
+    targetCityId: string;
+    targetX: number;
+    targetY: number;
+    targetProjectId?: string;
+    resource: PhysicalResourceKey;
+    amount: number;
+    routeInfo: LogisticsRouteResult;
+    unitPriceCredits?: number;
+  }
+): CargoShipment | null {
+  const {
+    faction,
+    sector,
+    purpose,
+    sourceCity,
+    targetCityId,
+    targetX,
+    targetY,
+    targetProjectId,
+    resource,
+    amount,
+    routeInfo,
+    unitPriceCredits,
+  } = params;
+  if (amount <= 0.01) return null;
+  ensureCityStocks(sourceCity);
+  const stock = sector === 'public' ? sourceCity.publicStock : sourceCity.privateStock;
+  const avail = getStockpilePhysicalValue(stock, resource);
+  const sendAmt = Math.min(avail, Number(amount.toFixed(2)));
+  if (sendAmt <= 0.01) return null;
+
+  addStockpilePhysicalValue(stock, resource, -sendAmt);
+  if (!state.cargoShipments) state.cargoShipments = [];
+  const nextId = state.nextShipmentId ?? 1;
+  state.nextShipmentId = nextId + 1;
+
+  const shipment: CargoShipment = {
+    id: `shp-${nextId}`,
+    faction,
+    sector,
+    purpose,
+    sourceCityId: sourceCity.id,
+    targetCityId,
+    targetX,
+    targetY,
+    targetProjectId,
+    category: getPhysicalResourceCategory(resource),
+    resource,
+    amount: sendAmt,
+    route: routeInfo.route,
+    stepIndex: 0,
+    hexProgress: 0,
+    turnsRemaining: routeInfo.turns,
+    totalTurns: routeInfo.turns,
+    priority: getShipmentPriority(resource),
+    stalled: false,
+    unitPriceCredits,
+  };
+  state.cargoShipments.push(shipment);
+  return shipment;
+}
+
 function stepNextFlow(flow: number, from: HexTile, to: HexTile): number {
   if (TERRAIN_MOVE_COST[to.terrain] > 9) return 0;
   const linkTier = Math.min(from.road, to.road) as RoadTier;
   if (linkTier >= 1) {
-    // Mountains still add slight engineering drag even with roads
     const mountDrag = to.terrain === 4 ? 4 : 0;
     return flow - (ROAD_META[linkTier].baseDecay + mountDrag);
   }
-  // Offroad bottleneck: cargo leaving roads drops to mud capacity and decays over 3-4 hexes max
   const terrainDrag =
     to.terrain === 4 ? 8 : to.terrain === 2 || to.terrain === 3 ? 4 : 0;
   return Math.min(flow, OFFROAD_ENTRY_CAP) - (ROAD_META[0].baseDecay + terrainDrag);
@@ -52,6 +433,11 @@ export function computeFactionLogistics(
   if (faction < 0) {
     return {
       hexes: {},
+      edges: {},
+      supplyNodes: [],
+      unreachableCities: [],
+      bottleneckHexes: [],
+      cutHexes: [],
       totalGenerated: 0,
       totalUsed: 0,
       bottleneckCount: 0,
@@ -59,7 +445,7 @@ export function computeFactionLogistics(
     };
   }
   const { width, height, tiles, cities, units } = state;
-  const cityAt = new Map<string, typeof cities[number]>();
+  const cityAt = new Map<string, (typeof cities)[number]>();
   for (const c of cities) cityAt.set(hexKey(c.x, c.y), c);
 
   // 1. Collect all LIS sources (Cities, Truck Stations, Depots)
@@ -76,9 +462,11 @@ export function computeFactionLogistics(
     const activeLogistics =
       Math.max(0, c.buildings.city_logistics - (c.pausedBuildings?.city_logistics ?? 0)) *
       getCityBuildingRate(c, 'city_logistics');
-    const power = Math.round(80 + activeLogistics * 65);
-    hubs.push({ x: c.x, y: c.y, power });
-    totalGenerated += power;
+    const power = Math.round(activeLogistics * 65);
+    if (power > 0) {
+      hubs.push({ x: c.x, y: c.y, power });
+      totalGenerated += power;
+    }
   }
 
   for (const t of tiles) {
@@ -110,7 +498,6 @@ export function computeFactionLogistics(
     distMap[startIdx] = hub.power;
     hopMap[startIdx] = 0;
 
-    // Simple priority queue via sorted array (maps are <= 600 tiles, fast < 1ms)
     const queue: [number, number, number][] = [[hub.x, hub.y, hub.power]];
     while (queue.length > 0) {
       queue.sort((a, b) => b[2] - a[2]);
@@ -122,14 +509,7 @@ export function computeFactionLogistics(
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
-        if (TERRAIN_MOVE_COST[toTile.terrain] > 9) continue;
-        // Cannot route logistics through uncaptured enemy cities or enemy-owned tiles without friendly unit
-        if (toTile.owner !== -1 && toTile.owner !== faction) {
-          const hasFriendly = units.some(
-            (u) => u.owner === faction && u.x === nx && u.y === ny
-          );
-          if (!hasFriendly) continue;
-        }
+        if (!canHexPassLogistics(state, toTile, faction)) continue;
         const nextFlow = stepNextFlow(flow, fromTile, toTile);
         if (nextFlow <= 1) continue;
         if (nextFlow > distMap[nIdx]) {
@@ -164,15 +544,39 @@ export function computeFactionLogistics(
     availableLis[i] = Math.min(cap, Math.round(rawAvailable[i]));
   }
 
-  // 1.5 Physical delivery reach from primary storage (Capital by default)
+  // 1.5 Network reachability from owned Cities (check disconnected cities & forward supply nodes)
+  const ownedCities = cities.filter((c) => c.owner === faction);
+  const capital = ownedCities.find((c) => c.isCapital) ?? ownedCities[0];
   const storageDelivery = new Float64Array(width * height);
-  const capital =
-    cities.find((c) => c.owner === faction && c.isCapital) ??
-    cities.find((c) => c.owner === faction);
+  const connectedToCapital = new Set<string>();
+  const connectedToAnyCity = new Set<string>();
+
+  for (const c of ownedCities) {
+    const ck = hexKey(c.x, c.y);
+    connectedToAnyCity.add(ck);
+  }
+  // BFS from all owned cities across passable friendly hexes
+  {
+    const q: [number, number][] = ownedCities.map((c) => [c.x, c.y]);
+    while (q.length > 0) {
+      const [cx, cy] = q.shift()!;
+      for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
+        const nk = hexKey(nx, ny);
+        if (connectedToAnyCity.has(nk)) continue;
+        const nt = tiles[ny * width + nx];
+        if (nt && canHexPassLogistics(state, nt, faction)) {
+          connectedToAnyCity.add(nk);
+          q.push([nx, ny]);
+        }
+      }
+    }
+  }
+
   if (capital) {
     const capIdx = capital.y * width + capital.x;
     const capPower = 110 + capital.buildings.city_logistics * 65;
     storageDelivery[capIdx] = capPower;
+    connectedToCapital.add(hexKey(capital.x, capital.y));
     const relayedHubs = new Set<number>([capIdx]);
     const sq: [number, number, number][] = [[capital.x, capital.y, capPower]];
 
@@ -186,17 +590,11 @@ export function computeFactionLogistics(
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
-        if (TERRAIN_MOVE_COST[toTile.terrain] > 9) continue;
-        if (toTile.owner !== -1 && toTile.owner !== faction) {
-          const hasFriendly = units.some(
-            (u) => u.owner === faction && u.x === nx && u.y === ny
-          );
-          if (!hasFriendly) continue;
-        }
+        if (!canHexPassLogistics(state, toTile, faction)) continue;
+        connectedToCapital.add(hexKey(nx, ny));
         let nextFlow = stepNextFlow(flow, fromTile, toTile);
         if (nextFlow <= 1) continue;
 
-        // Connected owned cities / truck stations / depots boost forward material relay
         if (!relayedHubs.has(nIdx) && toTile.owner === faction) {
           const nCity = cityAt.get(hexKey(nx, ny));
           if (nCity && nCity.owner === faction) {
@@ -214,7 +612,10 @@ export function computeFactionLogistics(
               if (rate <= 0) continue;
               const bDef = HEX_BUILDING_DEFS[b.type];
               if (bDef.lisGen) {
-                maxRelay = Math.max(maxRelay, Math.round(bDef.lisGen * getHexLevelOutputMult(b.level) * rate));
+                maxRelay = Math.max(
+                  maxRelay,
+                  Math.round(bDef.lisGen * getHexLevelOutputMult(b.level) * rate)
+                );
               }
             }
             if (maxRelay > 0) {
@@ -232,7 +633,17 @@ export function computeFactionLogistics(
     }
   }
 
-  // 2. Calculate local LIS demand per hex (buildings + units)
+  const unreachableCities: string[] = [];
+  if (capital) {
+    for (const c of ownedCities) {
+      if (c.id === capital.id) continue;
+      if (!connectedToCapital.has(hexKey(c.x, c.y))) {
+        unreachableCities.push(c.id);
+      }
+    }
+  }
+
+  // 2. Calculate local LIS demand per hex (buildings + units + active cargo shipments)
   const localDemand = new Float64Array(width * height);
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
@@ -252,7 +663,43 @@ export function computeFactionLogistics(
     localDemand[uIdx] += unitWeight;
   }
 
-  // 3. Accumulate downstream demand up the logistics tree to detect road bottlenecks
+  // Edge load and active shipment load tracking
+  const edgeLoadMap = new Map<string, { a: [number, number]; b: [number, number]; load: number; cut: boolean }>();
+  const addEdgeLoad = (ax: number, ay: number, bx: number, by: number, load: number, cut = false) => {
+    const ek = riverEdgeKey(ax, ay, bx, by);
+    const cur = edgeLoadMap.get(ek);
+    if (cur) {
+      cur.load += load;
+      if (cut) cur.cut = true;
+    } else {
+      edgeLoadMap.set(ek, { a: [ax, ay], b: [bx, by], load, cut });
+    }
+  };
+
+  const shipmentHexLoad = new Float64Array(width * height);
+  const cutHexSet = new Set<string>();
+  for (const s of state.cargoShipments ?? []) {
+    if (s.faction !== faction || s.route.length === 0) continue;
+    const weight = getShipmentCapacityWeight(s);
+    const startIdx = Math.max(0, Math.min(s.stepIndex, s.route.length - 1));
+    for (let i = startIdx; i < s.route.length; i++) {
+      const [rx, ry] = s.route[i];
+      const rTile = tiles[ry * width + rx];
+      const blocked = !rTile || !canHexPassLogistics(state, rTile, faction);
+      if (blocked || s.stalled) {
+        cutHexSet.add(hexKey(rx, ry));
+      }
+      shipmentHexLoad[ry * width + rx] += weight;
+      if (i + 1 < s.route.length) {
+        const [nx, ny] = s.route[i + 1];
+        const nTile = tiles[ny * width + nx];
+        const edgeCut = blocked || !nTile || !canHexPassLogistics(state, nTile, faction);
+        addEdgeLoad(rx, ry, nx, ny, weight, edgeCut);
+      }
+    }
+  }
+
+  // 3. Accumulate downstream demand up the logistics tree + active shipments to detect road bottlenecks
   const branchDemand = new Float64Array(localDemand);
   const orderByDist = tiles
     .map((_, i) => i)
@@ -262,11 +709,19 @@ export function computeFactionLogistics(
   for (const idx of orderByDist) {
     const p = bestParent[idx];
     if (p >= 0 && p !== idx) {
-      branchDemand[p] += branchDemand[idx] * 0.85; // 15% local absorption / staging
+      branchDemand[p] += branchDemand[idx] * 0.85;
+      const ft = tiles[p];
+      const tt = tiles[idx];
+      if (branchDemand[idx] > 1) {
+        addEdgeLoad(ft.x, ft.y, tt.x, tt.y, Math.round(branchDemand[idx] * 0.55), false);
+      }
     }
   }
+  for (let i = 0; i < tiles.length; i++) {
+    branchDemand[i] += shipmentHexLoad[i];
+  }
 
-  // 4. Propagate top-down efficiency (bottleneck downstream impact + heavy offroad penalty)
+  // 4. Propagate top-down efficiency (used only for haul/throughput rate; never deletes extracted goods)
   const networkEff = new Float64Array(width * height).fill(0);
   const efficiencyArr = new Float64Array(width * height).fill(0);
   const topDown = [...orderByDist].reverse();
@@ -294,35 +749,82 @@ export function computeFactionLogistics(
     }
   }
 
-  // Local Depot / City emergency supply radius check for military units
-  const supplySources: { x: number; y: number; r: number }[] = [];
-  for (const c of cities) {
-    if (c.owner === faction) supplySources.push({ x: c.x, y: c.y, r: 4 });
+  // 5. Collect Supply Nodes (Cities, HQs, Depots, Outposts) & Supply Zones
+  const supplyNodes: SupplyNodeInfo[] = [];
+  for (const c of ownedCities) {
+    const extraRange = c.buildings.city_logistics >= 2 ? 1 : 0;
+    supplyNodes.push({
+      id: c.id,
+      kind: 'city',
+      x: c.x,
+      y: c.y,
+      name: c.name,
+      connectedToNetwork: true,
+      range: 4 + extraRange,
+    });
   }
   for (const t of tiles) {
-    if (t.owner === faction) {
-      for (const b of t.buildings) {
-        if (getHexBuildingRate(b) <= 0) continue;
-        if (b.type === 'depot') {
-          supplySources.push({ x: t.x, y: t.y, r: 3 + b.level });
-        } else if (b.type === 'truck_station') {
-          supplySources.push({ x: t.x, y: t.y, r: 3 });
-        }
+    if (t.owner !== faction) continue;
+    const tk = hexKey(t.x, t.y);
+    const connected = connectedToAnyCity.has(tk);
+    for (const b of t.buildings) {
+      if (getHexBuildingRate(b) <= 0) continue;
+      if (b.type === 'depot') {
+        supplyNodes.push({
+          id: b.id,
+          kind: 'depot',
+          x: t.x,
+          y: t.y,
+          name: `Склад (${t.x},${t.y})`,
+          connectedToNetwork: connected,
+          range: 3 + b.level,
+        });
+      } else if (b.type === 'outpost') {
+        supplyNodes.push({
+          id: b.id,
+          kind: 'outpost',
+          x: t.x,
+          y: t.y,
+          name: `Форпост (${t.x},${t.y})`,
+          connectedToNetwork: connected,
+          range: 2,
+        });
       }
     }
   }
+  for (const u of units) {
+    if (u.owner !== faction || !u.isHq || u.carriedBy !== null) continue;
+    const uk = hexKey(u.x, u.y);
+    const model = getUnitModel(state, u);
+    supplyNodes.push({
+      id: `hq-${u.id}`,
+      kind: 'hq',
+      x: u.x,
+      y: u.y,
+      name: `Штаб ${model.name}`,
+      connectedToNetwork: connectedToAnyCity.has(uk),
+      range: 3,
+    });
+  }
 
+  // Compute nearest reachable supply node per hex
   const hexes: Record<string, HexLogisticsInfo> = {};
+  const bottleneckHexes: string[] = [];
   let totalUsed = 0;
   let bottleneckCount = 0;
   let disconnectedCount = 0;
 
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
+    const k = hexKey(t.x, t.y);
     const avail = availableLis[i];
     const used = Math.round(branchDemand[i]);
+    const loadRatio = avail > 0 ? Number((used / avail).toFixed(2)) : used > 0 ? 9.9 : 0;
     const isBottleneck = avail > 0 && used > avail && t.owner === faction;
-    if (isBottleneck) bottleneckCount++;
+    if (isBottleneck) {
+      bottleneckCount++;
+      bottleneckHexes.push(k);
+    }
 
     if (t.owner === faction) {
       for (const b of t.buildings) {
@@ -334,16 +836,37 @@ export function computeFactionLogistics(
       }
     }
 
-    totalUsed += localDemand[i];
-    const nearLocal = supplySources.some(
-      (s) => hexDistance(t.x, t.y, s.x, s.y, width) <= s.r
-    );
-    const inSupply = avail >= 4 || nearLocal;
+    totalUsed += localDemand[i] + shipmentHexLoad[i];
 
-    const storCap = cityAt.has(hexKey(t.x, t.y)) ? 420 : ROAD_CAP[t.road];
+    // Check supply zone coverage via reachable supply node
+    let bestNode: SupplyNodeInfo | null = null;
+    let bestDist = Infinity;
+    let cutNearNode = cutHexSet.has(k);
+    for (const node of supplyNodes) {
+      const d = hexDistance(t.x, t.y, node.x, node.y, width);
+      if (d <= node.range) {
+        if (!node.connectedToNetwork) {
+          cutNearNode = true;
+          continue;
+        }
+        if (d < bestDist) {
+          bestDist = d;
+          bestNode = node;
+        }
+      }
+    }
+    const connectedHex = connectedToAnyCity.has(k);
+    const inSupply = connectedHex && (bestNode !== null || avail >= 4);
+    const supplyRouteCut =
+      cutNearNode ||
+      (!connectedHex &&
+        (t.owner === faction ||
+          units.some((u) => u.owner === faction && u.x === t.x && u.y === t.y)));
+
+    const storCap = cityAt.has(k) ? 420 : ROAD_CAP[t.road];
     const storageDeliveryLis = Math.min(storCap, Math.round(storageDelivery[i]));
 
-    hexes[hexKey(t.x, t.y)] = {
+    hexes[k] = {
       availableLis: avail,
       storageDeliveryLis,
       usedLis: used,
@@ -351,16 +874,238 @@ export function computeFactionLogistics(
       inSupply,
       sourceDist: bestHubDist[i],
       isBottleneck,
+      loadRatio,
+      supplyNodeId: bestNode?.id ?? null,
+      supplyNodeKind: bestNode?.kind ?? null,
+      supplyRouteCut,
+    };
+  }
+
+  const edges: Record<string, LogisticsEdgeInfo> = {};
+  for (const [ek, item] of edgeLoadMap.entries()) {
+    const tA = tiles[item.a[1] * width + item.a[0]];
+    const tB = tiles[item.b[1] * width + item.b[0]];
+    const capA = availableLis[item.a[1] * width + item.a[0]];
+    const capB = availableLis[item.b[1] * width + item.b[0]];
+    const roadCap = ROAD_CAP[Math.min(tA.road, tB.road) as RoadTier];
+    const capacity = Math.max(1, Math.min(roadCap, Math.max(capA, capB) || roadCap));
+    const ratio = Number((item.load / capacity).toFixed(2));
+    const bottleneck = ratio > 1 || (item.load > 0 && Math.min(tA.road, tB.road) === 0 && ratio >= 0.85);
+    edges[ek] = {
+      a: item.a,
+      b: item.b,
+      load: Math.round(item.load),
+      capacity: Math.round(capacity),
+      ratio,
+      cut: item.cut,
+      bottleneck,
     };
   }
 
   return {
     hexes,
+    edges,
+    supplyNodes,
+    unreachableCities,
+    bottleneckHexes,
+    cutHexes: Array.from(cutHexSet),
     totalGenerated,
     totalUsed: Math.round(totalUsed),
     bottleneckCount,
     disconnectedCount,
   };
+}
+
+export function advanceCargoShipments(state: GameState, faction: number): void {
+  if (!state.cargoShipments || state.cargoShipments.length === 0) return;
+  const logistics = computeFactionLogistics(state, faction);
+  const remaining: CargoShipment[] = [];
+
+  for (const s of state.cargoShipments) {
+    if (s.faction !== faction) {
+      remaining.push(s);
+      continue;
+    }
+
+    // Check if remaining route is still passable
+    const curPos = s.route[Math.max(0, Math.min(s.stepIndex, s.route.length - 1))] ?? [
+      s.targetX,
+      s.targetY,
+    ];
+    let routeValid = s.route.length > 0;
+    for (let i = s.stepIndex; i < s.route.length; i++) {
+      const [rx, ry] = s.route[i];
+      const rt = state.tiles[ry * state.width + rx];
+      if (!rt || !canHexPassLogistics(state, rt, faction)) {
+        routeValid = false;
+        break;
+      }
+    }
+
+    if (!routeValid) {
+      const rerouted = findLogisticsRoute(state, curPos, [s.targetX, s.targetY], faction);
+      if (rerouted && rerouted.route.length > 0) {
+        s.route = rerouted.route;
+        s.stepIndex = 0;
+        s.turnsRemaining = Math.max(1, rerouted.turns);
+        s.totalTurns = Math.max(s.totalTurns, s.turnsRemaining);
+        s.stalled = false;
+        s.stallReason = undefined;
+      } else {
+        s.stalled = true;
+        s.stallReason = 'Маршрут перерезан';
+        remaining.push(s);
+        continue;
+      }
+    }
+
+    s.stalled = false;
+    s.stallReason = undefined;
+
+    // Congestion slowdown if route passes through severe bottleneck
+    let worstRatio = 0;
+    for (let i = s.stepIndex; i < s.route.length; i++) {
+      const info = logistics.hexes[hexKey(s.route[i][0], s.route[i][1])];
+      if (info?.loadRatio && info.loadRatio > worstRatio) worstRatio = info.loadRatio;
+    }
+    const turnProgress = worstRatio > 1.35 ? 0.5 : 1;
+    s.turnsRemaining = Math.max(0, Number((s.turnsRemaining - turnProgress).toFixed(2)));
+    const progressFrac =
+      s.totalTurns > 0 ? Math.min(1, Math.max(0, 1 - s.turnsRemaining / s.totalTurns)) : 1;
+    s.stepIndex = Math.min(
+      Math.max(0, s.route.length - 1),
+      Math.floor(progressFrac * Math.max(0, s.route.length - 1))
+    );
+
+    if (s.turnsRemaining > 0.01) {
+      remaining.push(s);
+      continue;
+    }
+
+    // Shipment arrived!
+    const targetCity =
+      state.cities.find((c) => c.id === s.targetCityId && c.owner === faction) ??
+      state.cities.find((c) => c.id === s.sourceCityId && c.owner === faction) ??
+      state.cities.find((c) => c.owner === faction);
+
+    if (s.purpose === 'construction' && s.targetProjectId) {
+      let deliveredToProject = false;
+      const tTile = state.tiles[s.targetY * state.width + s.targetX];
+      if (tTile) {
+        const hp =
+          tTile.buildingProjects.find((p) => p.id === s.targetProjectId) ??
+          (tTile.roadProject?.id === s.targetProjectId ? tTile.roadProject : undefined);
+        if (hp) {
+          if (!hp.deliveredMaterials) hp.deliveredMaterials = {};
+          hp.deliveredMaterials[s.resource] = Number(
+            ((hp.deliveredMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!hp.reservedMaterials) hp.reservedMaterials = {};
+          hp.reservedMaterials[s.resource] = Number(
+            ((hp.reservedMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          hp.materialsDelivered = Math.min(
+            hp.materialsTotal,
+            Math.round(
+              Object.values(hp.deliveredMaterials).reduce((sum, v) => sum + (v ?? 0), 0)
+            )
+          );
+          deliveredToProject = true;
+        }
+      }
+      if (!deliveredToProject && targetCity) {
+        // Check city construction project
+        if (targetCity.construction && targetCity.construction.id === s.targetProjectId) {
+          const cp = targetCity.construction;
+          if (!cp.deliveredMaterials) cp.deliveredMaterials = {};
+          cp.deliveredMaterials[s.resource] = Number(
+            ((cp.deliveredMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!cp.reservedMaterials) cp.reservedMaterials = {};
+          cp.reservedMaterials[s.resource] = Number(
+            ((cp.reservedMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          deliveredToProject = true;
+        }
+      }
+      if (!deliveredToProject && targetCity) {
+        addResourceToCityWarehouse(state, targetCity, s.sector, s.resource, s.amount, true);
+      }
+    } else if (targetCity) {
+      const dep = addResourceToCityWarehouse(state, targetCity, s.sector, s.resource, s.amount, true);
+      if (!targetCity.logisticsStats) {
+        targetCity.logisticsStats = createEmptyCityLogisticsStats(state, targetCity);
+      }
+      if (dep.added > 0) {
+        targetCity.logisticsStats.imports[s.resource] = Number(
+          ((targetCity.logisticsStats.imports[s.resource] ?? 0) + dep.added).toFixed(2)
+        );
+      }
+      if (dep.blocked > 0) {
+        targetCity.logisticsStats.overflowBlocked[s.resource] = Number(
+          ((targetCity.logisticsStats.overflowBlocked[s.resource] ?? 0) + dep.blocked).toFixed(2)
+        );
+      }
+      if (dep.sold > 0) {
+        targetCity.logisticsStats.overflowSold[s.resource] = Number(
+          ((targetCity.logisticsStats.overflowSold[s.resource] ?? 0) + dep.sold).toFixed(2)
+        );
+      }
+    }
+  }
+
+  state.cargoShipments = remaining;
+  syncFactionStockpilesFromCities(state, faction);
+}
+
+export function createEmptyCityLogisticsStats(state: Pick<GameState, 'tiles'>, city: City) {
+  return {
+    publicUsed: getStockpilePhysicalTotal(city.publicStock),
+    publicCap: getCityPublicCapacity(state, city),
+    privateUsed: getStockpilePhysicalTotal(city.privateStock),
+    privateCap: getCityPrivateCapacity(city),
+    publicProd: {} as Partial<Record<PhysicalResourceKey, number>>,
+    publicCons: {} as Partial<Record<PhysicalResourceKey, number>>,
+    privateProd: {} as Partial<Record<PhysicalResourceKey, number>>,
+    privateCons: {} as Partial<Record<PhysicalResourceKey, number>>,
+    imports: {} as Partial<Record<PhysicalResourceKey, number>>,
+    exports: {} as Partial<Record<PhysicalResourceKey, number>>,
+    inTransitIn: {} as Partial<Record<PhysicalResourceKey, number>>,
+    inTransitOut: {} as Partial<Record<PhysicalResourceKey, number>>,
+    deficits: {} as Partial<Record<PhysicalResourceKey, number>>,
+    unfulfilledOrders: {} as Partial<Record<PhysicalResourceKey, number>>,
+    overflowBlocked: {} as Partial<Record<PhysicalResourceKey, number>>,
+    overflowSold: {} as Partial<Record<PhysicalResourceKey, number>>,
+    orders: [],
+  };
+}
+
+export function getCityInboundInTransit(
+  state: Pick<GameState, 'cargoShipments'>,
+  cityId: string,
+  sector?: 'public' | 'private'
+): Partial<Record<PhysicalResourceKey, number>> {
+  const map: Partial<Record<PhysicalResourceKey, number>> = {};
+  for (const s of state.cargoShipments ?? []) {
+    if (s.targetCityId !== cityId) continue;
+    if (sector && s.sector !== sector) continue;
+    map[s.resource] = Number(((map[s.resource] ?? 0) + s.amount).toFixed(2));
+  }
+  return map;
+}
+
+export function getCityOutboundInTransit(
+  state: Pick<GameState, 'cargoShipments'>,
+  cityId: string,
+  sector?: 'public' | 'private'
+): Partial<Record<PhysicalResourceKey, number>> {
+  const map: Partial<Record<PhysicalResourceKey, number>> = {};
+  for (const s of state.cargoShipments ?? []) {
+    if (s.sourceCityId !== cityId) continue;
+    if (sector && s.sector !== sector) continue;
+    map[s.resource] = Number(((map[s.resource] ?? 0) + s.amount).toFixed(2));
+  }
+  return map;
 }
 
 export function canClaimOrControl(
@@ -418,7 +1163,6 @@ export function reclaimTerritory(state: GameState): void {
     cityAt.set(hexKey(c.x, c.y), c);
   }
 
-  // Cities and outposts assert control over nearby passable hexes if unowned
   for (const c of cities) {
     if (c.owner < 0) continue;
     tiles[c.y * width + c.x].owner = c.owner;
@@ -445,9 +1189,6 @@ export function reclaimTerritory(state: GameState): void {
     }
   }
 
-  // Grounded regular-faction units with >300 personnel project territory influence onto own hex + 1 hex around.
-  // Units with <=300 personnel do not capture or project influence.
-  // If enemy units also project influence onto a hex, a faction wins control only if >= 1.5x stronger.
   const capturingUnits: { unit: Unit; headcount: number }[] = [];
   for (const u of units) {
     if (u.owner < 0 || u.carriedBy !== null) continue;
@@ -462,7 +1203,7 @@ export function reclaimTerritory(state: GameState): void {
       if (TERRAIN_MOVE_COST[t.terrain] > 9) continue;
 
       const influence = new Map<number, number>();
-      let onTileWinnerCheck = new Set<number>();
+      const onTileWinnerCheck = new Set<number>();
 
       for (const { unit, headcount } of capturingUnits) {
         const d = hexDistance(unit.x, unit.y, t.x, t.y, width);
@@ -478,12 +1219,10 @@ export function reclaimTerritory(state: GameState): void {
       const [bestF, bestStr] = sorted[0];
       const secondStr = sorted.length > 1 ? sorted[1][1] : 0;
 
-      // Contested by nearby enemy influence: winner must be at least 1.5x larger
       if (secondStr > 0 && bestStr < secondStr * 1.5) {
         continue;
       }
 
-      // Enemy cities require a capturing unit physically standing on the city hex
       const cityHere = cityAt.get(hexKey(t.x, t.y));
       if (cityHere && cityHere.owner >= 0 && cityHere.owner !== bestF && !onTileWinnerCheck.has(bestF)) {
         continue;
@@ -496,7 +1235,6 @@ export function reclaimTerritory(state: GameState): void {
     }
   }
 
-  // Bandits capture the territory around themselves and turn it neutral.
   const raiderUnits = units.filter(
     (u) => isRaiderOwner(u.owner) && u.carriedBy === null
   );
@@ -524,8 +1262,6 @@ export function reclaimTerritory(state: GameState): void {
     }
   }
 
-  // The hex a regular faction's unit stands on always belongs to that unit's faction.
-  // Direct presence overrides nearby influence and raider neutralization around the unit.
   const ownersByTile = new Map<string, Map<number, number>>();
   for (const u of units) {
     if (u.owner < 0 || u.carriedBy !== null) continue;
@@ -599,7 +1335,6 @@ export function findAutoRoadPlan(
       t.road >= 1 ||
       Boolean(t.roadProject && (t.roadProject.targetRoad ?? 0) >= 1));
 
-  // Collect all tiles connected to an active logistics hub (city / LIS hub) via roads or queued road projects
   const chainSet = new Set<string>();
   const bfsQueue: [number, number][] = [];
 
@@ -646,7 +1381,6 @@ export function findAutoRoadPlan(
     return { pathTiles: [], neededTiles: [], cost: {} };
   }
 
-  // Dijkstra from (x, y) to the nearest logistics-chain node
   const distMap = new Map<string, number>([[targetKey, 0]]);
   const prev = new Map<string, [number, number] | null>([[targetKey, null]]);
   const queue: [number, number, number][] = [[x, y, 0]];
@@ -690,7 +1424,6 @@ export function findAutoRoadPlan(
     return { pathTiles: [], neededTiles: [], cost: {} };
   }
 
-  // Trace from reached chain node back to target (x, y)
   const pathTiles: HexTile[] = [];
   let cur: [number, number] | null = reached;
   while (cur) {
@@ -709,4 +1442,316 @@ export function findAutoRoadPlan(
       : {};
 
   return { pathTiles, neededTiles, cost };
+}
+
+export function extractPhysicalCostMap(cost: ResourceCost): Partial<Record<PhysicalResourceKey, number>> {
+  const res: Partial<Record<PhysicalResourceKey, number>> = {};
+  if (cost.raw) {
+    for (const r of RAW_RESOURCE_LIST) {
+      const v = cost.raw[r] ?? 0;
+      if (v > 0) res[r] = v;
+    }
+  }
+  if (cost.derived) {
+    for (const d of PHYSICAL_DERIVED_LIST) {
+      const v = cost.derived[d] ?? 0;
+      if (v > 0) res[d] = v;
+    }
+  }
+  return res;
+}
+
+export function runAutomaticCityOrders(
+  state: GameState,
+  faction: number,
+  cityCons: Map<string, { pub: Partial<Record<PhysicalResourceKey, number>>; priv: Partial<Record<PhysicalResourceKey, number>> }>,
+  cityDeficits: Map<string, Partial<Record<PhysicalResourceKey, number>>>
+): void {
+  const ownedCities = state.cities.filter((c) => c.owner === faction);
+  if (ownedCities.length === 0) return;
+
+  for (const c of ownedCities) {
+    ensureCityStocks(c);
+    if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
+    c.logisticsStats.orders = [];
+    c.logisticsStats.unfulfilledOrders = {};
+  }
+
+  // Update rolling average consumption for each city
+  for (const c of ownedCities) {
+    const cons = cityCons.get(c.id);
+    if (!c.avgConsumption) c.avgConsumption = {};
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const curTurn = (cons?.pub[r] ?? 0) + (cons?.priv[r] ?? 0);
+      const prev = c.avgConsumption[r] ?? curTurn;
+      c.avgConsumption[r] = Number((prev * 0.6 + curTurn * 0.4).toFixed(2));
+    }
+  }
+
+  // Collect all desired orders across cities, sorted by priority (critical first)
+  interface PendingOrder {
+    targetCity: City;
+    sector: 'public' | 'private';
+    resource: PhysicalResourceKey;
+    needed: number;
+    priority: OrderPriority;
+    reason: 'reserve' | 'construction' | 'military';
+    projectId?: string;
+    targetX: number;
+    targetY: number;
+  }
+  const orders: PendingOrder[] = [];
+
+  // A. Construction project missing materials (high urgency in target city)
+  for (const c of ownedCities) {
+    const cp = c.construction;
+    if (cp && cp.requiredMaterials) {
+      const sector: 'public' | 'private' = cp.fundedByPrivate ? 'private' : 'public';
+      const inTransitProj = (state.cargoShipments ?? [])
+        .filter((s) => s.targetCityId === c.id && s.purpose === 'construction' && s.targetProjectId === cp.id)
+        .reduce<Partial<Record<PhysicalResourceKey, number>>>((acc, s) => {
+          acc[s.resource] = (acc[s.resource] ?? 0) + s.amount;
+          return acc;
+        }, {});
+      for (const r of PHYSICAL_RESOURCE_KEYS) {
+        const req = cp.requiredMaterials[r] ?? 0;
+        const res = cp.reservedMaterials?.[r] ?? 0;
+        const inTr = inTransitProj[r] ?? 0;
+        const missing = Math.max(0, req - res - inTr);
+        if (missing > 0.1) {
+          orders.push({
+            targetCity: c,
+            sector,
+            resource: r,
+            needed: Number(missing.toFixed(2)),
+            priority: CRITICAL_RESOURCES.has(r) ? 'critical' : 'normal',
+            reason: 'construction',
+            projectId: cp.id,
+            targetX: c.x,
+            targetY: c.y,
+          });
+        }
+      }
+    }
+  }
+
+  for (const t of state.tiles) {
+    if (t.owner !== faction) continue;
+    const regionCity = ownedCities.find((c) => c.id === t.regionCityId) ?? ownedCities[0];
+    const projects = [...t.buildingProjects, ...(t.roadProject ? [t.roadProject] : [])];
+    for (const p of projects) {
+      if (!p.requiredMaterials) continue;
+      const sector: 'public' | 'private' = p.ownership === 'private' ? 'private' : 'public';
+      const inTransitProj = (state.cargoShipments ?? [])
+        .filter((s) => s.targetProjectId === p.id)
+        .reduce<Partial<Record<PhysicalResourceKey, number>>>((acc, s) => {
+          acc[s.resource] = (acc[s.resource] ?? 0) + s.amount;
+          return acc;
+        }, {});
+      for (const r of PHYSICAL_RESOURCE_KEYS) {
+        const req = p.requiredMaterials[r] ?? 0;
+        const res = p.reservedMaterials?.[r] ?? 0;
+        const inTr = inTransitProj[r] ?? 0;
+        const missing = Math.max(0, req - res - inTr);
+        if (missing > 0.1) {
+          orders.push({
+            targetCity: regionCity,
+            sector,
+            resource: r,
+            needed: Number(missing.toFixed(2)),
+            priority: CRITICAL_RESOURCES.has(r) ? 'critical' : 'normal',
+            reason: 'construction',
+            projectId: p.id,
+            targetX: t.x,
+            targetY: t.y,
+          });
+        }
+      }
+    }
+  }
+
+  // B. Reserve replenishment orders per city & sector
+  for (const c of ownedCities) {
+    const cfg = c.autoOrderConfig ?? { enabled: true, criticalTurns: 3, normalTurns: 2 };
+    if (!cfg.enabled) continue;
+
+    const inboundPub = getCityInboundInTransit(state, c.id, 'public');
+    const inboundPriv = getCityInboundInTransit(state, c.id, 'private');
+    const pubCap = getCityPublicCapacity(state, c);
+    const privCap = getCityPrivateCapacity(c);
+    const pubUsed = getStockpilePhysicalTotal(c.publicStock) +
+      Object.values(inboundPub).reduce((s, v) => s + (v ?? 0), 0);
+    const privUsed = getStockpilePhysicalTotal(c.privateStock) +
+      Object.values(inboundPriv).reduce((s, v) => s + (v ?? 0), 0);
+
+    const cons = cityCons.get(c.id);
+    const defMap = cityDeficits.get(c.id);
+
+    for (const sector of ['public', 'private'] as const) {
+      const stock = sector === 'public' ? c.publicStock : c.privateStock;
+      const inbound = sector === 'public' ? inboundPub : inboundPriv;
+      let spaceLeft = Math.max(0, (sector === 'public' ? pubCap - pubUsed : privCap - privUsed));
+      if (spaceLeft <= 1) continue; // Warehouse already full
+
+      for (const r of PHYSICAL_RESOURCE_KEYS) {
+        const isCrit = CRITICAL_RESOURCES.has(r);
+        const turnCons =
+          (sector === 'public' ? cons?.pub[r] ?? 0 : cons?.priv[r] ?? 0) +
+          (sector === 'public' ? defMap?.[r] ?? 0 : 0);
+        if (turnCons <= 0.05) continue;
+
+        const targetTurns = isCrit ? cfg.criticalTurns : cfg.normalTurns;
+        const targetStock = turnCons * targetTurns;
+        const current = getStockpilePhysicalValue(stock, r);
+        const inWay = inbound[r] ?? 0;
+
+        // If stock + inbound already >= target, do NOT order
+        const missing = Math.max(0, targetStock - current - inWay);
+        if (missing <= 0.5) continue;
+
+        const capped = Math.min(missing, spaceLeft);
+        if (capped <= 0.5) continue;
+        spaceLeft -= capped;
+
+        orders.push({
+          targetCity: c,
+          sector,
+          resource: r,
+          needed: Number(capped.toFixed(2)),
+          priority: isCrit ? 'critical' : 'normal',
+          reason: 'reserve',
+          targetX: c.x,
+          targetY: c.y,
+        });
+      }
+    }
+  }
+
+  // Sort: critical first, then construction before reserve, then larger shortage
+  orders.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority === 'critical' ? -1 : 1;
+    if (a.reason !== b.reason) return a.reason === 'construction' ? -1 : 1;
+    return b.needed - a.needed;
+  });
+
+  // Match each order against surplus in other connected cities
+  for (const ord of orders) {
+    let stillNeeded = ord.needed;
+    let fulfilled = 0;
+
+    // Candidate supplier cities sorted by nearest travel time & largest surplus
+    const candidates: { city: City; surplus: number; route: LogisticsRouteResult }[] = [];
+    for (const src of ownedCities) {
+      if (src.id === ord.targetCity.id && ord.reason !== 'construction') continue;
+      if (src.id === ord.targetCity.id && ord.targetX === src.x && ord.targetY === src.y) continue;
+      const srcStock = ord.sector === 'public' ? src.publicStock : src.privateStock;
+      const avail = getStockpilePhysicalValue(srcStock, ord.resource);
+      // Keep safety buffer on source city (2 turns consumption or min 10 for normal city)
+      const srcCons =
+        (ord.sector === 'public'
+          ? cityCons.get(src.id)?.pub[ord.resource] ?? 0
+          : cityCons.get(src.id)?.priv[ord.resource] ?? 0);
+      const reserveBuffer = src.id === ord.targetCity.id ? 0 : Math.max(srcCons * 2, ord.priority === 'critical' ? 12 : 5);
+      const surplus = Math.max(0, avail - reserveBuffer);
+      if (surplus <= 0.5) continue;
+
+      const route = findLogisticsRoute(
+        state,
+        [src.x, src.y],
+        [ord.targetX, ord.targetY],
+        faction
+      );
+      if (!route) continue;
+      candidates.push({ city: src, surplus, route });
+    }
+
+    candidates.sort((a, b) => a.route.turns - b.route.turns || b.surplus - a.surplus);
+
+    for (const cand of candidates) {
+      if (stillNeeded <= 0.1) break;
+      const sendAmt = Math.min(stillNeeded, cand.surplus);
+      if (sendAmt <= 0.1) continue;
+
+      // For private inter-city trade, buyer regionalPool pays seller regionalPool (strict credit conservation!)
+      let unitPrice: number | undefined;
+      let actualAmt = sendAmt;
+      if (ord.sector === 'private' && cand.city.id !== ord.targetCity.id) {
+        const price = getResourceMarketPrice(getPhysicalResourceCategory(ord.resource), ord.resource);
+        const buyerPool = Math.max(0, ord.targetCity.privateEco.regionalPool);
+        const maxAffordable = price > 0 ? buyerPool / price : actualAmt;
+        actualAmt = Math.min(actualAmt, maxAffordable);
+        if (actualAmt <= 0.1) continue;
+        const pay = Number((actualAmt * price).toFixed(2));
+        ord.targetCity.privateEco.regionalPool = Number(
+          (ord.targetCity.privateEco.regionalPool - pay).toFixed(2)
+        );
+        cand.city.privateEco.regionalPool = Number(
+          (cand.city.privateEco.regionalPool + pay).toFixed(2)
+        );
+        unitPrice = price;
+      }
+
+      if (cand.city.id === ord.targetCity.id && ord.reason === 'construction' && cand.route.turns === 0) {
+        // Immediate local construction handoff
+        continue;
+      }
+
+      const shipped = dispatchCargoShipment(state, {
+        faction,
+        sector: ord.sector,
+        purpose: ord.reason === 'construction' ? 'construction' : 'city_order',
+        sourceCity: cand.city,
+        targetCityId: ord.targetCity.id,
+        targetX: ord.targetX,
+        targetY: ord.targetY,
+        targetProjectId: ord.projectId,
+        resource: ord.resource,
+        amount: actualAmt,
+        routeInfo: cand.route,
+        unitPriceCredits: unitPrice,
+      });
+      if (shipped) {
+        stillNeeded = Math.max(0, stillNeeded - shipped.amount);
+        fulfilled += shipped.amount;
+        if (!cand.city.logisticsStats) {
+          cand.city.logisticsStats = createEmptyCityLogisticsStats(state, cand.city);
+        }
+        cand.city.logisticsStats.exports[ord.resource] = Number(
+          ((cand.city.logisticsStats.exports[ord.resource] ?? 0) + shipped.amount).toFixed(2)
+        );
+      }
+    }
+
+    const stats = ord.targetCity.logisticsStats!;
+    if (stillNeeded > 0.1) {
+      stats.unfulfilledOrders[ord.resource] = Number(
+        ((stats.unfulfilledOrders[ord.resource] ?? 0) + stillNeeded).toFixed(2)
+      );
+    }
+    stats.orders.push({
+      id: `ord-${ord.targetCity.id}-${ord.sector}-${ord.resource}-${stats.orders.length}`,
+      sector: ord.sector,
+      category: getPhysicalResourceCategory(ord.resource),
+      resource: ord.resource,
+      needed: Number(ord.needed.toFixed(1)),
+      fulfilled: Number(fulfilled.toFixed(1)),
+      unfulfilled: Number(stillNeeded.toFixed(1)),
+      priority: ord.priority,
+      reason: ord.reason,
+    });
+  }
+
+  for (const c of ownedCities) {
+    if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
+    c.logisticsStats.inTransitIn = getCityInboundInTransit(state, c.id);
+    c.logisticsStats.inTransitOut = getCityOutboundInTransit(state, c.id);
+    c.logisticsStats.publicUsed = getStockpilePhysicalTotal(c.publicStock);
+    c.logisticsStats.publicCap = getCityPublicCapacity(state, c);
+    c.logisticsStats.privateUsed = getStockpilePhysicalTotal(c.privateStock);
+    c.logisticsStats.privateCap = getCityPrivateCapacity(c);
+  }
+}
+
+export function formatOrderPriorityHint(r: PhysicalResourceKey): string {
+  return `${getPhysicalResourceShort(r)} (${CRITICAL_RESOURCES.has(r) ? 'крит.' : 'обычн.'})`;
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Compass, Download, RotateCcw, Route, X } from 'lucide-react';
+import { ArtisanalAmmoModal } from './components/ArtisanalAmmoModal';
 import { BattleReportModal } from './components/BattleReportModal';
 import { CombatPreviewTooltip } from './components/CombatPreviewTooltip';
 import { EconomyLedgerModal } from './components/EconomyLedgerModal';
@@ -14,10 +15,14 @@ import {
   FACTION_COLORS,
   FACTION_NAMES,
   MORALE_CFG,
+  PHYSICAL_RESOURCE_KEYS,
   READINESS_CFG,
   ROAD_META,
   STATE_VERSION,
   UNIT_DEFS,
+  addStockpilePhysicalValue,
+  getStockpilePhysicalValue,
+  rollAncientGeneratorOutput,
 } from './game/constants';
 import { computeCombatPreview, computeDetection } from './game/combat';
 import { createStarterModelsForFaction, getUnitModel, roundToStep } from './game/design';
@@ -31,7 +36,12 @@ import {
   isAutoProcureEnabled,
 } from './game/economy';
 import { findRoadPath, hexKey } from './game/hexMath';
-import { computeFactionLogistics, reclaimTerritory } from './game/logistics';
+import {
+  computeFactionLogistics,
+  ensureCityStocks,
+  reclaimTerritory,
+  syncFactionStockpilesFromCities,
+} from './game/logistics';
 import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
@@ -191,10 +201,26 @@ function normalizeGameState(parsed: GameState): GameState {
       })
     : [];
 
+  const cities = Array.isArray(parsed.cities)
+    ? parsed.cities.map((c) => {
+        const nextCity = {
+          ...c,
+          buildings: {
+            ...c.buildings,
+            warehouse: c.buildings?.warehouse ?? 0,
+          },
+          powerGridOutput: c.powerGridOutput ?? rollAncientGeneratorOutput(),
+        };
+        ensureCityStocks(nextCity);
+        return nextCity;
+      })
+    : parsed.cities;
+
   const normalized: GameState = {
     ...parsed,
     version: STATE_VERSION,
     tiles,
+    cities,
     villages,
     models,
     nextModelId,
@@ -211,9 +237,33 @@ function normalizeGameState(parsed: GameState): GameState {
     nextReportId: parsed.nextReportId ?? 1,
     stockpiles,
     privateStockpiles,
+    cargoShipments: Array.isArray(parsed.cargoShipments) ? parsed.cargoShipments : [],
+    nextShipmentId: parsed.nextShipmentId ?? 1,
     autoProcurePrivate,
     autoTradeRules,
   };
+
+  // Migrate pre-v15 empire stockpiles into owned city warehouses once
+  if ((parsed.version ?? 0) < 15) {
+    for (let f = 0; f < count; f++) {
+      const fCities = normalized.cities.filter((c) => c.owner === f);
+      if (fCities.length === 0) continue;
+      const capCity = fCities.find((c) => c.isCapital) ?? fCities[0];
+      const pubSum = stockpiles[f];
+      const privSum = privateStockpiles[f];
+      if (pubSum) {
+        for (const r of PHYSICAL_RESOURCE_KEYS) {
+          addStockpilePhysicalValue(capCity.publicStock, r, getStockpilePhysicalValue(pubSum, r));
+        }
+      }
+      if (privSum) {
+        for (const r of PHYSICAL_RESOURCE_KEYS) {
+          addStockpilePhysicalValue(capCity.privateStock, r, getStockpilePhysicalValue(privSum, r));
+        }
+      }
+    }
+  }
+  syncFactionStockpilesFromCities(normalized);
   ensureRaiderModels(normalized);
   ensureLootRegionsAndGangs(normalized);
   syncHqInvariants(normalized);
@@ -251,6 +301,7 @@ export default function App() {
   const [economyOpen, setEconomyOpen] = useState(false);
   const [reservesOpen, setReservesOpen] = useState(false);
   const [designOpen, setDesignOpen] = useState(false);
+  const [artisanalAmmoOpen, setArtisanalAmmoOpen] = useState(false);
   const [battleReportOpen, setBattleReportOpen] = useState(false);
   const lastSeenReportIdRef = useRef<number | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -319,8 +370,10 @@ export default function App() {
       if (e.key === 'Escape') {
         setRoadTool(null);
         setContextMenu(null);
+        setEconomyOpen(false);
         setReservesOpen(false);
         setDesignOpen(false);
+        setArtisanalAmmoOpen(false);
         setBattleReportOpen(false);
         return;
       }
@@ -341,6 +394,7 @@ export default function App() {
           !economyOpen &&
           !reservesOpen &&
           !designOpen &&
+          !artisanalAmmoOpen &&
           !battleReportOpen
         ) {
           e.preventDefault();
@@ -350,7 +404,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.phase, state.winner, economyOpen, reservesOpen, designOpen, battleReportOpen, godMode]);
+  }, [state.phase, state.winner, economyOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
 
   const dispatch = (action: GameAction) => {
     if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
@@ -877,6 +931,7 @@ export default function App() {
             privateStockpile={getPrivateStockpile(state, viewerFaction)}
             economy={economy}
             cities={state.cities.filter((c) => c.owner === viewerFaction)}
+            onOpenArtisanalAmmo={() => setArtisanalAmmoOpen(true)}
           />
         </>
       )}
@@ -1096,6 +1151,10 @@ export default function App() {
             economy={economy}
             cities={state.cities.filter((c) => c.owner === viewerFaction)}
             villages={state.villages}
+            cargoShipments={(state.cargoShipments ?? []).filter(
+              (s) => s.faction === viewerFaction
+            )}
+            logistics={logistics}
             factionName={FACTION_NAMES[viewerFaction]}
             turn={state.turn}
           />
@@ -1123,6 +1182,15 @@ export default function App() {
             report={state.lastBattleReport ?? null}
             banditGangs={state.banditGangs}
             onClose={() => setBattleReportOpen(false)}
+          />
+
+          <ArtisanalAmmoModal
+            open={artisanalAmmoOpen}
+            onClose={() => setArtisanalAmmoOpen(false)}
+            state={state}
+            viewerFaction={viewerFaction}
+            canAct={canAct}
+            onDispatch={dispatch}
           />
         </>
       )}

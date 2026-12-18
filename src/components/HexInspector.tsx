@@ -6,6 +6,7 @@ import {
   Droplets,
   Flame,
   Landmark,
+  Package,
   Pause,
   Play,
   Route,
@@ -20,6 +21,7 @@ import {
   CITY_ECON_HEX_BUILDINGS,
   CITY_INFRA_BUILDINGS,
   CIV_TIER_META,
+  CRITICAL_RESOURCES,
   DEEP_EXTRACTOR_RESOURCES,
   DIFFICULTY_LABELS,
   FACTION_NAMES,
@@ -29,6 +31,7 @@ import {
   HQ_SURCHARGE,
   INCOME_TAX_STEPS,
   MAX_HEX_LEVEL,
+  PHYSICAL_RESOURCE_KEYS,
   PUBLIC_WAGE_STEPS,
   RAW_RESOURCE_META,
   ROAD_META,
@@ -36,7 +39,6 @@ import {
   STAGES_AT_FULL_AP,
   SUBSIDY_PER_TURN_STEPS,
   TERRAIN_FERTILITY,
-  TERRAIN_MOVE_COST,
   TERRAIN_NAMES,
   UNIT_CHASSIS_LIST,
   UNIT_DEFS,
@@ -45,6 +47,10 @@ import {
   getCityBuildingRate,
   getFactionColor,
   getFactionName,
+  getPhysicalResourceName,
+  getPhysicalResourceShort,
+  getStockpilePhysicalTotal,
+  getStockpilePhysicalValue,
   isRaiderOwner,
 } from '../game/constants';
 import {
@@ -88,7 +94,13 @@ import {
   tileHasRiver,
   tileHasSeaNeighbor,
 } from '../game/hexMath';
-import { findAutoRoadPlan } from '../game/logistics';
+import {
+  findAutoRoadPlan,
+  getCityInboundInTransit,
+  getCityOutboundInTransit,
+  getCityPrivateCapacity,
+  getCityPublicCapacity,
+} from '../game/logistics';
 import {
   getRaiderResupplyTurnsLeft,
   getRaiderSupplyCap,
@@ -104,6 +116,7 @@ import type {
   GameState,
   HexBuildingType,
   LogisticsSnapshot,
+  PhysicalResourceKey,
   RawResourceType,
   RoadTier,
 } from '../game/types';
@@ -176,6 +189,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
   const [recruitAsHq, setRecruitAsHq] = useState(false);
+  const [showAllCityRes, setShowAllCityRes] = useState(false);
 
   const selectedUnitsList = state.units.filter(
     (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
@@ -974,66 +988,113 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           })()}
 
           {/* Logistics Hex Telemetry */}
-          {tile.owner === viewerFaction && logi && (
-            <div className="p-4 border-b border-[#2A3441] space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#E6EDF3]">Логистика сектора</span>
-                <span
-                  className={`font-mono-tabular text-xs font-semibold ${
-                    logi.availableLis <= 0
-                      ? 'text-[#EF4444]'
-                      : logi.isBottleneck
-                        ? 'text-[#F59E0B]'
-                        : 'text-[#22C55E]'
-                  }`}
-                >
-                  {Math.round(logi.efficiency * 100)}% поток
-                </span>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5 text-xs">
-                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
-                  <div className="text-[#8B98A8] text-[10px]">Пропускн.</div>
-                  <div className="font-mono-tabular font-semibold text-[#E6EDF3]">
-                    {logi.availableLis}
-                  </div>
-                </div>
-                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
-                  <div className="text-[#8B98A8] text-[10px]">От столицы</div>
-                  <div
-                    className={`font-mono-tabular font-semibold ${
-                      logi.storageDeliveryLis <= 0 ? 'text-[#EF4444]' : 'text-[#22C55E]'
+          {tile.owner === viewerFaction && logi && (() => {
+            const localEntries = Object.entries(tile.localStock ?? {}).filter(
+              ([, v]) => (v ?? 0) > 0.05
+            ) as [PhysicalResourceKey, number][];
+            const nodeKindLabel =
+              logi.supplyNodeKind === 'city'
+                ? 'Город'
+                : logi.supplyNodeKind === 'hq'
+                  ? 'Штаб'
+                  : logi.supplyNodeKind === 'depot'
+                    ? 'Депо'
+                    : logi.supplyNodeKind === 'outpost'
+                      ? 'Форпост'
+                      : null;
+            return (
+              <div className="p-4 border-b border-[#2A3441] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#E6EDF3]">Логистика сектора</span>
+                  <span
+                    className={`font-mono-tabular text-xs font-semibold ${
+                      logi.availableLis <= 0
+                        ? 'text-[#EF4444]'
+                        : logi.isBottleneck
+                          ? 'text-[#F59E0B]'
+                          : 'text-[#22C55E]'
                     }`}
                   >
-                    {logi.storageDeliveryLis}
-                  </div>
-                </div>
-                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
-                  <div className="text-[#8B98A8] text-[10px]">Нагрузка</div>
-                  <div
-                    className={`font-mono-tabular font-semibold ${
-                      logi.isBottleneck ? 'text-[#EF4444]' : 'text-[#E6EDF3]'
-                    }`}
-                  >
-                    {logi.usedLis}
-                  </div>
-                </div>
-              </div>
-              {tile.road === 0 && !city && (
-                <div className="flex items-start gap-1.5 text-[11px] text-[#F59E0B]">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>
-                    Бездорожье: логистика резко ослаблена (дальность 3–4 гекса). Протяните дорогу.
+                    {Math.round(logi.efficiency * 100)}% поток
+                    {logi.loadRatio !== undefined && logi.availableLis > 0
+                      ? ` · нагр. ${Math.round(logi.loadRatio * 100)}%`
+                      : ''}
                   </span>
                 </div>
-              )}
-              {logi.isBottleneck && (
-                <div className="flex items-start gap-1.5 text-[11px] text-[#F59E0B]">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>Узкое место! Улучшите дорогу или постройте рядом Автобазу.</span>
+                <div className="grid grid-cols-3 gap-1.5 text-xs">
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
+                    <div className="text-[#8B98A8] text-[10px]">Пропускн.</div>
+                    <div className="font-mono-tabular font-semibold text-[#E6EDF3]">
+                      {logi.availableLis}
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
+                    <div className="text-[#8B98A8] text-[10px]">От столицы</div>
+                    <div
+                      className={`font-mono-tabular font-semibold ${
+                        logi.storageDeliveryLis <= 0 ? 'text-[#EF4444]' : 'text-[#22C55E]'
+                      }`}
+                    >
+                      {logi.storageDeliveryLis}
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
+                    <div className="text-[#8B98A8] text-[10px]">Нагрузка</div>
+                    <div
+                      className={`font-mono-tabular font-semibold ${
+                        logi.isBottleneck ? 'text-[#EF4444]' : 'text-[#E6EDF3]'
+                      }`}
+                    >
+                      {logi.usedLis}
+                    </div>
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
+                {nodeKindLabel && (
+                  <div className="text-[11px] text-[#8B98A8] flex items-center justify-between">
+                    <span>Узел снабжения:</span>
+                    <span className="font-medium text-[#38BDF8]">{nodeKindLabel}</span>
+                  </div>
+                )}
+                {localEntries.length > 0 && (
+                  <div className="p-2 rounded border border-[#F59E0B]/40 bg-[#F59E0B]/10 space-y-1">
+                    <div className="text-[10.5px] font-medium text-[#F59E0B]">
+                      Буфер на объекте (ожидает вывоза по сети):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 font-mono-tabular text-[10.5px] text-[#E6EDF3]">
+                      {localEntries.map(([rk, amt]) => (
+                        <span
+                          key={rk}
+                          className="px-1.5 py-0.5 rounded bg-[#141A21] border border-[#2A3441]"
+                        >
+                          {getPhysicalResourceShort(rk)}: {amt.toFixed(1)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {logi.supplyRouteCut && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-[#EF4444]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>Маршрут снабжения перерезан: грузы и подвоз заблокированы.</span>
+                  </div>
+                )}
+                {tile.road === 0 && !city && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-[#F59E0B]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      Бездорожье: логистика резко ослаблена (дальность 3–4 гекса). Протяните дорогу.
+                    </span>
+                  </div>
+                )}
+                {logi.isBottleneck && (
+                  <div className="flex items-start gap-1.5 text-[11px] text-[#F59E0B]">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>Узкое место! Улучшите дорогу или постройте рядом Автобазу.</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Active Construction Projects on Hex */}
           {(tile.roadProject || tile.buildingProjects.length > 0) && (
@@ -1047,10 +1108,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 const rp = tile.roadProject;
                 const matPct = rp.materialsTotal > 0 ? Math.min(100, Math.round((rp.materialsDelivered / rp.materialsTotal) * 100)) : 100;
                 const stalled =
-                  !rp.engineerCarried &&
-                  !rp.fundedByPool &&
-                  (logi?.storageDeliveryLis ?? 0) <= 0 &&
-                  rp.materialsDelivered < rp.materialsTotal;
+                  Boolean(rp.waitingForMaterials || rp.stalledReason) ||
+                  (!rp.engineerCarried &&
+                    !rp.fundedByPool &&
+                    (logi?.storageDeliveryLis ?? 0) <= 0 &&
+                    rp.materialsDelivered < rp.materialsTotal);
+                const reqEntries = Object.entries(rp.requiredMaterials ?? {}).filter(
+                  ([, v]) => (v ?? 0) > 0
+                ) as [PhysicalResourceKey, number][];
                 return (
                   <div className="p-2.5 rounded border border-[#2A3441] bg-[#141A21] space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -1089,12 +1154,34 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         Ход {rp.turnsDone}/{rp.turnsTotal}
                       </span>
                     </div>
+                    {reqEntries.length > 0 && !rp.fundedByPool && (
+                      <div className="flex flex-wrap gap-1.5 text-[10px] font-mono-tabular text-[#8B98A8]">
+                        {reqEntries.map(([rk, need]) => {
+                          const deliv = rp.deliveredMaterials?.[rk] ?? 0;
+                          const res = rp.reservedMaterials?.[rk] ?? 0;
+                          return (
+                            <span
+                              key={rk}
+                              className={deliv >= need ? 'text-[#22C55E]' : 'text-[#CBD5E1]'}
+                            >
+                              {getPhysicalResourceShort(rk)} {Math.round(deliv)}/{need}
+                              {res > deliv ? ` (рез.${Math.round(res)})` : ''}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
                       <div
                         className={`h-full ${stalled ? 'bg-[#EF4444]' : rp.ownership === 'private' ? 'bg-[#FACC15]' : 'bg-[#22C55E]'}`}
                         style={{ width: `${matPct}%` }}
                       />
                     </div>
+                    {(rp.waitingForMaterials || rp.stalledReason) && (
+                      <div className="text-[10.5px] text-[#F59E0B]">
+                        {rp.stalledReason ?? 'Ожидание подвоза материалов со склада сектора'}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -1103,13 +1190,17 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 const bDef = bp.buildingType ? HEX_BUILDING_DEFS[bp.buildingType] : null;
                 const matPct = bp.materialsTotal > 0 ? Math.min(100, Math.round((bp.materialsDelivered / bp.materialsTotal) * 100)) : 100;
                 const stalled =
-                  !bp.fundedByPool &&
-                  (logi?.storageDeliveryLis ?? 0) <= 0 &&
-                  bp.materialsDelivered < bp.materialsTotal;
+                  Boolean(bp.waitingForMaterials || bp.stalledReason) ||
+                  (!bp.fundedByPool &&
+                    (logi?.storageDeliveryLis ?? 0) <= 0 &&
+                    bp.materialsDelivered < bp.materialsTotal);
                 const title =
                   bp.kind === 'upgrade' && bDef
                     ? `Модернизация: ${bDef.name} (Ур. ${bp.targetLevel})`
                     : bDef?.name ?? 'Объект';
+                const reqEntries = Object.entries(bp.requiredMaterials ?? {}).filter(
+                  ([, v]) => (v ?? 0) > 0
+                ) as [PhysicalResourceKey, number][];
                 return (
                   <div key={bp.id} className="p-2.5 rounded border border-[#2A3441] bg-[#141A21] space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
@@ -1154,6 +1245,23 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         Ход {bp.turnsDone}/{bp.turnsTotal}
                       </span>
                     </div>
+                    {reqEntries.length > 0 && !bp.fundedByPool && (
+                      <div className="flex flex-wrap gap-1.5 text-[10px] font-mono-tabular text-[#8B98A8]">
+                        {reqEntries.map(([rk, need]) => {
+                          const deliv = bp.deliveredMaterials?.[rk] ?? 0;
+                          const res = bp.reservedMaterials?.[rk] ?? 0;
+                          return (
+                            <span
+                              key={rk}
+                              className={deliv >= need ? 'text-[#22C55E]' : 'text-[#CBD5E1]'}
+                            >
+                              {getPhysicalResourceShort(rk)} {Math.round(deliv)}/{need}
+                              {res > deliv ? ` (рез.${Math.round(res)})` : ''}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                     <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
                       <div
                         className={`h-full ${
@@ -1162,6 +1270,11 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         style={{ width: `${matPct}%` }}
                       />
                     </div>
+                    {(bp.waitingForMaterials || bp.stalledReason) && (
+                      <div className="text-[10.5px] text-[#F59E0B]">
+                        {bp.stalledReason ?? 'Ожидание подвоза материалов со склада сектора'}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1900,6 +2013,384 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   </div>
                 </div>
 
+                {/* City Warehouses, Orders & Logistics Section */}
+                {city.owner === viewerFaction && (() => {
+                  const pubCap = getCityPublicCapacity(state, city);
+                  const pubUsed = getStockpilePhysicalTotal(city.publicStock);
+                  const privCap = getCityPrivateCapacity(city);
+                  const privUsed = getStockpilePhysicalTotal(city.privateStock);
+                  const pubPct = pubCap > 0 ? Math.min(100, Math.round((pubUsed / pubCap) * 100)) : 0;
+                  const privPct = privCap > 0 ? Math.min(100, Math.round((privUsed / privCap) * 100)) : 0;
+                  const overflowMode = city.overflowMode ?? 'block';
+                  const autoCfg = city.autoOrderConfig ?? {
+                    enabled: true,
+                    criticalTurns: 3,
+                    normalTurns: 2,
+                  };
+                  const stats = city.logisticsStats;
+                  const flows = economy.cityLogisticsFlows?.[city.id];
+                  const inTransitMap = getCityInboundInTransit(state, city.id);
+                  const outTransitMap = getCityOutboundInTransit(state, city.id);
+                  const cityShipments = (state.cargoShipments ?? []).filter(
+                    (s) => s.sourceCityId === city.id || s.targetCityId === city.id
+                  );
+                  const isUnreachable = logistics.unreachableCities?.includes(city.id) ?? false;
+                  const canEditCity = canAct && city.owner === state.currentFaction;
+
+                  const resourceRows = PHYSICAL_RESOURCE_KEYS.filter((rk) => {
+                    if (showAllCityRes) return true;
+                    const ps = getStockpilePhysicalValue(city.publicStock, rk);
+                    const prs = getStockpilePhysicalValue(city.privateStock, rk);
+                    const prod = (flows?.pubProd[rk] ?? stats?.publicProd[rk] ?? 0) + (flows?.privProd[rk] ?? stats?.privateProd[rk] ?? 0);
+                    const cons = (flows?.pubCons[rk] ?? stats?.publicCons[rk] ?? 0) + (flows?.privCons[rk] ?? stats?.privateCons[rk] ?? 0);
+                    const imp = stats?.imports[rk] ?? 0;
+                    const exp = stats?.exports[rk] ?? 0;
+                    const ti = inTransitMap[rk] ?? 0;
+                    const to = outTransitMap[rk] ?? 0;
+                    const def = stats?.deficits[rk] ?? flows?.deficits[rk] ?? 0;
+                    const unf = stats?.unfulfilledOrders[rk] ?? 0;
+                    return ps + prs + prod + cons + imp + exp + ti + to + def + unf > 0.05;
+                  });
+
+                  const cityNameById = new Map(state.cities.map((c) => [c.id, c.name]));
+
+                  return (
+                    <div className="pt-3 border-t border-[#2A3441] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-1.5 font-semibold text-[#E6EDF3]">
+                          <Package className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          <span>Склады и логистика города</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowAllCityRes((v) => !v)}
+                          className="text-[10.5px] text-[#8B98A8] hover:text-[#E6EDF3] underline"
+                        >
+                          {showAllCityRes ? 'Только активные' : 'Все ресурсы'}
+                        </button>
+                      </div>
+
+                      {isUnreachable && (
+                        <div className="px-2.5 py-1.5 rounded border border-[#EF4444]/50 bg-[#EF4444]/10 text-[11px] text-[#FCA5A5] flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-[#EF4444] shrink-0" />
+                          <span>Город отрезан от сети столицы — межгородские заказы и снабжение нарушены.</span>
+                        </div>
+                      )}
+
+                      {/* Public & Private Warehouse Capacity Bars */}
+                      <div className="grid grid-cols-1 gap-1.5 text-[11px]">
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[#8B98A8]">Гос. склад</span>
+                            <span className="font-mono-tabular font-semibold text-[#E6EDF3]">
+                              {Math.round(pubUsed)} / {pubCap} ({pubPct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
+                            <div
+                              className={`h-full ${
+                                pubPct >= 95 ? 'bg-[#EF4444]' : pubPct >= 80 ? 'bg-[#F59E0B]' : 'bg-[#38BDF8]'
+                              }`}
+                              style={{ width: `${pubPct}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between pt-0.5 text-[10px]">
+                            <span className="text-[#8B98A8]">При переполнении:</span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={!canEditCity}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'SET_CITY_OVERFLOW_MODE',
+                                    cityId: city.id,
+                                    mode: 'block',
+                                  })
+                                }
+                                className={`px-1.5 py-0.5 rounded border transition-colors disabled:opacity-45 ${
+                                  overflowMode === 'block'
+                                    ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#E6EDF3]'
+                                    : 'border-[#2A3441] text-[#8B98A8]'
+                                }`}
+                              >
+                                Блок
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!canEditCity}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'SET_CITY_OVERFLOW_MODE',
+                                    cityId: city.id,
+                                    mode: 'sell',
+                                  })
+                                }
+                                className={`px-1.5 py-0.5 rounded border transition-colors disabled:opacity-45 ${
+                                  overflowMode === 'sell'
+                                    ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                                    : 'border-[#2A3441] text-[#8B98A8]'
+                                }`}
+                              >
+                                Автосбыт
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[#FACC15]">Частный склад</span>
+                            <span className="font-mono-tabular font-semibold text-[#E6EDF3]">
+                              {Math.round(privUsed)} / {privCap} ({privPct}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
+                            <div
+                              className={`h-full ${
+                                privPct >= 95 ? 'bg-[#EF4444]' : privPct >= 80 ? 'bg-[#F59E0B]' : 'bg-[#FACC15]'
+                              }`}
+                              style={{ width: `${privPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Auto-Order Policy Controls */}
+                      <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[#E6EDF3] font-medium">Автоматические заказы</span>
+                          <button
+                            type="button"
+                            disabled={!canEditCity}
+                            onClick={() =>
+                              onDispatch({
+                                type: 'UPDATE_CITY_AUTO_ORDERS',
+                                cityId: city.id,
+                                patch: { enabled: !autoCfg.enabled },
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded border font-mono-tabular text-[10.5px] disabled:opacity-45 ${
+                              autoCfg.enabled
+                                ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
+                                : 'border-[#2A3441] text-[#8B98A8]'
+                            }`}
+                          >
+                            {autoCfg.enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 text-[10.5px]">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[#8B98A8]" title="Еда, вода, топливо, боеприпасы">
+                              Крит. (ходов):
+                            </span>
+                            <div className="flex items-center gap-1 font-mono-tabular">
+                              <button
+                                type="button"
+                                disabled={!canEditCity || autoCfg.criticalTurns <= 1}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'UPDATE_CITY_AUTO_ORDERS',
+                                    cityId: city.id,
+                                    patch: { criticalTurns: Math.max(1, autoCfg.criticalTurns - 1) },
+                                  })
+                                }
+                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
+                              >
+                                −
+                              </button>
+                              <span className="w-4 text-center text-[#E6EDF3]">{autoCfg.criticalTurns}</span>
+                              <button
+                                type="button"
+                                disabled={!canEditCity || autoCfg.criticalTurns >= 8}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'UPDATE_CITY_AUTO_ORDERS',
+                                    cityId: city.id,
+                                    patch: { criticalTurns: Math.min(8, autoCfg.criticalTurns + 1) },
+                                  })
+                                }
+                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[#8B98A8]">Обычн. (ходов):</span>
+                            <div className="flex items-center gap-1 font-mono-tabular">
+                              <button
+                                type="button"
+                                disabled={!canEditCity || autoCfg.normalTurns <= 1}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'UPDATE_CITY_AUTO_ORDERS',
+                                    cityId: city.id,
+                                    patch: { normalTurns: Math.max(1, autoCfg.normalTurns - 1) },
+                                  })
+                                }
+                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
+                              >
+                                −
+                              </button>
+                              <span className="w-4 text-center text-[#E6EDF3]">{autoCfg.normalTurns}</span>
+                              <button
+                                type="button"
+                                disabled={!canEditCity || autoCfg.normalTurns >= 8}
+                                onClick={() =>
+                                  onDispatch({
+                                    type: 'UPDATE_CITY_AUTO_ORDERS',
+                                    cityId: city.id,
+                                    patch: { normalTurns: Math.min(8, autoCfg.normalTurns + 1) },
+                                  })
+                                }
+                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Per-Resource Warehouse & Flows Compact Table */}
+                      <div className="border border-[#2A3441] rounded overflow-hidden">
+                        <table className="w-full text-[10.5px]">
+                          <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                            <tr>
+                              <th className="text-left font-medium px-2 py-1">Рес.</th>
+                              <th className="text-right font-medium px-1.5 py-1">Гос/Част</th>
+                              <th className="text-right font-medium px-1.5 py-1">+ / −</th>
+                              <th className="text-right font-medium px-1.5 py-1">Сеть</th>
+                              <th className="text-right font-medium px-2 py-1">Деф/Пт</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#2A3441]/70">
+                            {resourceRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={5} className="px-2 py-2 text-center text-[#64748B]">
+                                  Движения ресурсов пока нет
+                                </td>
+                              </tr>
+                            ) : (
+                              resourceRows.map((rk) => {
+                                const pubV = getStockpilePhysicalValue(city.publicStock, rk);
+                                const privV = getStockpilePhysicalValue(city.privateStock, rk);
+                                const prod =
+                                  (flows?.pubProd[rk] ?? stats?.publicProd[rk] ?? 0) +
+                                  (flows?.privProd[rk] ?? stats?.privateProd[rk] ?? 0);
+                                const cons =
+                                  (flows?.pubCons[rk] ?? stats?.publicCons[rk] ?? 0) +
+                                  (flows?.privCons[rk] ?? stats?.privateCons[rk] ?? 0);
+                                const imp = stats?.imports[rk] ?? 0;
+                                const exp = stats?.exports[rk] ?? 0;
+                                const ti = inTransitMap[rk] ?? 0;
+                                const to = outTransitMap[rk] ?? 0;
+                                const def = (stats?.deficits[rk] ?? 0) + (flows?.deficits[rk] ?? 0);
+                                const unf = stats?.unfulfilledOrders[rk] ?? 0;
+                                const over = (stats?.overflowBlocked[rk] ?? 0) + (stats?.overflowSold[rk] ?? 0);
+                                const isCrit = CRITICAL_RESOURCES.has(rk);
+                                return (
+                                  <tr
+                                    key={rk}
+                                    className="bg-[#11171E] hover:bg-[#1A222C]"
+                                    title={`${getPhysicalResourceName(rk)}: Гос ${pubV.toFixed(1)}, Част ${privV.toFixed(1)} | Имп +${imp.toFixed(1)} / Эксп -${exp.toFixed(1)} | В пути +${ti.toFixed(1)} / -${to.toFixed(1)} | Переполн. ${over.toFixed(1)}`}
+                                  >
+                                    <td className="px-2 py-1 font-medium text-[#E6EDF3] whitespace-nowrap">
+                                      <span className={isCrit ? 'text-[#38BDF8]' : ''}>
+                                        {getPhysicalResourceShort(rk)}
+                                      </span>
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap">
+                                      <span className="text-[#E6EDF3]">{Math.round(pubV)}</span>
+                                      <span className="text-[#64748B]">/</span>
+                                      <span className="text-[#FACC15]">{Math.round(privV)}</span>
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap">
+                                      <span className="text-[#22C55E]">{Math.round(prod)}</span>
+                                      <span className="text-[#64748B]">/</span>
+                                      <span className="text-[#F87171]">{Math.round(cons)}</span>
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap text-[#8B98A8]">
+                                      {imp > 0.1 || exp > 0.1 ? (
+                                        <>
+                                          <span className="text-[#22C55E]">+{Math.round(imp)}</span>
+                                          <span>/</span>
+                                          <span className="text-[#E08A3C]">−{Math.round(exp)}</span>
+                                        </>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="px-2 py-1 text-right font-mono-tabular whitespace-nowrap">
+                                      {def > 0.1 || unf > 0.1 ? (
+                                        <span className="text-[#EF4444]">
+                                          −{Math.round(def + unf)}
+                                        </span>
+                                      ) : ti > 0.1 || to > 0.1 ? (
+                                        <span className="text-[#38BDF8]">
+                                          {ti > 0 ? `+${Math.round(ti)}` : ''}
+                                          {ti > 0 && to > 0 ? '/' : ''}
+                                          {to > 0 ? `−${Math.round(to)}` : ''}
+                                        </span>
+                                      ) : over > 0.1 ? (
+                                        <span className="text-[#F59E0B]" title="Блок/Сбыт при переполнении">
+                                          !{Math.round(over)}
+                                        </span>
+                                      ) : (
+                                        <span className="text-[#64748B]">—</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* Cargo Shipments touching this city */}
+                      {cityShipments.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[10.5px] font-medium text-[#8B98A8]">
+                            Грузы в пути ({cityShipments.length}):
+                          </div>
+                          <div className="space-y-1 max-h-28 overflow-y-auto">
+                            {cityShipments.map((s) => {
+                              const isInbound = s.targetCityId === city.id;
+                              const partnerId = isInbound ? s.sourceCityId : s.targetCityId;
+                              const partnerName = cityNameById.get(partnerId) ?? partnerId;
+                              return (
+                                <div
+                                  key={s.id}
+                                  className="px-2 py-1 rounded border border-[#2A3441] bg-[#141A21] flex items-center justify-between gap-2 text-[10.5px]"
+                                >
+                                  <span className="truncate text-[#CBD5E1]">
+                                    <span className={isInbound ? 'text-[#22C55E]' : 'text-[#E08A3C]'}>
+                                      {isInbound ? '←' : '→'}
+                                    </span>{' '}
+                                    {getPhysicalResourceShort(s.resource)} ×{Math.round(s.amount)}{' '}
+                                    <span className="text-[#8B98A8]">
+                                      ({isInbound ? `из ${partnerName}` : s.purpose === 'construction' ? `стройка [${s.targetX},${s.targetY}]` : `в ${partnerName}`})
+                                    </span>
+                                  </span>
+                                  <span
+                                    className={`font-mono-tabular shrink-0 ${
+                                      s.stalled ? 'text-[#EF4444]' : 'text-[#38BDF8]'
+                                    }`}
+                                    title={s.stallReason}
+                                  >
+                                    {s.stalled ? 'Отрез!' : `${s.turnsRemaining} х.`}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Regional Labor Market & Private Pool */}
                 {canAct && city.owner === state.currentFaction && regSnap && (
                   <div className="pt-3 border-t border-[#2A3441] space-y-2.5">
@@ -2255,12 +2746,41 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             <span>
                               {city.construction.fundedByPrivate
                                 ? 'Публичный объект за счёт пула'
-                                : 'Прогресс стройки'}
+                                : city.construction.materialsTotal
+                                  ? `Материалы: ${city.construction.materialsDelivered ?? 0}/${city.construction.materialsTotal}`
+                                  : 'Прогресс стройки'}
                             </span>
                             <span className="font-mono-tabular text-[#E6EDF3]">
                               Ход {city.construction.turnsDone}/{city.construction.turnsTotal}
                             </span>
                           </div>
+                          {!city.construction.fundedByPrivate &&
+                            Object.entries(city.construction.requiredMaterials ?? {}).filter(
+                              ([, v]) => (v ?? 0) > 0
+                            ).length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 text-[10px] font-mono-tabular text-[#8B98A8]">
+                                {(
+                                  Object.entries(city.construction.requiredMaterials ?? {}).filter(
+                                    ([, v]) => (v ?? 0) > 0
+                                  ) as [PhysicalResourceKey, number][]
+                                ).map(([rk, need]) => {
+                                  const deliv = city.construction?.deliveredMaterials?.[rk] ?? 0;
+                                  return (
+                                    <span
+                                      key={rk}
+                                      className={deliv >= need ? 'text-[#22C55E]' : 'text-[#CBD5E1]'}
+                                    >
+                                      {getPhysicalResourceShort(rk)} {Math.round(deliv)}/{need}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          {(city.construction.waitingForMaterials || city.construction.stalledReason) && (
+                            <div className="text-[10.5px] text-[#F59E0B]">
+                              {city.construction.stalledReason ?? 'Ожидание доставки материалов'}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -2281,16 +2801,22 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             privStock,
                             autoProcure
                           );
-                          const locked = Boolean(city.construction) || !resolved.affordable;
+                          const creditsOk =
+                            stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0);
+                          const locked = Boolean(city.construction) || !creditsOk;
                           const cityPreview = getCityBuildingPreview(cbKey);
                           const fullWorkers = count * cityPreview.workers;
                           const usedWorkers = Math.round(effectiveActive * cityPreview.workers);
                           const cityAlloc =
-                            cbKey === 'hitech_fab' || cbKey === 'power_grid'
+                            cbKey === 'hitech_fab'
                               ? economy.buildingAllocations[`city:${city.id}:${cbKey}`]
                               : undefined;
                           const effectiveRatePct = unpausedCount > 0 ? ratePct : 0;
                           const demolishRefund = getCityBuildingDemolishRefund(city, cbKey, 0);
+                          const ancientGenThisTurn =
+                            cbKey === 'power_grid'
+                              ? Number((effectiveActive * (city.powerGridOutput ?? 14)).toFixed(1))
+                              : 0;
                           return (
                             <div
                               key={cbKey}
@@ -2336,11 +2862,15 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                 <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
                                   <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
                                   <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                                  {resolved.procurementCredits > 0 && (
+                                  {resolved.procurementCredits > 0 ? (
                                     <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
                                       рынок +{resolved.procurementCredits} Кр
                                     </span>
-                                  )}
+                                  ) : !resolved.affordable && creditsOk ? (
+                                    <span className="text-[10px] text-[#F59E0B] shrink-0">
+                                      под заказ
+                                    </span>
+                                  ) : null}
                                 </div>
                               </button>
 
@@ -2355,7 +2885,9 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                             ? 'text-[#EF4444]'
                                             : ratePct < 100
                                               ? 'text-[#38BDF8]'
-                                              : 'text-[#8B98A8]'
+                                              : cbKey === 'power_grid' && unpausedCount > 0
+                                                ? 'text-[#22C55E]'
+                                                : 'text-[#8B98A8]'
                                       }
                                     >
                                       {pausedCount > 0
@@ -2366,7 +2898,9 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                           ? `Дефицит сырья: ${Math.round(cityAlloc * 100)}%`
                                           : ratePct < 100 && fullWorkers > 0
                                             ? `Мощность ${ratePct}% (${usedWorkers}/${fullWorkers} раб.)`
-                                            : `Активно: ${unpausedCount}`}
+                                            : cbKey === 'power_grid' && unpausedCount > 0
+                                              ? `Активно: ${unpausedCount} · Выход: +${ancientGenThisTurn} Эн`
+                                              : `Активно: ${unpausedCount}`}
                                     </span>
                                     <div className="flex items-center gap-1 shrink-0">
                                       {count === 1 ? (

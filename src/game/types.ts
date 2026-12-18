@@ -53,12 +53,18 @@ export type HexBuildingType =
   | 'ammo_plant'
   | 'outpost';
 
+export type PhysicalDerivedResourceType = Exclude<DerivedResourceType, 'credits'>;
+export type PhysicalResourceKey = RawResourceType | PhysicalDerivedResourceType;
+export type CityOverflowMode = 'block' | 'sell';
+export type OrderPriority = 'critical' | 'normal';
+
 export type CityBuildingType =
   | 'housing'
   | 'hospital'
   | 'security_hq'
   | 'entertainment_hub'
   | 'city_logistics'
+  | 'warehouse'
   | 'hitech_fab'
   | 'power_grid';
 
@@ -110,22 +116,37 @@ export interface HexConstructionProject {
   material?: BuildMaterial;
   fundedByPool?: boolean;
   regionCityId?: string;
+  supplyCityId?: string;
   turnsDone: number;
   turnsTotal: number;
   materialsTotal: number;
   materialsDelivered: number;
+  requiredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  deliveredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  waitingForMaterials?: boolean;
+  stalledReason?: string;
   cost: ResourceCost;
   engineerCarried?: boolean;
   resource?: RawResourceType;
 }
 
 export interface CityConstructionProject {
+  id?: string;
   building: CityBuildingType;
   material?: BuildMaterial;
   turnsDone: number;
   turnsTotal: number;
   cost: ResourceCost;
   fundedByPrivate?: boolean;
+  supplyCityId?: string;
+  requiredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  deliveredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  materialsTotal?: number;
+  materialsDelivered?: number;
+  waitingForMaterials?: boolean;
+  stalledReason?: string;
 }
 
 export interface HexTile {
@@ -140,6 +161,7 @@ export interface HexTile {
   buildings: HexBuilding[];
   buildingProjects: HexConstructionProject[];
   roadProject: HexConstructionProject | null;
+  localStock?: Partial<Record<PhysicalResourceKey, number>>;
   breachTurn?: number;
   battleReconUntilTurn?: number;
   lootRegionId?: number;
@@ -200,6 +222,68 @@ export interface CityPrivateEconomy {
   lastPrivateProjectNote: string | null;
 }
 
+export interface CityAutoOrderConfig {
+  enabled: boolean;
+  criticalTurns: number;
+  normalTurns: number;
+}
+
+export interface AutoOrderRecord {
+  id: string;
+  sector: 'public' | 'private';
+  category: 'raw' | 'derived';
+  resource: PhysicalResourceKey;
+  needed: number;
+  fulfilled: number;
+  unfulfilled: number;
+  priority: OrderPriority;
+  reason: 'reserve' | 'construction' | 'military';
+}
+
+export interface CityLogisticsStats {
+  publicUsed: number;
+  publicCap: number;
+  privateUsed: number;
+  privateCap: number;
+  publicProd: Partial<Record<PhysicalResourceKey, number>>;
+  publicCons: Partial<Record<PhysicalResourceKey, number>>;
+  privateProd: Partial<Record<PhysicalResourceKey, number>>;
+  privateCons: Partial<Record<PhysicalResourceKey, number>>;
+  imports: Partial<Record<PhysicalResourceKey, number>>;
+  exports: Partial<Record<PhysicalResourceKey, number>>;
+  inTransitIn: Partial<Record<PhysicalResourceKey, number>>;
+  inTransitOut: Partial<Record<PhysicalResourceKey, number>>;
+  deficits: Partial<Record<PhysicalResourceKey, number>>;
+  unfulfilledOrders: Partial<Record<PhysicalResourceKey, number>>;
+  overflowBlocked: Partial<Record<PhysicalResourceKey, number>>;
+  overflowSold: Partial<Record<PhysicalResourceKey, number>>;
+  orders: AutoOrderRecord[];
+}
+
+export interface CargoShipment {
+  id: string;
+  faction: number;
+  sector: 'public' | 'private';
+  purpose: 'city_order' | 'construction' | 'military';
+  sourceCityId: string;
+  targetCityId: string;
+  targetX: number;
+  targetY: number;
+  targetProjectId?: string;
+  category: 'raw' | 'derived';
+  resource: PhysicalResourceKey;
+  amount: number;
+  route: [number, number][];
+  stepIndex: number;
+  hexProgress: number;
+  turnsRemaining: number;
+  totalTurns: number;
+  priority: OrderPriority;
+  stalled: boolean;
+  stallReason?: string;
+  unitPriceCredits?: number;
+}
+
 export interface City {
   id: string;
   name: string;
@@ -220,6 +304,15 @@ export interface City {
   builtUnitTurn: number;
   builtBuildingTurn: number;
   buildings: Record<CityBuildingType, number>;
+  publicStock: FactionStockpile;
+  privateStock: FactionStockpile;
+  publicCapacity?: number;
+  privateCapacity?: number;
+  overflowMode?: CityOverflowMode;
+  autoOrderConfig?: CityAutoOrderConfig;
+  avgConsumption?: Partial<Record<PhysicalResourceKey, number>>;
+  logisticsStats?: CityLogisticsStats;
+  powerGridOutput?: number; // Randomized energy output per Ancient Generator for current turn (8..20)
   pausedBuildings?: Partial<Record<CityBuildingType, number>>;
   buildingRates?: Partial<Record<CityBuildingType, number>>;
   buildingCosts?: Partial<Record<CityBuildingType, ResourceCost[]>>;
@@ -551,6 +644,30 @@ export interface EconomyBreakdown {
   disconnectedBuildings: number;
   regions: RegionEconomySnapshot[];
   buildingAllocations: Record<string, number>;
+  cityLogisticsFlows?: Record<
+    string,
+    {
+      pubProd: Partial<Record<PhysicalResourceKey, number>>;
+      privProd: Partial<Record<PhysicalResourceKey, number>>;
+      pubCons: Partial<Record<PhysicalResourceKey, number>>;
+      privCons: Partial<Record<PhysicalResourceKey, number>>;
+      deficits: Partial<Record<PhysicalResourceKey, number>>;
+      tileBuffered: {
+        x: number;
+        y: number;
+        sector: 'public' | 'private';
+        resource: PhysicalResourceKey;
+        amount: number;
+      }[];
+      tileHauled: {
+        x: number;
+        y: number;
+        sector: 'public' | 'private';
+        resource: PhysicalResourceKey;
+        amount: number;
+      }[];
+    }
+  >;
 }
 
 export interface HexLogisticsInfo {
@@ -561,10 +678,39 @@ export interface HexLogisticsInfo {
   inSupply: boolean;
   sourceDist: number;
   isBottleneck: boolean;
+  loadRatio?: number;
+  supplyNodeId?: string | null;
+  supplyNodeKind?: 'city' | 'hq' | 'depot' | 'outpost' | null;
+  supplyRouteCut?: boolean;
+}
+
+export interface LogisticsEdgeInfo {
+  a: [number, number];
+  b: [number, number];
+  load: number;
+  capacity: number;
+  ratio: number;
+  cut: boolean;
+  bottleneck: boolean;
+}
+
+export interface SupplyNodeInfo {
+  id: string;
+  kind: 'city' | 'hq' | 'depot' | 'outpost';
+  x: number;
+  y: number;
+  name: string;
+  connectedToNetwork: boolean;
+  range: number;
 }
 
 export interface LogisticsSnapshot {
   hexes: Record<string, HexLogisticsInfo>;
+  edges?: Record<string, LogisticsEdgeInfo>;
+  supplyNodes?: SupplyNodeInfo[];
+  unreachableCities?: string[];
+  bottleneckHexes?: string[];
+  cutHexes?: string[];
   totalGenerated: number;
   totalUsed: number;
   bottleneckCount: number;
@@ -633,6 +779,8 @@ export interface GameState {
   nextReportId?: number;
   stockpiles: FactionStockpile[];
   privateStockpiles: FactionStockpile[];
+  cargoShipments?: CargoShipment[];
+  nextShipmentId?: number;
   autoProcurePrivate: boolean[];
   autoTradeRules?: Partial<Record<TradableResourceKey, AutoTradeRule>>[];
   research?: string[][]; // [faction] -> id изученных технологий (на будущее)
@@ -696,6 +844,7 @@ export type GameAction =
   | { type: 'RECRUIT_UNIT'; cityId: string; modelId?: string; unitType?: UnitType; asHq?: boolean }
   | { type: 'TRAIN_RESERVE'; modelId: string; amount: number }
   | { type: 'CANCEL_TRAINING'; orderId: number }
+  | { type: 'CRAFT_ARTISANAL_AMMO'; amount: number }
   | { type: 'MERGE_UNITS'; fromId: number; toId: number }
   | { type: 'ATTACH_UNIT'; unitId: number; hqId: number }
   | { type: 'DETACH_UNIT'; unitId: number }
@@ -706,6 +855,8 @@ export type GameAction =
   | { type: 'CLEAR_BATTLE_REPORT' }
   | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }
   | { type: 'SUBSIDIZE_REGION'; cityId: string; amount: number }
+  | { type: 'SET_CITY_OVERFLOW_MODE'; cityId: string; mode: CityOverflowMode }
+  | { type: 'UPDATE_CITY_AUTO_ORDERS'; cityId: string; patch: Partial<CityAutoOrderConfig> }
   | { type: 'TOGGLE_AUTO_PROCURE' }
   | { type: 'UPDATE_AUTO_TRADE_RULE'; resource: TradableResourceKey; patch: Partial<AutoTradeRule> }
   | { type: 'APPLY_AUTO_TRADE_ALL'; rule: AutoTradeRule }
@@ -715,5 +866,6 @@ export type GameAction =
       resource: RawResourceType | Exclude<DerivedResourceType, 'credits'>;
       direction: 'buy' | 'sell';
       amount: number;
+      cityId?: string;
     }
   | { type: 'END_TURN' };

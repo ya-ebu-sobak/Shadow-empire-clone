@@ -18,6 +18,7 @@ interface ResourceStripProps {
   privateStockpile?: FactionStockpile;
   economy: EconomyBreakdown;
   cities: City[];
+  onOpenArtisanalAmmo?: () => void;
 }
 
 interface HoverTooltip {
@@ -46,6 +47,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   privateStockpile,
   economy,
   cities,
+  onOpenArtisanalAmmo,
 }) => {
   const [tooltip, setTooltip] = useState<HoverTooltip | null>(null);
 
@@ -80,24 +82,30 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
             (privStock > 0.05 ||
               Math.abs(economy.privateDerivedProduced?.[key] ?? 0) > 0.05 ||
               Math.abs(economy.privateDerivedConsumed?.[key] ?? 0) > 0.05);
-          return (
-            <div
-              key={key}
-              onMouseEnter={(e) =>
-                openTip(e, {
-                  title: meta.name,
-                  summary: `Запас: ${fmtDetail(val)} · Выпуск: +${fmtDetail(economy.derivedProduced[key])} · Расход: −${fmtDetail(economy.derivedConsumed[key])} (${fmtDelta(net)}/ход)`,
-                  sources: economy.derivedSources[key],
-                  sinks: economy.derivedSinks[key],
-                  extraNote: privAct
-                    ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`
-                    : undefined,
-                })
-              }
-              onMouseLeave={() => setTooltip(null)}
-              className="flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 -mx-1 hover:bg-[#1E2732]/80 transition-colors"
-            >
-              <span className="text-[#8B98A8]">{meta.short}</span>
+          const isAmmoButton = key === 'ammo' && Boolean(onOpenArtisanalAmmo);
+          const tipNote = [
+            privAct
+              ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`
+              : null,
+            isAmmoButton ? 'Нажмите, чтобы открыть кустарное производство боеприпасов' : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+
+          const handleMouseEnter = (e: React.MouseEvent<HTMLElement>) =>
+            openTip(e, {
+              title: meta.name,
+              summary: `Запас: ${fmtDetail(val)} · Выпуск: +${fmtDetail(economy.derivedProduced[key])} · Расход: −${fmtDetail(economy.derivedConsumed[key])} (${fmtDelta(net)}/ход)`,
+              sources: economy.derivedSources[key],
+              sinks: economy.derivedSinks[key],
+              extraNote: tipNote || undefined,
+            });
+
+          const inner = (
+            <>
+              <span className={isAmmoButton ? 'text-[#E08A3C]' : 'text-[#8B98A8]'}>
+                {meta.short}
+              </span>
               <span className="font-mono-tabular font-semibold text-[#E6EDF3]">{fmt(val)}</span>
               <span
                 className={`font-mono-tabular text-[11px] ${
@@ -106,6 +114,35 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
               >
                 {fmtDelta(net)}
               </span>
+            </>
+          );
+
+          if (isAmmoButton) {
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setTooltip(null);
+                  onOpenArtisanalAmmo?.();
+                }}
+                onMouseEnter={handleMouseEnter}
+                onMouseLeave={() => setTooltip(null)}
+                className="flex items-baseline gap-1.5 whitespace-nowrap cursor-pointer rounded px-1.5 py-0.5 -my-0.5 border border-[#E08A3C]/45 bg-[#182028] hover:border-[#E08A3C] hover:bg-[#1E2732] transition-colors"
+              >
+                {inner}
+              </button>
+            );
+          }
+
+          return (
+            <div
+              key={key}
+              onMouseEnter={handleMouseEnter}
+              onMouseLeave={() => setTooltip(null)}
+              className="flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 -mx-1 hover:bg-[#1E2732]/80 transition-colors"
+            >
+              {inner}
             </div>
           );
         })}

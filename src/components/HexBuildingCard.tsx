@@ -170,6 +170,12 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
           autoProcure
         )
       : null;
+  const upgradeCreditsOk = resolvedUpgrade
+    ? stockpile.derived.credits >= (resolvedUpgrade.totalCost.derived?.credits ?? 0)
+    : false;
+  const upgradeMissingMaterials = Boolean(
+    resolvedUpgrade && !resolvedUpgrade.affordable && upgradeCreditsOk
+  );
 
   const upgradingThis = tile.buildingProjects.some(
     (p) => p.kind === 'upgrade' && p.targetBuildingId === b.id
@@ -305,7 +311,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
             {b.level < MAX_HEX_LEVEL && resolvedUpgrade && (
               <button
                 type="button"
-                disabled={upgradingThis || isDemolishPending || !resolvedUpgrade.affordable}
+                disabled={upgradingThis || isDemolishPending || !upgradeCreditsOk}
                 onClick={() => {
                   onDispatch({
                     type: 'UPGRADE_HEX',
@@ -432,6 +438,11 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
                     </span>
                   )}
                 </div>
+                {upgradeMissingMaterials && (
+                  <div className="text-[10px] text-[#F59E0B]">
+                    Недостающие материалы будут заказаны со склада/сети
+                  </div>
+                )}
               </div>
             );
           })()}

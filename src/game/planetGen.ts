@@ -4,6 +4,8 @@ import {
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
   WORKFORCE_PARTICIPATION,
+  makeEmptyStockpile,
+  rollAncientGeneratorOutput,
 } from './constants';
 import {
   createRng,
@@ -45,11 +47,12 @@ function makeInitialCity(
   x: number,
   y: number,
   owner: number,
-  isCapital: boolean
+  isCapital: boolean,
+  r: () => number
 ): City {
   const pop = isCapital ? 14000 : 6000;
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
-  const publicJobs = isCapital ? 2400 : 0; // city_logistics + power_grid (2*450) + starter sawmill (1000) + starter recycler (500)
+  const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : 0; // starter farm (500)
   return {
     id,
@@ -117,6 +120,7 @@ function makeInitialCity(
           security_hq: 0,
           entertainment_hub: 0,
           city_logistics: 1,
+          warehouse: 0,
           hitech_fab: 0,
           power_grid: 1,
         }
@@ -126,9 +130,16 @@ function makeInitialCity(
           security_hq: 0,
           entertainment_hub: 0,
           city_logistics: 0,
+          warehouse: 0,
           hitech_fab: 0,
           power_grid: 0,
         },
+    publicStock: makeEmptyStockpile(),
+    privateStock: makeEmptyStockpile(),
+    overflowMode: 'block',
+    autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
+    avgConsumption: {},
+    powerGridOutput: rollAncientGeneratorOutput(r),
     pausedBuildings: {},
     construction: null,
   };
@@ -507,14 +518,23 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     capTile.regionCityId = capId;
     capTile.road = 2; // Capitals start with highway hub
     capTile.ruins = makeRuins(r, 'capital');
-    // Capital starts with public Recyclers owned by the player
-    capTile.buildings.push({
-      id: `init-cap-rec-${idx}`,
-      type: 'recycler',
-      level: 1,
-      builtTurn: 1,
-      ownership: 'public',
-    });
+    // Capital starts with public Recyclers and starter Truck Station owned by the player
+    capTile.buildings.push(
+      {
+        id: `init-cap-rec-${idx}`,
+        type: 'recycler',
+        level: 1,
+        builtTurn: 1,
+        ownership: 'public',
+      },
+      {
+        id: `init-cap-truck-${idx}`,
+        type: 'truck_station',
+        level: 1,
+        builtTurn: 1,
+        ownership: 'public',
+      }
+    );
 
     const nbs = getNeighbors(cx, cy, width, height);
     for (const [nx, ny] of nbs) {
@@ -559,14 +579,14 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       fmt.road = 1;
     }
 
-    cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true));
+    cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r));
   });
 
   neutralSpots.forEach(([nx, ny], idx) => {
     citySet.add(hexKey(nx, ny));
     tiles[ny * width + nx].ruins = makeRuins(r, 'city');
     tiles[ny * width + nx].road = 1;
-    cities.push(makeInitialCity(`neu-${idx}`, generateCityName(r, idx, false), nx, ny, -1, false));
+    cities.push(makeInitialCity(`neu-${idx}`, generateCityName(r, idx, false), nx, ny, -1, false, r));
   });
 
   // Free Villages outside faction control (sources of labor migration and private trade)

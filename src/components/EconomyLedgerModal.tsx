@@ -1,20 +1,35 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import {
+  CRITICAL_RESOURCES,
   DERIVED_RESOURCE_LIST,
   DERIVED_RESOURCE_META,
+  PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
+  getPhysicalResourceName,
+  getPhysicalResourceShort,
   getResourceMarketPrice,
+  getStockpilePhysicalTotal,
+  getStockpilePhysicalValue,
 } from '../game/constants';
 import { formatPop } from '../game/economy';
+import {
+  getCityInboundInTransit,
+  getCityOutboundInTransit,
+  getCityPrivateCapacity,
+  getCityPublicCapacity,
+} from '../game/logistics';
 import type {
   AutoTradeRule,
+  CargoShipment,
   City,
   DerivedResourceType,
   EconomyBreakdown,
   FactionStockpile,
   GameAction,
+  LogisticsSnapshot,
+  PhysicalResourceKey,
   TradableResourceKey,
   Village,
 } from '../game/types';
@@ -31,11 +46,13 @@ interface EconomyLedgerModalProps {
   economy: EconomyBreakdown;
   cities: City[];
   villages: Village[];
+  cargoShipments?: CargoShipment[];
+  logistics?: LogisticsSnapshot;
   factionName: string;
   turn: number;
 }
 
-type LedgerTab = 'resources' | 'demographics' | 'private';
+type LedgerTab = 'resources' | 'demographics' | 'private' | 'logistics';
 
 const fmt = (n: number) => (Number.isInteger(n) ? n.toString() : n.toFixed(1));
 const fmtSigned = (n: number) => {
@@ -55,17 +72,22 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   economy,
   cities,
   villages,
+  cargoShipments = [],
+  logistics,
   factionName,
   turn,
 }) => {
   const [tab, setTab] = useState<LedgerTab>('resources');
   const [allBalPct, setAllBalPct] = useState<number>(0);
   const [allStockLimit, setAllStockLimit] = useState<string>('');
+  const [selectedLogiCityId, setSelectedLogiCityId] = useState<string | null>(null);
 
   if (!open) return null;
 
   const cityById = new Map(cities.map((c) => [c.id, c]));
   const totalPoolCredits = cities.reduce((s, c) => s + Math.max(0, c.privateEco.regionalPool), 0);
+  const activeLogiCity =
+    cities.find((c) => c.id === selectedLogiCityId) ?? cities[0] ?? null;
 
   return (
     <div
@@ -120,6 +142,17 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 }`}
               >
                 Финансы и цикл денег
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('logistics')}
+                className={`px-3 py-1 rounded whitespace-nowrap transition-colors ${
+                  tab === 'logistics'
+                    ? 'bg-[#2A3441] text-[#E6EDF3] font-medium'
+                    : 'text-[#8B98A8] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Склады и логистика
               </button>
             </div>
             <button
@@ -1018,6 +1051,398 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
               </div>
             </>
           )}
+
+          {tab === 'logistics' && (() => {
+            const stalledCount = cargoShipments.filter((s) => s.stalled).length;
+            const totalTransitVol = cargoShipments.reduce((s, sh) => s + sh.amount, 0);
+            const allUnfulfilled = cities.flatMap((c) =>
+              (c.logisticsStats?.orders ?? [])
+                .filter((o) => o.unfulfilled > 0.05)
+                .map((o) => ({ cityName: c.name, cityId: c.id, order: o }))
+            );
+            const unreachableCount = logistics?.unreachableCities?.length ?? 0;
+
+            return (
+              <>
+                {/* 4 Logistics & Warehouse Summary Cards */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
+                    <div className="text-xs text-[#8B98A8]">Грузы в пути</div>
+                    <div className="font-mono-tabular text-lg font-semibold text-[#38BDF8] mt-0.5">
+                      {cargoShipments.length} ({fmt(totalTransitVol)} ед.)
+                    </div>
+                    <div
+                      className={`text-xs mt-0.5 ${
+                        stalledCount > 0 ? 'text-[#EF4444]' : 'text-[#22C55E]'
+                      }`}
+                    >
+                      {stalledCount > 0 ? `Задержано: ${stalledCount}` : 'Все маршруты открыты'}
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
+                    <div className="text-xs text-[#8B98A8]">Неудовлетвор. заказы</div>
+                    <div
+                      className={`font-mono-tabular text-lg font-semibold mt-0.5 ${
+                        allUnfulfilled.length > 0 ? 'text-[#F59E0B]' : 'text-[#22C55E]'
+                      }`}
+                    >
+                      {allUnfulfilled.length}
+                    </div>
+                    <div className="text-xs text-[#8B98A8] mt-0.5">
+                      По итогам автозаказов
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
+                    <div className="text-xs text-[#8B98A8]">Узкие места / Без связи</div>
+                    <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
+                      {economy.bottleneckHexes} / {unreachableCount}
+                    </div>
+                    <div className="text-xs text-[#8B98A8] mt-0.5">
+                      Нагрузка {economy.lisUsed}/{economy.lisGenerated} LIS
+                    </div>
+                  </div>
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
+                    <div className="text-xs text-[#8B98A8]">Городов в сети</div>
+                    <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
+                      {cities.length - unreachableCount} / {cities.length}
+                    </div>
+                    <div className="text-xs text-[#8B98A8] mt-0.5">
+                      Общая склад. ёмкость по секторам
+                    </div>
+                  </div>
+                </div>
+
+                {/* Per-City Warehouses & Balance Overview */}
+                <div>
+                  <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
+                    Склады и баланс городов (нажмите на город для деталей)
+                  </h3>
+                  <div className="border border-[#2A3441] rounded overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                        <tr>
+                          <th className="text-left font-medium px-3 py-2">Город</th>
+                          <th className="text-right font-medium px-2.5 py-2">Гос. склад</th>
+                          <th className="text-center font-medium px-2.5 py-2">Переполн.</th>
+                          <th className="text-right font-medium px-2.5 py-2 text-[#FACC15]">Частн. склад</th>
+                          <th className="text-right font-medium px-2.5 py-2">Прод / Расх</th>
+                          <th className="text-right font-medium px-2.5 py-2">Имп / Эксп</th>
+                          <th className="text-right font-medium px-2.5 py-2">В пути (±)</th>
+                          <th className="text-right font-medium px-3 py-2">Дефицит / Отказы</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#2A3441]">
+                        {cities.map((c) => {
+                          const st = c.logisticsStats;
+                          const pubUsed = getStockpilePhysicalTotal(c.publicStock);
+                          const pubCap = st?.publicCap ?? c.publicCapacity ?? 1100;
+                          const privUsed = getStockpilePhysicalTotal(c.privateStock);
+                          const privCap = st?.privateCap ?? getCityPrivateCapacity(c);
+                          const flows = economy.cityLogisticsFlows?.[c.id];
+                          const prodSum = PHYSICAL_RESOURCE_KEYS.reduce(
+                            (s, k) => s + (flows?.pubProd[k] ?? st?.publicProd[k] ?? 0) + (flows?.privProd[k] ?? st?.privateProd[k] ?? 0),
+                            0
+                          );
+                          const consSum = PHYSICAL_RESOURCE_KEYS.reduce(
+                            (s, k) => s + (flows?.pubCons[k] ?? st?.publicCons[k] ?? 0) + (flows?.privCons[k] ?? st?.privateCons[k] ?? 0),
+                            0
+                          );
+                          const impSum = PHYSICAL_RESOURCE_KEYS.reduce((s, k) => s + (st?.imports[k] ?? 0), 0);
+                          const expSum = PHYSICAL_RESOURCE_KEYS.reduce((s, k) => s + (st?.exports[k] ?? 0), 0);
+                          const inT = Object.values(getCityInboundInTransit({ cargoShipments }, c.id)).reduce((s, v) => s + (v ?? 0), 0);
+                          const outT = Object.values(getCityOutboundInTransit({ cargoShipments }, c.id)).reduce((s, v) => s + (v ?? 0), 0);
+                          const defSum = PHYSICAL_RESOURCE_KEYS.reduce(
+                            (s, k) => s + (st?.deficits[k] ?? flows?.deficits[k] ?? 0),
+                            0
+                          );
+                          const unfSum = PHYSICAL_RESOURCE_KEYS.reduce((s, k) => s + (st?.unfulfilledOrders[k] ?? 0), 0);
+                          const overflowMode = c.overflowMode ?? 'block';
+                          const selected = activeLogiCity?.id === c.id;
+                          const unreachable = logistics?.unreachableCities?.includes(c.id) ?? false;
+                          return (
+                            <tr
+                              key={c.id}
+                              onClick={() => setSelectedLogiCityId(c.id)}
+                              className={`cursor-pointer transition-colors ${
+                                selected ? 'bg-[#1E2936]' : 'hover:bg-[#1E2732]/50'
+                              }`}
+                            >
+                              <td className="px-3 py-2 font-medium text-[#E6EDF3] whitespace-nowrap">
+                                {c.name}
+                                {c.isCapital && (
+                                  <span className="ml-1.5 text-[10px] text-[#E08A3C]">(Стол.)</span>
+                                )}
+                                {unreachable && (
+                                  <span className="ml-1.5 text-[10px] text-[#EF4444]">[Отрезан]</span>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
+                                <span className={pubUsed >= pubCap * 0.95 ? 'text-[#EF4444]' : 'text-[#E6EDF3]'}>
+                                  {Math.round(pubUsed)}
+                                </span>
+                                <span className="text-[#64748B]"> / {pubCap}</span>
+                              </td>
+                              <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={!canAct}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDispatch({
+                                      type: 'SET_CITY_OVERFLOW_MODE',
+                                      cityId: c.id,
+                                      mode: overflowMode === 'block' ? 'sell' : 'block',
+                                    });
+                                  }}
+                                  className={`px-2 py-0.5 rounded border text-[10.5px] disabled:opacity-45 ${
+                                    overflowMode === 'sell'
+                                      ? 'border-[#FACC15]/60 bg-[#FACC15]/15 text-[#FACC15]'
+                                      : 'border-[#2A3441] bg-[#141A21] text-[#CBD5E1]'
+                                  }`}
+                                >
+                                  {overflowMode === 'sell' ? 'Автосбыт' : 'Блок'}
+                                </button>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
+                                <span className="text-[#FACC15]">{Math.round(privUsed)}</span>
+                                <span className="text-[#64748B]"> / {privCap}</span>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
+                                <span className="text-[#22C55E]">+{Math.round(prodSum)}</span>
+                                <span className="text-[#64748B]"> / </span>
+                                <span className="text-[#F87171]">−{Math.round(consSum)}</span>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
+                                <span className="text-[#22C55E]">+{Math.round(impSum)}</span>
+                                <span className="text-[#64748B]"> / </span>
+                                <span className="text-[#E08A3C]">−{Math.round(expSum)}</span>
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap text-[#38BDF8]">
+                                +{Math.round(inT)} / −{Math.round(outT)}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono-tabular whitespace-nowrap">
+                                {defSum > 0.5 || unfSum > 0.5 ? (
+                                  <span className="text-[#EF4444]">
+                                    {Math.round(defSum)} / {Math.round(unfSum)}
+                                  </span>
+                                ) : (
+                                  <span className="text-[#22C55E]">OK</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Selected City Resource Breakdown */}
+                {activeLogiCity && (() => {
+                  const st = activeLogiCity.logisticsStats;
+                  const flows = economy.cityLogisticsFlows?.[activeLogiCity.id];
+                  const inMap = getCityInboundInTransit({ cargoShipments }, activeLogiCity.id);
+                  const outMap = getCityOutboundInTransit({ cargoShipments }, activeLogiCity.id);
+                  return (
+                    <div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                          Детализация склада: {activeLogiCity.name}
+                        </h3>
+                        <span className="text-xs text-[#8B98A8] font-mono-tabular">
+                          Гос {Math.round(getStockpilePhysicalTotal(activeLogiCity.publicStock))}/
+                          {st?.publicCap ?? activeLogiCity.publicCapacity ?? 1100} · Частн{' '}
+                          {Math.round(getStockpilePhysicalTotal(activeLogiCity.privateStock))}/
+                          {st?.privateCap ?? getCityPrivateCapacity(activeLogiCity)}
+                        </span>
+                      </div>
+                      <div className="border border-[#2A3441] rounded overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                            <tr>
+                              <th className="text-left font-medium px-3 py-2">Ресурс</th>
+                              <th className="text-right font-medium px-2.5 py-2">Гос.</th>
+                              <th className="text-right font-medium px-2.5 py-2 text-[#FACC15]">Частн.</th>
+                              <th className="text-right font-medium px-2.5 py-2">Произв.</th>
+                              <th className="text-right font-medium px-2.5 py-2">Потребл.</th>
+                              <th className="text-right font-medium px-2.5 py-2">Имп / Эксп</th>
+                              <th className="text-right font-medium px-2.5 py-2">В пути (±)</th>
+                              <th className="text-right font-medium px-3 py-2">Деф / Отказ</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#2A3441]">
+                            {PHYSICAL_RESOURCE_KEYS.map((rk: PhysicalResourceKey) => {
+                              const pubV = getStockpilePhysicalValue(activeLogiCity.publicStock, rk);
+                              const privV = getStockpilePhysicalValue(activeLogiCity.privateStock, rk);
+                              const prod =
+                                (flows?.pubProd[rk] ?? st?.publicProd[rk] ?? 0) +
+                                (flows?.privProd[rk] ?? st?.privateProd[rk] ?? 0);
+                              const cons =
+                                (flows?.pubCons[rk] ?? st?.publicCons[rk] ?? 0) +
+                                (flows?.privCons[rk] ?? st?.privateCons[rk] ?? 0);
+                              const imp = st?.imports[rk] ?? 0;
+                              const exp = st?.exports[rk] ?? 0;
+                              const ti = inMap[rk] ?? 0;
+                              const to = outMap[rk] ?? 0;
+                              const def = (st?.deficits[rk] ?? 0) + (flows?.deficits[rk] ?? 0);
+                              const unf = st?.unfulfilledOrders[rk] ?? 0;
+                              return (
+                                <tr key={rk} className="hover:bg-[#1E2732]/50">
+                                  <td className="px-3 py-1.5 font-medium text-[#E6EDF3] whitespace-nowrap">
+                                    <span className={CRITICAL_RESOURCES.has(rk) ? 'text-[#38BDF8]' : ''}>
+                                      {getPhysicalResourceName(rk)}
+                                    </span>{' '}
+                                    <span className="text-[#64748B] font-mono-tabular">
+                                      ({getPhysicalResourceShort(rk)})
+                                    </span>
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#E6EDF3]">
+                                    {fmt(pubV)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#FACC15]">
+                                    {fmt(privV)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#22C55E]">
+                                    +{fmt(prod)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#F87171]">
+                                    −{fmt(cons)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#8B98A8]">
+                                    +{fmt(imp)} / −{fmt(exp)}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#38BDF8]">
+                                    +{fmt(ti)} / −{fmt(to)}
+                                  </td>
+                                  <td className="px-3 py-1.5 text-right font-mono-tabular">
+                                    {def > 0.1 || unf > 0.1 ? (
+                                      <span className="text-[#EF4444]">
+                                        {fmt(def)} / {fmt(unf)}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[#64748B]">0</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Active Cargo Shipments & Unfulfilled Orders */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
+                      Активные рейсы грузов ({cargoShipments.length})
+                    </h3>
+                    <div className="border border-[#2A3441] rounded overflow-hidden">
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                          <tr>
+                            <th className="text-left font-medium px-2.5 py-1.5">Маршрут</th>
+                            <th className="text-left font-medium px-2.5 py-1.5">Груз</th>
+                            <th className="text-right font-medium px-2.5 py-1.5">Срок</th>
+                            <th className="text-right font-medium px-2.5 py-1.5">Статус</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#2A3441]">
+                          {cargoShipments.length === 0 ? (
+                            <tr>
+                              <td colSpan={4} className="px-3 py-4 text-center text-[#64748B]">
+                                Нет грузов в пути
+                              </td>
+                            </tr>
+                          ) : (
+                            cargoShipments.map((s) => {
+                              const fromName = cityById.get(s.sourceCityId)?.name ?? s.sourceCityId;
+                              const toName =
+                                s.purpose === 'construction'
+                                  ? `Стройка [${s.targetX},${s.targetY}]`
+                                  : cityById.get(s.targetCityId)?.name ?? s.targetCityId;
+                              return (
+                                <tr key={s.id} className="hover:bg-[#1E2732]/50">
+                                  <td className="px-2.5 py-1.5 text-[#CBD5E1]">
+                                    {fromName} → {toName}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 font-mono-tabular text-[#E6EDF3]">
+                                    {getPhysicalResourceShort(s.resource)} ×{fmt(s.amount)}
+                                    <span className="ml-1 text-[10px] text-[#8B98A8]">
+                                      ({s.sector === 'private' ? 'част' : 'гос'})
+                                    </span>
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#38BDF8]">
+                                    {s.turnsRemaining}/{s.totalTurns} х.
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-right">
+                                    {s.stalled ? (
+                                      <span className="text-[#EF4444]" title={s.stallReason}>
+                                        Задержан
+                                      </span>
+                                    ) : (
+                                      <span className="text-[#22C55E]">В пути</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
+                      Неудовлетворённые заказы ({allUnfulfilled.length})
+                    </h3>
+                    <div className="border border-[#2A3441] rounded overflow-hidden">
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                          <tr>
+                            <th className="text-left font-medium px-2.5 py-1.5">Город</th>
+                            <th className="text-left font-medium px-2.5 py-1.5">Ресурс</th>
+                            <th className="text-right font-medium px-2.5 py-1.5">Нужно / Отказ</th>
+                            <th className="text-right font-medium px-2.5 py-1.5">Приор.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#2A3441]">
+                          {allUnfulfilled.length === 0 ? (
+                            <tr>
+                              <td colSpan={4} className="px-3 py-4 text-center text-[#22C55E]">
+                                Все заказы обеспечены
+                              </td>
+                            </tr>
+                          ) : (
+                            allUnfulfilled.map(({ cityName, order }) => (
+                              <tr key={order.id} className="hover:bg-[#1E2732]/50">
+                                <td className="px-2.5 py-1.5 text-[#E6EDF3]">{cityName}</td>
+                                <td className="px-2.5 py-1.5 text-[#CBD5E1]">
+                                  {getPhysicalResourceShort(order.resource)}
+                                  <span className="ml-1 text-[10px] text-[#8B98A8]">
+                                    ({order.sector === 'private' ? 'част' : 'гос'})
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#EF4444]">
+                                  {fmt(order.needed)} / {fmt(order.unfulfilled)}
+                                </td>
+                                <td className="px-2.5 py-1.5 text-right text-[10.5px] text-[#F59E0B]">
+                                  {order.priority === 'critical' ? 'Крит.' : 'Обыч.'}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
     </div>
