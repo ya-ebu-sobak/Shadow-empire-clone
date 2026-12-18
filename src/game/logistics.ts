@@ -1205,17 +1205,8 @@ export function reclaimTerritory(state: GameState): void {
 
   for (const c of cities) {
     if (c.owner < 0) continue;
-    const activatePrivateProjects = (tile: HexTile) => {
-      for (const project of tile.buildingProjects) {
-        if (project.faction < 0) project.faction = c.owner;
-      }
-      if (tile.roadProject && tile.roadProject.faction < 0) {
-        tile.roadProject.faction = c.owner;
-      }
-    };
     const cityTile = tiles[c.y * width + c.x];
     cityTile.owner = c.owner;
-    activatePrivateProjects(cityTile);
     const rad = c.isCapital ? 2 : 1;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -1223,7 +1214,6 @@ export function reclaimTerritory(state: GameState): void {
           const t = tiles[y * width + x];
           if (TERRAIN_MOVE_COST[t.terrain] < 9 && t.owner === -1) {
             t.owner = c.owner;
-            activatePrivateProjects(t);
           }
         }
       }
@@ -1232,6 +1222,17 @@ export function reclaimTerritory(state: GameState): void {
   // Projects on captured hexes become assets of the new territorial owner.
   // Rebind their logistics references and return old-faction shipments to their
   // source warehouses, so cargo cannot remain stranded on a project that changed hands.
+  for (const t of tiles) {
+    if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
+      for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
+        const nt = tiles[ny * width + nx];
+        if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
+          nt.owner = t.owner;
+        }
+      }
+    }
+  }
+
   const cityIdsByOwner = new Map<number, Set<string>>();
   for (const city of cities) {
     const ids = cityIdsByOwner.get(city.owner) ?? new Set<string>();
@@ -1271,17 +1272,6 @@ export function reclaimTerritory(state: GameState): void {
       }
       return false;
     });
-  }
-
-  for (const t of tiles) {
-    if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
-      for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
-        const nt = tiles[ny * width + nx];
-        if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
-          nt.owner = t.owner;
-        }
-      }
-    }
   }
 
   const capturingUnits: { unit: Unit; headcount: number }[] = [];
