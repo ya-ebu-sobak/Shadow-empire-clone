@@ -5325,7 +5325,12 @@ function runMigration(state: GameState): void {
 
     let bestCity: City | null = null;
     let bestScore = 0;
+    const villageTile = state.tiles[village.y * state.width + village.x];
+    if (!villageTile) continue;
+    const villageOwner = villageTile.owner;
     for (const city of destinations) {
+      // Residents may move within their faction or to a neutral city, never into another faction.
+      if (city.owner !== -1 && city.owner !== villageOwner) continue;
       const routeCost = routeCostForMigration([village.x, village.y], [city.x, city.y]);
       if (!Number.isFinite(routeCost)) continue;
       const score = migrationDestinationScore(null, city, routeCost, village.qol);
@@ -5363,9 +5368,9 @@ function runMigration(state: GameState): void {
     let bestRouteCost = Infinity;
     for (const destination of destinations) {
       if (destination.id === origin.id) continue;
-      // Faction cities exchange migrants only with their own faction or neutral cities.
-      // Neutral cities may attract residents from any faction.
-      if (origin.owner >= 0 && destination.owner >= 0 && destination.owner !== origin.owner) continue;
+      // Migration is allowed within the same faction or into neutral cities.
+      // Neutral cities do not send residents directly into a faction city.
+      if (destination.owner !== -1 && destination.owner !== origin.owner) continue;
       const routeCost = routeCostForMigration([origin.x, origin.y], [destination.x, destination.y]);
       if (!Number.isFinite(routeCost)) continue;
       const score = migrationDestinationScore(origin, destination, routeCost, origin.qol);
