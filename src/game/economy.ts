@@ -4905,11 +4905,9 @@ export function applyEconomyTurn(state: GameState, faction: number, skipNeutralS
         reg.citizenSpending
       ).toFixed(1)
     );
-    const savingsRate = c.privateEco.citizenCredits < 0 ? 0.1 : 0.2;
-    const citizenSavings = Math.min(
-      Math.max(0, citizenCashBeforeSavings),
-      Math.max(0, grossCitizenIncome * savingsRate)
-    );
+    // Save from disposable cash after taxes and actual household spending.
+    const savingsRate = 0.2;
+    const citizenSavings = Number((Math.max(0, citizenCashBeforeSavings) * savingsRate).toFixed(1));
     c.privateEco.citizenCredits = Math.max(
       0,
       Number((citizenCashBeforeSavings - citizenSavings).toFixed(1))
@@ -5082,10 +5080,6 @@ export function applyEconomyTurn(state: GameState, faction: number, skipNeutralS
 
   runPrivateInvestmentAI(state, faction, eco);
   runAutomaticCityOrders(state, faction, cityConsForOrders, cityDeficitsForOrders);
-  if (!skipNeutralSimulation) {
-    if (faction === 0) runNeutralCityEconomy(state);
-    runMigration(state, faction);
-  }
   syncFactionStockpilesFromCities(state, faction);
 
   if (foodDeficit) {
@@ -5150,8 +5144,13 @@ function runNeutralCityEconomy(state: GameState): void {
   // Run the exact same production, consumption, private investment, warehouse and
   // village-trade pipeline in an isolated virtual faction. The real game keeps
   // neutral ownership (-1), so this simulation cannot touch a player's economy.
-  const sim = structuredClone(state);
-  sim.players = [{ id: 'neutral-market', name: 'Нейтральный рынок', isAI: true, color: '#888888' }];
+  const sim = {
+    ...state,
+    players: [{ id: 'neutral-market', name: 'Нейтральный рынок', isAI: true, color: '#888888' }],
+    cities: [], tiles: [], villages: [], units: [], models: [], reserves: [], trainingQueue: [], returnQueue: [],
+    stockpiles: [createEmptyPrivateStockpile()], privateStockpiles: [createEmptyPrivateStockpile()],
+    autoProcurePrivate: [false], autoTradeRules: [{}], research: [[]], cargoShipments: [], log: [],
+  } as GameState;
   sim.cities = neutralCities.map((city) => ({
     ...city,
     owner: 0,
@@ -5178,20 +5177,10 @@ function runNeutralCityEconomy(state: GameState): void {
       ? { ...tile.roadProject, faction: 0, ownership: 'private' as const, fundedByPool: true }
       : null,
   }));
-  sim.villages = state.villages.filter((village) => {
-    const tile = state.tiles[village.y * state.width + village.x];
-    return tile?.owner === -1;
-  });
-  sim.units = [];
-  sim.models = [];
-  sim.reserves = [];
-  sim.trainingQueue = [];
-  sim.returnQueue = [];
-  sim.stockpiles = [createEmptyPrivateStockpile()];
-  sim.privateStockpiles = [createEmptyPrivateStockpile()];
-  sim.autoProcurePrivate = [false];
-  sim.autoTradeRules = [{}];
-  sim.research = [[]];
+  const villagePartners = getVillageTradePartnerMap(state);
+  sim.villages = state.villages
+    .filter((village) => villagePartners.get(village.id)?.owner === -1)
+    .map((village) => ({ ...village }));
   sim.cargoShipments = (state.cargoShipments ?? [])
     .filter((shipment) => shipment.faction === -1)
     .map((shipment) => ({ ...shipment, faction: 0 }));
@@ -5205,7 +5194,7 @@ function runNeutralCityEconomy(state: GameState): void {
   for (const city of neutralCities) {
     const simulated = simulatedCities.get(city.id);
     if (!simulated) continue;
-    Object.assign(city, simulated, { owner: -1, isCapital: city.isCapital });
+    Object.assign(city, simulated, { owner: -1, isCapital: city.isCapital, policy: city.policy, autoOrderConfig: city.autoOrderConfig });
   }
 
   for (let i = 0; i < state.tiles.length; i++) {
@@ -5233,7 +5222,7 @@ function runNeutralCityEconomy(state: GameState): void {
   }));
   state.cargoShipments = [...otherShipments, ...neutralShipments];
   state.nextShipmentId = Math.max(state.nextShipmentId ?? 1, sim.nextShipmentId ?? 1);
-  if (sim.log.length > 0) state.log.push(...sim.log.slice(-3));
+  // Keep virtual-faction diagnostics out of the player's event log.
 }
 
 export function preSimulateNeutralCities(state: GameState, turns = 6): void {
@@ -5250,7 +5239,7 @@ function migrationDestinationScore(
 ): number {
   const openJobs = destination.privateEco.openJobs;
   const housingCap = getCityPopCap(destination);
-  const hasRoom = destination.pop < housingCap * 1.05;
+  const hasRoom = destination.pop < housingCap;
   if (!hasRoom || (openJobs <= 0 && destination.qol < sourceQol + 8)) return -Infinity;
   const wage = Math.max(destination.policy.publicWage, destination.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
   return (
@@ -5292,10 +5281,12 @@ function runMigration(state: GameState, activeFaction: number): void {
     }
 
     if (bestCity && bestScore > 0.35) {
+      const freeHousing = Math.max(0, getCityPopCap(bestCity) - bestCity.pop);
       const migrants = Math.min(
-        250,
+        350,
         village.pop - 500,
-        Math.max(10, Math.round(Math.min(village.pop, 15000) * Math.min(0.018, 0.0035 * bestScore)))
+        freeHousing,
+        Math.max(10, Math.round(Math.min(village.pop, 15000) * Math.min(0.024, 0.005 * bestScore)))
       );
       if (migrants > 0) {
         village.pop -= migrants;
@@ -5330,8 +5321,10 @@ function runMigration(state: GameState, activeFaction: number): void {
     }
 
     if (!bestCity || bestScore < 0.75 || bestRouteCost > 16) continue;
+    const freeHousing = Math.max(0, getCityPopCap(bestCity) - bestCity.pop);
     const migrants = Math.min(
       180,
+      freeHousing,
       Math.max(0, origin.pop - Math.max(1800, Math.round(origin.pop * 0.75))),
       Math.round(origin.pop * Math.min(0.006, 0.0012 * bestScore))
     );
