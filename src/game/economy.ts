@@ -846,17 +846,17 @@ function allocateCompetitiveWorkers(
 ): { publicWorkers: number; privateWorkers: number } {
   const totalNeeded = publicJobsNeeded + privateJobsNeeded;
   if (totalNeeded <= 0) return { publicWorkers: 0, privateWorkers: 0 };
-  if (totalNeeded <= availableWorkers) {
-    return { publicWorkers: publicJobsNeeded, privateWorkers: privateJobsNeeded };
-  }
-  if (privateJobsNeeded <= 0) {
+  if (privateJobsNeeded > 0 && privateWage <= 0) {
+    // Unfunded private jobs cannot claim workers as if they were paid.
     return {
       publicWorkers: Math.min(availableWorkers, publicJobsNeeded),
       privateWorkers: 0,
     };
   }
-  if (privateWage <= 0) {
-    // Unfunded private jobs cannot claim workers as if they were paid.
+  if (totalNeeded <= availableWorkers) {
+    return { publicWorkers: publicJobsNeeded, privateWorkers: privateJobsNeeded };
+  }
+  if (privateJobsNeeded <= 0) {
     return {
       publicWorkers: Math.min(availableWorkers, publicJobsNeeded),
       privateWorkers: 0,
@@ -3539,7 +3539,7 @@ export function computeFactionEconomy(
   }
 
   // 10.5 External Trade with Free Villages from Regional City's Private Warehouse
-  const villagePartnerMap = getVillageTradePartnerMap(state);
+  const villagePartnerMap = getVillageTradePartnerMap(state, true);
   const pairedVillages: { village: Village; city: City; food: number; water: number; fuel: number; steel: number }[] = [];
   for (const v of state.villages) {
     const partner = villagePartnerMap.get(v.id);
@@ -4914,7 +4914,9 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     );
     // Save a share of this turn's disposable income, not the accumulated cash balance.
     const disposableIncome = Math.max(0, grossCitizenIncome - reg.incomeTaxCollected - reg.citizenSpending);
-    const citizenSavings = Number((disposableIncome * 0.2).toFixed(1));
+    const citizenSavings = Number(
+      Math.min(disposableIncome * 0.2, Math.max(0, citizenCashBeforeSavings)).toFixed(1)
+    );
     c.privateEco.citizenCredits = Math.max(
       0,
       Number((citizenCashBeforeSavings - citizenSavings).toFixed(1))
@@ -5242,6 +5244,7 @@ function runNeutralCityEconomy(state: GameState): void {
     if (original.owner !== -1) continue;
     const simulated = sim.tiles[i];
     original.buildings = simulated.buildings;
+    original.regionCityId = simulated.regionCityId;
     original.buildingProjects = simulated.buildingProjects.map((project) => ({
       ...project,
       faction: -1,
