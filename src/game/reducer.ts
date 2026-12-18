@@ -1173,6 +1173,9 @@ function moveUnitStepToTile(
     ) {
       const prevOwner = city.owner;
       city.owner = unit.owner;
+      // Re-run territorial synchronization after the owner changes so projects
+      // and their in-transit cargo are transferred in this same capture action.
+      reclaimTerritory(next);
       city.pendingDemolishes = {};
       // The city and its local economy are captured intact, including an active
       // construction project and its already reserved/delivered materials.
