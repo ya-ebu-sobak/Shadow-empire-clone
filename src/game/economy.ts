@@ -5349,6 +5349,9 @@ function runMigration(state: GameState): void {
     let bestRouteCost = Infinity;
     for (const destination of destinations) {
       if (destination.id === origin.id) continue;
+      // Faction cities exchange migrants only with their own faction or neutral cities.
+      // Neutral cities may attract residents from any faction.
+      if (origin.owner >= 0 && destination.owner >= 0 && destination.owner !== origin.owner) continue;
       const routeCost = routeCostForMigration([origin.x, origin.y], [destination.x, destination.y]);
       if (!Number.isFinite(routeCost)) continue;
       const score = migrationDestinationScore(origin, destination, routeCost, origin.qol);
