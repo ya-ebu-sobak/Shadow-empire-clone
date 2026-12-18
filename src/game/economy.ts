@@ -5099,28 +5099,51 @@ export function applyEconomyTurn(state: GameState, faction: number, skipNeutralS
   state.log = state.log.slice(-10);
 }
 
-function getMigrationRouteCost(
+function getMigrationRouteCosts(
   state: GameState,
   from: [number, number],
-  to: [number, number],
   maxCost = 18
-): number {
+): Map<string, number> {
   const startKey = hexKey(from[0], from[1]);
-  const endKey = hexKey(to[0], to[1]);
-  if (startKey === endKey) return 0;
   const costs = new Map<string, number>([[startKey, 0]]);
-  const queue: { x: number; y: number; cost: number }[] = [
-    { x: from[0], y: from[1], cost: 0 },
-  ];
+  const queue: { x: number; y: number; cost: number }[] = [{ x: from[0], y: from[1], cost: 0 }];
+
+  // Binary min-heap keeps Dijkstra queue operations logarithmic.
+  const push = (node: { x: number; y: number; cost: number }) => {
+    let i = queue.length;
+    queue.push(node);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (queue[parent].cost <= node.cost) break;
+      queue[i] = queue[parent];
+      i = parent;
+    }
+    queue[i] = node;
+  };
+  const pop = (): { x: number; y: number; cost: number } | undefined => {
+    if (queue.length === 0) return undefined;
+    const root = queue[0];
+    const tail = queue.pop()!;
+    if (queue.length > 0) {
+      let i = 0;
+      while (true) {
+        const left = i * 2 + 1;
+        const right = left + 1;
+        if (left >= queue.length) break;
+        const child = right < queue.length && queue[right].cost < queue[left].cost ? right : left;
+        if (queue[child].cost >= tail.cost) break;
+        queue[i] = queue[child];
+        i = child;
+      }
+      queue[i] = tail;
+    }
+    return root;
+  };
 
   while (queue.length > 0) {
-    queue.sort((a, b) => a.cost - b.cost);
-    const current = queue.shift()!;
+    const current = pop()!;
     const currentKey = hexKey(current.x, current.y);
-    if (current.cost > (costs.get(currentKey) ?? Infinity)) continue;
-    if (currentKey === endKey) return current.cost;
-    if (current.cost > maxCost) continue;
-
+    if (current.cost > (costs.get(currentKey) ?? Infinity) || current.cost > maxCost) continue;
     for (const [nx, ny] of getNeighbors(current.x, current.y, state.width, state.height)) {
       const tile = state.tiles[ny * state.width + nx];
       if (!tile || TERRAIN_MOVE_COST[tile.terrain] >= 9) continue;
@@ -5130,11 +5153,11 @@ function getMigrationRouteCost(
       const key = hexKey(nx, ny);
       if (nextCost <= maxCost && nextCost < (costs.get(key) ?? Infinity)) {
         costs.set(key, nextCost);
-        queue.push({ x: nx, y: ny, cost: nextCost });
+        push({ x: nx, y: ny, cost: nextCost });
       }
     }
   }
-  return Infinity;
+  return costs;
 }
 
 function runNeutralCityEconomy(state: GameState): void {
@@ -5231,6 +5254,11 @@ export function preSimulateNeutralCities(state: GameState, turns = 6): void {
   }
 }
 
+export function advanceNeutralWorldTurn(state: GameState): void {
+  runNeutralCityEconomy(state);
+  runMigration(state);
+}
+
 function migrationDestinationScore(
   origin: City | null,
   destination: City,
@@ -5252,26 +5280,36 @@ function migrationDestinationScore(
   );
 }
 
-function runMigration(state: GameState, activeFaction: number): void {
-  const destinations = state.cities.filter(
-    (city) => city.owner === activeFaction || city.owner === -1
-  );
+function runMigration(state: GameState): void {
+  const destinations = state.cities.filter((city) => city.owner >= 0 || city.owner === -1);
+  const routeCache = new Map<string, Map<string, number>>();
+  const routeCostForMigration = (from: [number, number], to: [number, number]): number => {
+    const sourceKey = hexKey(from[0], from[1]);
+    let costs = routeCache.get(sourceKey);
+    if (!costs) {
+      costs = getMigrationRouteCosts(state, from);
+      routeCache.set(sourceKey, costs);
+    }
+    return costs.get(hexKey(to[0], to[1])) ?? Infinity;
+  };
+
+  // Village growth and migration indicators advance once per global world turn.
+  for (const village of state.villages) {
+    village.lastMigrationOut = 0;
+    village.lastTargetCityName = null;
+    if (village.pop < village.maxPop) {
+      village.pop = Math.min(village.maxPop, village.pop + Math.max(10, Math.round(village.pop * 0.004)));
+    }
+  }
 
   // Village-to-city migration: road-connected settlements can attract people from farther away.
   for (const village of state.villages) {
-    if (activeFaction === 0) {
-      village.lastMigrationOut = 0;
-      village.lastTargetCityName = null;
-      if (village.pop < village.maxPop) {
-        village.pop = Math.min(village.maxPop, village.pop + Math.max(10, Math.round(village.pop * 0.004)));
-      }
-    }
     if (village.pop <= 1000) continue;
 
     let bestCity: City | null = null;
     let bestScore = 0;
     for (const city of destinations) {
-      const routeCost = getMigrationRouteCost(state, [village.x, village.y], [city.x, city.y]);
+      const routeCost = routeCostForMigration([village.x, village.y], [city.x, city.y]);
       if (!Number.isFinite(routeCost)) continue;
       const score = migrationDestinationScore(null, city, routeCost, village.qol);
       if (score > bestScore) {
@@ -5300,9 +5338,7 @@ function runMigration(state: GameState, activeFaction: number): void {
   }
 
   // City-to-city migration is deliberately small and follows traversable terrain/roads.
-  const origins = state.cities.filter(
-    (city) => city.owner === activeFaction || (activeFaction === 0 && city.owner === -1)
-  );
+  const origins = state.cities.filter((city) => city.owner >= 0 || city.owner === -1);
   for (const origin of origins) {
     if (origin.pop < 2500) continue;
     let bestCity: City | null = null;
@@ -5310,7 +5346,7 @@ function runMigration(state: GameState, activeFaction: number): void {
     let bestRouteCost = Infinity;
     for (const destination of destinations) {
       if (destination.id === origin.id) continue;
-      const routeCost = getMigrationRouteCost(state, [origin.x, origin.y], [destination.x, destination.y]);
+      const routeCost = routeCostForMigration([origin.x, origin.y], [destination.x, destination.y]);
       if (!Number.isFinite(routeCost)) continue;
       const score = migrationDestinationScore(origin, destination, routeCost, origin.qol);
       if (score > bestScore) {
