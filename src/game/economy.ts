@@ -64,6 +64,7 @@ import {
   getCityPrivateCapacity,
   getCityPublicCapacity,
   reclaimTerritory,
+  assignRegions,
   runAutomaticCityOrders,
   syncFactionStockpilesFromCities,
 } from './logistics';
@@ -4820,7 +4821,7 @@ function runPrivateInvestmentAI(
   }
 }
 
-export function applyEconomyTurn(state: GameState, faction: number): void {
+export function applyEconomyTurn(state: GameState, faction: number, skipNeutralSimulation = false): void {
   if (!state.privateStockpiles) {
     state.privateStockpiles = state.players.map(() => createEmptyPrivateStockpile());
   }
@@ -5081,8 +5082,10 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
 
   runPrivateInvestmentAI(state, faction, eco);
   runAutomaticCityOrders(state, faction, cityConsForOrders, cityDeficitsForOrders);
-  if (faction === 0) runNeutralCityEconomy(state);
-  runMigration(state, faction);
+  if (!skipNeutralSimulation) {
+    if (faction === 0) runNeutralCityEconomy(state);
+    runMigration(state, faction);
+  }
   syncFactionStockpilesFromCities(state, faction);
 
   if (foodDeficit) {
@@ -5141,84 +5144,96 @@ function getMigrationRouteCost(
 }
 
 function runNeutralCityEconomy(state: GameState): void {
-  for (const city of state.cities) {
-    if (city.owner !== -1) continue;
+  const neutralCities = state.cities.filter((city) => city.owner === -1);
+  if (neutralCities.length === 0) return;
 
-    const workers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
-    const jobs = Math.max(250, city.privateEco.privateJobsNeeded || city.privateEco.privateBuildingsCount * 400);
-    const employed = Math.min(workers, jobs);
-    const wage = Math.max(2, city.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
-    // Neutral towns trade with an abstract outside market; this keeps their local economy
-    // autonomous without borrowing from any playable faction's treasury.
-    const marketRevenue = Number(((employed / 1000) * wage * 1.35).toFixed(1));
-    const wages = Math.min(
-      city.privateEco.regionalPool + marketRevenue,
-      Number(((employed / 1000) * wage).toFixed(1))
-    );
-    const householdSpending = Math.min(
-      city.privateEco.citizenCredits + wages,
-      Number(((city.pop / 1000) * 5.5).toFixed(1))
-    );
+  // Run the exact same production, consumption, private investment, warehouse and
+  // village-trade pipeline in an isolated virtual faction. The real game keeps
+  // neutral ownership (-1), so this simulation cannot touch a player's economy.
+  const sim = structuredClone(state);
+  sim.players = [{ id: 'neutral-market', name: 'Нейтральный рынок', isAI: true, color: '#888888' }];
+  sim.cities = neutralCities.map((city) => ({
+    ...city,
+    owner: 0,
+    isCapital: false,
+    policy: { ...city.policy, incomeTaxRate: 0, salesTaxRate: 0, subsidyPerTurn: 0 },
+    autoOrderConfig: { enabled: false, criticalTurns: 3, normalTurns: 2 },
+  }));
+  sim.tiles = state.tiles.map((tile) => ({
+    ...tile,
+    owner: tile.owner === -1 ? 0 : -2,
+    regionCityId: null,
+    buildings: tile.owner === -1
+      ? tile.buildings.map((building) => ({ ...building, ownership: 'private' as const }))
+      : [],
+    buildingProjects: tile.owner === -1
+      ? tile.buildingProjects.map((project) => ({
+          ...project,
+          faction: 0,
+          ownership: 'private' as const,
+          fundedByPool: true,
+        }))
+      : [],
+    roadProject: tile.owner === -1 && tile.roadProject
+      ? { ...tile.roadProject, faction: 0, ownership: 'private' as const, fundedByPool: true }
+      : tile.roadProject,
+  }));
+  sim.units = [];
+  sim.models = [];
+  sim.reserves = [];
+  sim.trainingQueue = [];
+  sim.returnQueue = [];
+  sim.stockpiles = [createEmptyPrivateStockpile()];
+  sim.privateStockpiles = [createEmptyPrivateStockpile()];
+  sim.autoProcurePrivate = [false];
+  sim.autoTradeRules = [{}];
+  sim.research = [[]];
+  sim.cargoShipments = (state.cargoShipments ?? [])
+    .filter((shipment) => shipment.faction === -1)
+    .map((shipment) => ({ ...shipment, faction: 0 }));
+  sim.log = [];
 
-    city.privateEco.regionalPool = Math.max(
-      0,
-      Number((city.privateEco.regionalPool + marketRevenue - wages + householdSpending).toFixed(1))
-    );
-    city.privateEco.lastPrivateRevenue = marketRevenue;
-    city.privateEco.lastWagesPaidPrivate = wages;
-    const cashAfterTrade = Number((city.privateEco.citizenCredits + wages - householdSpending).toFixed(1));
-    const savingsRate = cashAfterTrade < 0 ? 0.1 : 0.2;
-    const savings = Math.min(
-      Math.max(0, cashAfterTrade),
-      Math.max(0, wages * savingsRate)
-    );
-    city.privateEco.citizenCredits = Math.max(0, Number((cashAfterTrade - savings).toFixed(1)));
-    city.privateEco.regionalPool = Number((city.privateEco.regionalPool + savings).toFixed(1));
+  assignRegions(sim);
+  applyEconomyTurn(sim, 0, true);
 
-    city.privateEco.availableWorkers = workers;
-    city.privateEco.privateWorkers = employed;
-    city.privateEco.privateJobsNeeded = jobs;
-    city.privateEco.unemployed = Math.max(0, workers - employed);
-    city.privateEco.openJobs = Math.max(0, jobs - employed);
+  const simulatedCities = new Map(sim.cities.map((city) => [city.id, city]));
+  for (const city of neutralCities) {
+    const simulated = simulatedCities.get(city.id);
+    if (!simulated) continue;
+    Object.assign(city, simulated, { owner: -1, isCapital: city.isCapital });
+  }
 
-    const birthRate = 0.0065 + (city.qol / 100) * 0.014;
-    const deathRate = Math.max(0.0022, 0.0045 + ((100 - city.qol) / 100) * 0.0045 - (city.health / 100) * 0.003);
-    const births = Math.round(city.pop * birthRate);
-    const deaths = Math.max(1, Math.round(city.pop * deathRate));
-    city.pop = Math.max(500, city.pop + births - deaths);
-    city.demographics = {
-      births,
-      deaths,
-      overcrowdingDeaths: 0,
-      starvationDeaths: 0,
-      migrationIn: 0,
-      netChange: births - deaths,
-    };
+  for (let i = 0; i < state.tiles.length; i++) {
+    const original = state.tiles[i];
+    if (original.owner !== -1) continue;
+    const simulated = sim.tiles[i];
+    original.buildings = simulated.buildings;
+    original.buildingProjects = simulated.buildingProjects.map((project) => ({
+      ...project,
+      faction: -1,
+    }));
+    original.road = simulated.road;
+    original.roadProject = simulated.roadProject
+      ? { ...simulated.roadProject, faction: -1 }
+      : simulated.roadProject;
+    original.localStock = simulated.localStock;
+    original.deposit = simulated.deposit;
+    original.ruins = simulated.ruins;
+  }
 
-    const cap = getCityPopCap(city);
-    let target: keyof typeof PRIVATE_POOL_CITY_COST | null = null;
-    if (city.pop > cap * 0.82) target = 'housing';
-    else if (city.health < 40 && city.buildings.hospital === 0) target = 'hospital';
-    else if (city.safety < 40 && city.buildings.security_hq === 0) target = 'security_hq';
-    else if (city.entertainment < 40 && city.buildings.entertainment_hub === 0) target = 'entertainment_hub';
-    else if (city.buildings.city_logistics === 0) target = 'city_logistics';
-    else if (city.buildings.warehouse === 0 && city.pop > 8000) target = 'warehouse';
+  const otherShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.faction !== -1);
+  const neutralShipments = (sim.cargoShipments ?? []).map((shipment) => ({
+    ...shipment,
+    faction: -1,
+  }));
+  state.cargoShipments = [...otherShipments, ...neutralShipments];
+  state.nextShipmentId = Math.max(state.nextShipmentId ?? 1, sim.nextShipmentId ?? 1);
+  if (sim.log.length > 0) state.log.push(...sim.log.slice(-3));
+}
 
-    if (target) {
-      const cost = PRIVATE_POOL_CITY_COST[target];
-      // Keep a working-capital reserve: only invest when the local market can comfortably afford it.
-      if (city.privateEco.regionalPool >= cost * 1.35) {
-        city.privateEco.regionalPool = Number((city.privateEco.regionalPool - cost).toFixed(1));
-        city.buildings[target] = (city.buildings[target] ?? 0) + 1;
-        city.privateEco.privateBuildingsCount += 1;
-        city.privateEco.privateJobsNeeded += 350;
-        if (target === 'housing') city.qol = Math.min(55, city.qol + 3);
-        else if (target === 'hospital') city.health = Math.min(60, city.health + 8);
-        else if (target === 'security_hq') city.safety = Math.min(60, city.safety + 8);
-        else if (target === 'entertainment_hub') city.entertainment = Math.min(60, city.entertainment + 8);
-        city.civTier = computeCityCivTier(city);
-      }
-    }
+export function preSimulateNeutralCities(state: GameState, turns = 6): void {
+  for (let i = 0; i < Math.max(0, turns); i++) {
+    runNeutralCityEconomy(state);
   }
 }
 
