@@ -46,7 +46,7 @@ const RAIDER_ARCHETYPES: RaiderArchetype[] = [
     armorTier: 0,
     mobilityTier: 1,
     step: 50,
-    sizes: [100, 150, 200, 250],
+    sizes: [500, 650, 800, 1000, 1250, 1500],
     weight: 30,
   },
   {
@@ -57,7 +57,7 @@ const RAIDER_ARCHETYPES: RaiderArchetype[] = [
     armorTier: 0,
     mobilityTier: 1,
     step: 50,
-    sizes: [150, 200, 300, 400],
+    sizes: [500, 700, 900, 1100, 1300, 1500],
     weight: 28,
   },
   {
@@ -68,7 +68,7 @@ const RAIDER_ARCHETYPES: RaiderArchetype[] = [
     armorTier: 1,
     mobilityTier: 1,
     step: 50,
-    sizes: [200, 300, 400, 500],
+    sizes: [600, 800, 1000, 1200, 1400, 1500],
     weight: 22,
   },
   {
@@ -79,7 +79,7 @@ const RAIDER_ARCHETYPES: RaiderArchetype[] = [
     armorTier: 1,
     mobilityTier: 1,
     step: 50,
-    sizes: [200, 250, 350, 450],
+    sizes: [600, 800, 1000, 1200, 1400, 1500],
     weight: 10,
     minTurn: 5,
   },
@@ -125,6 +125,8 @@ export function createRaiderModels(): UnitModel[] {
     });
     return {
       ...built,
+      // Raider infantry formations can be larger than the regular 500-person chassis.
+      fullSize: arch.chassis === 'inf' ? 1500 : built.fullSize,
       step: arch.step,
       minFormSize: arch.step,
     };
@@ -404,7 +406,7 @@ function createRaiderUnit(
   };
 }
 
-const MIN_RAIDER_SPAWN_INTERVAL = 8;
+const MIN_RAIDER_SPAWN_INTERVAL = 10;
 
 function getMainlandTileSet(state: GameState): Set<string> {
   const mainland = new Set<string>();
@@ -492,7 +494,7 @@ export function spawnInitialRaiders(state: GameState): void {
   const r = createRng((state.config.seed ^ 0x5a17d9) >>> 0);
   const scale = (state.width * state.height) / 330;
   // Strictly limited initial bandit spawn
-  const targetCount = Math.max(3, Math.round(5 * scale));
+  const targetCount = [7, 10, 15][state.config.size] ?? Math.max(7, Math.round(5 * scale));
 
   const occupied = new Set(
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
@@ -547,7 +549,7 @@ export function maybeSpawnWildRaider(state: GameState): void {
 
   const scale = (state.width * state.height) / 330;
   // Strict cap & lower spawn rate
-  const maxRaiders = Math.max(3, Math.round(5.5 * scale));
+  const maxRaiders = [12, 18, 27][state.config.size] ?? Math.max(12, Math.round(5.5 * scale));
   const currentRaiders = state.units.filter(
     (u) => isRaiderOwner(u.owner) && u.carriedBy === null
   );
@@ -556,7 +558,7 @@ export function maybeSpawnWildRaider(state: GameState): void {
   const r = createRng(
     (state.config.seed ^ (state.turn * 7919) ^ (state.nextUnitId * 313)) >>> 0
   );
-  const spawnChance = currentRaiders.length < maxRaiders * 0.5 ? 0.28 : 0.14;
+  const spawnChance = currentRaiders.length < maxRaiders * 0.5 ? 0.45 : 0.25;
   if (r() > spawnChance) return;
 
   const regionById = new Map((state.lootRegions ?? []).map((reg) => [reg.id, reg]));
