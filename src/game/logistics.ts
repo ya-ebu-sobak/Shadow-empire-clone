@@ -1139,12 +1139,13 @@ export function assignRegions(state: GameState): void {
       .filter(({ tile }) => tile.owner === faction);
     const assigned = new Set<number>();
     const regionCounts = new Map<string, number>();
-    const regionLimits = new Map(
-      cities.map((city) => [
+    const regionLimits = new Map<string, number>();
+    for (const city of cities) {
+      regionLimits.set(
         city.id,
-        Math.max(10, Math.min(20, 10 + Math.floor((city.pop - 5000) / 1000))),
-      ])
-    );
+        Math.max(10, Math.min(20, 10 + Math.floor((city.pop - 5000) / 1000)))
+      );
+    }
 
     // Keep every city hex inside its own region.
     for (const city of cities) {
