@@ -4896,20 +4896,26 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
 
     const grossCitizenIncome = reg.publicWagesCost + reg.privateWagesPaid + reg.privateDividends;
 
+    const citizenCashBeforeSavings = Number(
+      (
+        c.privateEco.citizenCredits +
+        grossCitizenIncome -
+        reg.incomeTaxCollected -
+        reg.citizenSpending
+      ).toFixed(1)
+    );
+    const savingsRate = citizenCashBeforeSavings < 0 ? 0.1 : 0.2;
+    const citizenSavings = Math.min(
+      Math.max(0, citizenCashBeforeSavings),
+      Math.max(0, grossCitizenIncome * savingsRate)
+    );
     c.privateEco.citizenCredits = Math.max(
       0,
-      Number(
-        (
-          c.privateEco.citizenCredits +
-          grossCitizenIncome -
-          reg.incomeTaxCollected -
-          reg.citizenSpending
-        ).toFixed(1)
-      )
+      Number((citizenCashBeforeSavings - citizenSavings).toFixed(1))
     );
     c.privateEco.regionalPool = Math.max(
       0,
-      Number((c.privateEco.regionalPool + reg.privatePoolSaveEst).toFixed(1))
+      Number((c.privateEco.regionalPool + reg.privatePoolSaveEst + citizenSavings).toFixed(1))
     );
     c.privateEco.lastWagesPaidPublic = reg.publicWagesCost;
     c.privateEco.lastWagesPaidPrivate = reg.privateWagesPaid;
@@ -5075,7 +5081,8 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
 
   runPrivateInvestmentAI(state, faction, eco);
   runAutomaticCityOrders(state, faction, cityConsForOrders, cityDeficitsForOrders);
-  runVillageMigration(state, faction);
+  if (faction === 0) runNeutralCityEconomy(state);
+  runMigration(state, faction);
   syncFactionStockpilesFromCities(state, faction);
 
   if (foodDeficit) {
@@ -5095,70 +5102,217 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
   state.log = state.log.slice(-10);
 }
 
-function runVillageMigration(state: GameState, activeFaction: number): void {
-  const factionCities = state.cities.filter((c) => c.owner === activeFaction);
-  if (factionCities.length === 0 || state.villages.length === 0) return;
+function getMigrationRouteCost(
+  state: GameState,
+  from: [number, number],
+  to: [number, number],
+  maxCost = 18
+): number {
+  const startKey = hexKey(from[0], from[1]);
+  const endKey = hexKey(to[0], to[1]);
+  if (startKey === endKey) return 0;
+  const costs = new Map<string, number>([[startKey, 0]]);
+  const queue: { x: number; y: number; cost: number }[] = [
+    { x: from[0], y: from[1], cost: 0 },
+  ];
 
-  for (const v of state.villages) {
-    if (activeFaction === 0) {
-      v.lastMigrationOut = 0;
-      v.lastTargetCityName = null;
-      if (v.pop < v.maxPop) {
-        v.pop = Math.min(v.maxPop, v.pop + Math.max(10, Math.round(v.pop * 0.004)));
+  while (queue.length > 0) {
+    queue.sort((a, b) => a.cost - b.cost);
+    const current = queue.shift()!;
+    const currentKey = hexKey(current.x, current.y);
+    if (current.cost > (costs.get(currentKey) ?? Infinity)) continue;
+    if (currentKey === endKey) return current.cost;
+    if (current.cost > maxCost) continue;
+
+    for (const [nx, ny] of getNeighbors(current.x, current.y, state.width, state.height)) {
+      const tile = state.tiles[ny * state.width + nx];
+      if (!tile || TERRAIN_MOVE_COST[tile.terrain] >= 9) continue;
+      const terrainCost = Math.max(1, TERRAIN_MOVE_COST[tile.terrain]);
+      const roadFactor = tile.road > 0 ? 0.58 : 1;
+      const nextCost = current.cost + terrainCost * roadFactor;
+      const key = hexKey(nx, ny);
+      if (nextCost <= maxCost && nextCost < (costs.get(key) ?? Infinity)) {
+        costs.set(key, nextCost);
+        queue.push({ x: nx, y: ny, cost: nextCost });
       }
     }
-    if (v.pop <= 1000) continue;
+  }
+  return Infinity;
+}
 
-    const hasRoadNear = getNeighbors(v.x, v.y, state.width, state.height).some(
-      ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
+function runNeutralCityEconomy(state: GameState): void {
+  for (const city of state.cities) {
+    if (city.owner !== -1) continue;
+
+    const workers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
+    const jobs = Math.max(250, city.privateEco.privateJobsNeeded || city.privateEco.privateBuildingsCount * 400);
+    const employed = Math.min(workers, jobs);
+    const wage = Math.max(2, city.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
+    const wages = Math.min(city.privateEco.regionalPool, Number(((employed / 1000) * wage).toFixed(1)));
+    const householdSpending = Math.min(
+      city.privateEco.citizenCredits + wages,
+      Number(((city.pop / 1000) * 5.5).toFixed(1))
     );
-    const maxDist = hasRoadNear ? 14 : 9;
+
+    city.privateEco.regionalPool = Math.max(
+      0,
+      Number((city.privateEco.regionalPool - wages + householdSpending).toFixed(1))
+    );
+    const cashAfterTrade = Number((city.privateEco.citizenCredits + wages - householdSpending).toFixed(1));
+    const savingsRate = cashAfterTrade < 0 ? 0.1 : 0.2;
+    const savings = Math.min(
+      Math.max(0, cashAfterTrade),
+      Math.max(0, wages * savingsRate)
+    );
+    city.privateEco.citizenCredits = Math.max(0, Number((cashAfterTrade - savings).toFixed(1)));
+    city.privateEco.regionalPool = Number((city.privateEco.regionalPool + savings).toFixed(1));
+
+    city.privateEco.availableWorkers = workers;
+    city.privateEco.privateWorkers = employed;
+    city.privateEco.privateJobsNeeded = jobs;
+    city.privateEco.unemployed = Math.max(0, workers - employed);
+    city.privateEco.openJobs = Math.max(0, jobs - employed);
+
+    const birthRate = 0.0065 + (city.qol / 100) * 0.014;
+    const deathRate = Math.max(0.0022, 0.0045 + ((100 - city.qol) / 100) * 0.0045 - (city.health / 100) * 0.003);
+    const births = Math.round(city.pop * birthRate);
+    const deaths = Math.max(1, Math.round(city.pop * deathRate));
+    city.pop = Math.max(500, city.pop + births - deaths);
+    city.demographics = {
+      births,
+      deaths,
+      overcrowdingDeaths: 0,
+      starvationDeaths: 0,
+      migrationIn: city.demographics.migrationIn ?? 0,
+      netChange: births - deaths,
+    };
+
+    const cap = getCityPopCap(city);
+    let target: keyof typeof PRIVATE_POOL_CITY_COST | null = null;
+    if (city.pop > cap * 0.82) target = 'housing';
+    else if (city.health < 40 && city.buildings.hospital === 0) target = 'hospital';
+    else if (city.safety < 40 && city.buildings.security_hq === 0) target = 'security_hq';
+    else if (city.entertainment < 40 && city.buildings.entertainment_hub === 0) target = 'entertainment_hub';
+    else if (city.buildings.city_logistics === 0) target = 'city_logistics';
+    else if (city.buildings.warehouse === 0 && city.pop > 8000) target = 'warehouse';
+
+    if (target) {
+      const cost = PRIVATE_POOL_CITY_COST[target];
+      // Keep a working-capital reserve: only invest when the local market can comfortably afford it.
+      if (city.privateEco.regionalPool >= cost * 1.35) {
+        city.privateEco.regionalPool = Number((city.privateEco.regionalPool - cost).toFixed(1));
+        city.buildings[target] = (city.buildings[target] ?? 0) + 1;
+        city.privateEco.privateBuildingsCount += 1;
+        city.privateEco.privateJobsNeeded += 350;
+        if (target === 'housing') city.qol = Math.min(55, city.qol + 3);
+        else if (target === 'hospital') city.health = Math.min(60, city.health + 8);
+        else if (target === 'security_hq') city.safety = Math.min(60, city.safety + 8);
+        else if (target === 'entertainment_hub') city.entertainment = Math.min(60, city.entertainment + 8);
+        city.civTier = computeCityCivTier(city);
+      }
+    }
+  }
+}
+
+function migrationDestinationScore(
+  state: GameState,
+  origin: City | null,
+  destination: City,
+  routeCost: number,
+  sourceQol: number
+): number {
+  const openJobs = destination.privateEco.openJobs;
+  const housingCap = getCityPopCap(destination);
+  const hasRoom = destination.pop < housingCap * 1.05;
+  if (!hasRoom || (openJobs <= 0 && destination.qol < sourceQol + 8)) return -Infinity;
+  const wage = Math.max(destination.policy.publicWage, destination.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
+  return (
+    Math.min(5, openJobs / 350) * 1.2 +
+    (destination.qol - sourceQol) / 13 +
+    (destination.entertainment - 25) / 100 +
+    (wage / 10 - 2) * 0.45 -
+    routeCost * 0.3 -
+    (origin?.id === destination.id ? 100 : 0)
+  );
+}
+
+function runMigration(state: GameState, activeFaction: number): void {
+  const destinations = state.cities.filter(
+    (city) => city.owner === activeFaction || city.owner === -1
+  );
+
+  // Village-to-city migration: road-connected settlements can attract people from farther away.
+  for (const village of state.villages) {
+    if (activeFaction === 0) {
+      village.lastMigrationOut = 0;
+      village.lastTargetCityName = null;
+      if (village.pop < village.maxPop) {
+        village.pop = Math.min(village.maxPop, village.pop + Math.max(10, Math.round(village.pop * 0.004)));
+      }
+    }
+    if (village.pop <= 1000) continue;
 
     let bestCity: City | null = null;
     let bestScore = 0;
-
-    for (const c of factionCities) {
-      const dist = hexDistance(v.x, v.y, c.x, c.y, state.width);
-      if (dist > maxDist) continue;
-      const openJobs = c.privateEco.openJobs;
-      const housingCap = getCityPopCap(c);
-      const hasVacanciesOrAppeal = openJobs > 0 || (c.qol >= 48 && c.pop < housingCap * 1.02);
-      if (!hasVacanciesOrAppeal) continue;
-
-      const bestLocalWage = Math.max(
-        c.policy.publicWage,
-        c.privateEco.privateWage ?? BASE_PRIVATE_WAGE
-      );
-      const score =
-        (openJobs / 400) * 1.8 +
-        (c.qol - v.qol) / 14 +
-        (c.entertainment - 20) / 80 +
-        (bestLocalWage / 10 - 2) * 0.55 +
-        (hasRoadNear ? 1.4 : 0) -
-        dist * 0.24;
-
+    for (const city of destinations) {
+      const routeCost = getMigrationRouteCost(state, [village.x, village.y], [city.x, city.y]);
+      if (!Number.isFinite(routeCost)) continue;
+      const score = migrationDestinationScore(state, null, city, routeCost, village.qol);
       if (score > bestScore) {
         bestScore = score;
-        bestCity = c;
+        bestCity = city;
       }
     }
 
     if (bestCity && bestScore > 0.35) {
-      const rate = Math.min(0.024, 0.005 * bestScore);
       const migrants = Math.min(
-        350,
-        v.pop - 500,
-        Math.max(15, Math.round(Math.min(v.pop, 15000) * rate))
+        250,
+        village.pop - 500,
+        Math.max(10, Math.round(Math.min(village.pop, 15000) * Math.min(0.018, 0.0035 * bestScore)))
       );
       if (migrants > 0) {
-        v.pop -= migrants;
-        v.lastMigrationOut += migrants;
-        v.lastTargetCityName = bestCity.name;
+        village.pop -= migrants;
+        village.lastMigrationOut += migrants;
+        village.lastTargetCityName = bestCity.name;
         bestCity.pop += migrants;
         bestCity.demographics.migrationIn += migrants;
         bestCity.demographics.netChange += migrants;
       }
     }
+  }
+
+  // City-to-city migration is deliberately small and follows traversable terrain/roads.
+  const origins = state.cities.filter(
+    (city) => city.owner === activeFaction || (activeFaction === 0 && city.owner === -1)
+  );
+  for (const origin of origins) {
+    if (origin.pop < 2500) continue;
+    let bestCity: City | null = null;
+    let bestScore = 0;
+    let bestRouteCost = Infinity;
+    for (const destination of destinations) {
+      if (destination.id === origin.id) continue;
+      const routeCost = getMigrationRouteCost(state, [origin.x, origin.y], [destination.x, destination.y]);
+      if (!Number.isFinite(routeCost)) continue;
+      const score = migrationDestinationScore(state, origin, destination, routeCost, origin.qol);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCity = destination;
+        bestRouteCost = routeCost;
+      }
+    }
+
+    if (!bestCity || bestScore < 0.75 || bestRouteCost > 16) continue;
+    const migrants = Math.min(
+      180,
+      Math.max(0, origin.pop - Math.max(1800, Math.round(origin.pop * 0.75))),
+      Math.round(origin.pop * Math.min(0.006, 0.0012 * bestScore))
+    );
+    if (migrants <= 0) continue;
+    origin.pop -= migrants;
+    bestCity.pop += migrants;
+    bestCity.demographics.migrationIn += migrants;
+    bestCity.demographics.netChange += migrants;
   }
 }
 
