@@ -122,9 +122,9 @@ function emptyDerived(): Record<DerivedResourceType, number> {
   };
 }
 
-export function getVillageTradePartnerMap(state: GameState): Map<string, City> {
+export function getVillageTradePartnerMap(state: GameState, includeNeutral = false): Map<string, City> {
   const result = new Map<string, City>();
-  const ownedCities = state.cities.filter((c) => c.owner >= 0);
+  const ownedCities = state.cities.filter((c) => c.owner >= 0 || (includeNeutral && c.owner === -1));
   if (ownedCities.length === 0 || state.villages.length === 0) return result;
 
   for (const v of state.villages) {
@@ -5203,7 +5203,7 @@ function runNeutralCityEconomy(state: GameState): void {
       ? { ...structuredClone(tile.roadProject), faction: 0, ownership: 'private' as const, fundedByPool: true }
       : null,
   }));
-  const villagePartners = getVillageTradePartnerMap(state);
+  const villagePartners = getVillageTradePartnerMap(state, true);
   sim.villages = state.villages
     .filter((village) => villagePartners.get(village.id)?.owner === -1)
     .map((village) => ({ ...village }));
