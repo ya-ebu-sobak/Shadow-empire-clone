@@ -1171,10 +1171,14 @@ function moveUnitStepToTile(
       const influence = new Map<number, number>();
       for (const nearby of next.units) {
         if (nearby.owner < 0 || nearby.carriedBy !== null) continue;
-        if (hexDistance(nearby.x, nearby.y, targetX, targetY, next.width) > 1) continue;
+        const nearbyHeadcount = getUnitHeadcount(next, nearby);
+        if (
+          nearbyHeadcount <= 300 ||
+          hexDistance(nearby.x, nearby.y, targetX, targetY, next.width) > 1
+        ) continue;
         influence.set(
           nearby.owner,
-          (influence.get(nearby.owner) ?? 0) + getUnitHeadcount(next, nearby)
+          (influence.get(nearby.owner) ?? 0) + nearbyHeadcount
         );
       }
       const sortedInfluence = Array.from(influence.entries()).sort((a, b) => b[1] - a[1]);
