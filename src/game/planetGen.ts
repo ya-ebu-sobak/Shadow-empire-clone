@@ -50,10 +50,25 @@ function makeInitialCity(
   isCapital: boolean,
   r: () => number
 ): City {
-  const pop = isCapital ? 14000 : 6000;
+  const pop = isCapital ? 14000 : owner === -1 ? Math.round(4500 + r() * 10500) : 6000;
+  const neutralBuildings = owner === -1
+    ? {
+        housing: pop >= 10500 || r() < 0.28 ? 1 : 0,
+        hospital: r() < 0.22 ? 1 : 0,
+        security_hq: r() < 0.2 ? 1 : 0,
+        entertainment_hub: r() < 0.24 ? 1 : 0,
+        city_logistics: r() < 0.38 ? 1 : 0,
+        warehouse: r() < 0.25 ? 1 : 0,
+        hitech_fab: 0,
+        power_grid: r() < 0.35 ? 1 : 0,
+      }
+    : null;
+  const neutralJobs = owner === -1
+    ? 450 + Object.values(neutralBuildings!).reduce((sum, count) => sum + count * 280, 0)
+    : 0;
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
   const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
-  const privateJobs = isCapital ? 500 : 0; // starter farm (500)
+  const privateJobs = isCapital ? 500 : neutralJobs;
   return {
     id,
     name,
@@ -92,8 +107,8 @@ function makeInitialCity(
       subsidyPerTurn: 0,
     },
     privateEco: {
-      citizenCredits: isCapital ? 650 : 280,
-      regionalPool: isCapital ? 200 : 80,
+      citizenCredits: isCapital ? 650 : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
+      regionalPool: isCapital ? 200 : owner === -1 ? Math.round((pop / 1000) * (18 + r() * 25)) : 80,
       lastWagesPaidPublic: 0,
       lastWagesPaidPrivate: 0,
       lastIncomeTax: 0,
@@ -107,7 +122,7 @@ function makeInitialCity(
       availableWorkers,
       unemployed: Math.max(0, availableWorkers - publicJobs - privateJobs),
       openJobs: 0,
-      privateBuildingsCount: isCapital ? 1 : 0,
+      privateBuildingsCount: isCapital ? 1 : owner === -1 ? Math.max(1, Math.round(neutralJobs / 500)) : 0,
       privateConfidence: 65,
       lastPrivateProjectNote: null,
     },
@@ -124,7 +139,7 @@ function makeInitialCity(
           hitech_fab: 0,
           power_grid: 1,
         }
-      : {
+      : neutralBuildings ?? {
           housing: 0,
           hospital: 0,
           security_hq: 0,
