@@ -40,7 +40,6 @@ import {
   getPhysicalResourceCategory,
   getResourceMarketPrice,
   getRoadBuildSpec,
-  getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
   makeEmptyStockpile,
   multiplyResourceCost,
@@ -1744,14 +1743,14 @@ export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS
       return {
         flows: [
           { label: '+65 Лог', direction: 'in' },
-          { label: '+250 Склад', direction: 'in' },
+          { label: '+2000/рес. Склад', direction: 'in' },
           ...energyOut,
         ],
         workers: WORKERS_PER_CITY_BUILDING,
       };
     case 'warehouse':
       return {
-        flows: [{ label: '+650 Склад', direction: 'in' }, ...energyOut],
+        flows: [{ label: '+5000/рес. Склад', direction: 'in' }, ...energyOut],
         workers: WORKERS_PER_CITY_BUILDING,
       };
     case 'hitech_fab':
@@ -3254,6 +3253,25 @@ export function computeFactionEconomy(
       addCityCons(c.id, 'public', 'food', take, 'Питание резервов');
       reserveFoodByCity.set(c.id, take);
       remainingReserveFoodNeed -= take;
+    }
+  }
+  if (remainingReserveFoodNeed > 0.05 && autoProcure && b2gRemainingBudget > 0.01) {
+    const foodPrice = getResourceMarketPrice('derived', 'food');
+    for (const c of citiesReserveOrder) {
+      if (remainingReserveFoodNeed <= 0.05 || b2gRemainingBudget <= 0.01) break;
+      const availPriv = getCityStockVal(c.id, 'private', 'food');
+      if (availPriv <= 0.05) continue;
+      const qty = Math.min(remainingReserveFoodNeed, availPriv, b2gRemainingBudget / foodPrice);
+      if (qty <= 0.05) continue;
+      const cost = Number((qty * foodPrice).toFixed(2));
+      b2gRemainingBudget = Math.max(0, b2gRemainingBudget - cost);
+      b2gTradeCredits += cost;
+      b2gCreditsByCity.set(c.id, (b2gCreditsByCity.get(c.id) ?? 0) + cost);
+      addCityCons(c.id, 'private', 'food', qty);
+      addCityProd(c.id, 'public', 'food', qty, 'Закупка у частн. рынка для резервов (B2G)');
+      addCityCons(c.id, 'public', 'food', qty, 'Питание резервов');
+      reserveFoodByCity.set(c.id, (reserveFoodByCity.get(c.id) ?? 0) + qty);
+      remainingReserveFoodNeed -= qty;
     }
   }
   if (remainingReserveFoodNeed > 0.1 && ownedCities.length > 0) {

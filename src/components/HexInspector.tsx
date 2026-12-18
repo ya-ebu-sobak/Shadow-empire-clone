@@ -49,6 +49,7 @@ import {
   getFactionName,
   getPhysicalResourceName,
   getPhysicalResourceShort,
+  getStockpileMaxPhysicalEntry,
   getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
   isRaiderOwner,
@@ -2016,11 +2017,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 {/* City Warehouses, Orders & Logistics Section */}
                 {city.owner === viewerFaction && (() => {
                   const pubCap = getCityPublicCapacity(state, city);
+                  const pubPeak = getStockpileMaxPhysicalEntry(city.publicStock);
                   const pubUsed = getStockpilePhysicalTotal(city.publicStock);
                   const privCap = getCityPrivateCapacity(city);
+                  const privPeak = getStockpileMaxPhysicalEntry(city.privateStock);
                   const privUsed = getStockpilePhysicalTotal(city.privateStock);
-                  const pubPct = pubCap > 0 ? Math.min(100, Math.round((pubUsed / pubCap) * 100)) : 0;
-                  const privPct = privCap > 0 ? Math.min(100, Math.round((privUsed / privCap) * 100)) : 0;
+                  const pubPct = pubCap > 0 ? Math.min(100, Math.round((pubPeak.amount / pubCap) * 100)) : 0;
+                  const privPct = privCap > 0 ? Math.min(100, Math.round((privPeak.amount / privCap) * 100)) : 0;
                   const overflowMode = city.overflowMode ?? 'block';
                   const autoCfg = city.autoOrderConfig ?? {
                     enabled: true,
@@ -2079,11 +2082,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
                       {/* Public & Private Warehouse Capacity Bars */}
                       <div className="grid grid-cols-1 gap-1.5 text-[11px]">
-                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[#8B98A8]">Гос. склад</span>
+                        <div
+                          className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1"
+                          title={`Отдельный лимит на каждый ресурс. Пик: ${getPhysicalResourceName(pubPeak.resource)} (${pubPeak.amount}/${pubCap}). Суммарно на складе: ${Math.round(pubUsed)} ед.`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#8B98A8]">Гос. склад (на рес.)</span>
                             <span className="font-mono-tabular font-semibold text-[#E6EDF3]">
-                              {Math.round(pubUsed)} / {pubCap} ({pubPct}%)
+                              {pubPeak.amount} / {pubCap} ({pubPct}%)
                             </span>
                           </div>
                           <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
@@ -2093,6 +2099,10 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                               }`}
                               style={{ width: `${pubPct}%` }}
                             />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-[#64748B]">
+                            <span>Пик: {getPhysicalResourceShort(pubPeak.resource)}</span>
+                            <span className="font-mono-tabular">Всего: {Math.round(pubUsed)} ед.</span>
                           </div>
                           <div className="flex items-center justify-between pt-0.5 text-[10px]">
                             <span className="text-[#8B98A8]">При переполнении:</span>
@@ -2137,11 +2147,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           </div>
                         </div>
 
-                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[#FACC15]">Частный склад</span>
+                        <div
+                          className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5 space-y-1"
+                          title={`Отдельный лимит на каждый ресурс. Пик: ${getPhysicalResourceName(privPeak.resource)} (${privPeak.amount}/${privCap}). Суммарно на складе: ${Math.round(privUsed)} ед.`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#FACC15]">Частный склад (на рес.)</span>
                             <span className="font-mono-tabular font-semibold text-[#E6EDF3]">
-                              {Math.round(privUsed)} / {privCap} ({privPct}%)
+                              {privPeak.amount} / {privCap} ({privPct}%)
                             </span>
                           </div>
                           <div className="h-1.5 rounded bg-[#232D38] overflow-hidden">
@@ -2151,6 +2164,10 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                               }`}
                               style={{ width: `${privPct}%` }}
                             />
+                          </div>
+                          <div className="flex items-center justify-between text-[10px] text-[#64748B]">
+                            <span>Пик: {getPhysicalResourceShort(privPeak.resource)}</span>
+                            <span className="font-mono-tabular">Всего: {Math.round(privUsed)} ед.</span>
                           </div>
                         </div>
                       </div>
@@ -2293,7 +2310,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                   <tr
                                     key={rk}
                                     className="bg-[#11171E] hover:bg-[#1A222C]"
-                                    title={`${getPhysicalResourceName(rk)}: Гос ${pubV.toFixed(1)}, Част ${privV.toFixed(1)} | Имп +${imp.toFixed(1)} / Эксп -${exp.toFixed(1)} | В пути +${ti.toFixed(1)} / -${to.toFixed(1)} | Переполн. ${over.toFixed(1)}`}
+                                    title={`${getPhysicalResourceName(rk)}: Гос ${pubV.toFixed(1)}/${pubCap}, Част ${privV.toFixed(1)}/${privCap} | Имп +${imp.toFixed(1)} / Эксп -${exp.toFixed(1)} | В пути +${ti.toFixed(1)} / -${to.toFixed(1)} | Переполн. ${over.toFixed(1)}`}
                                   >
                                     <td className="px-2 py-1 font-medium text-[#E6EDF3] whitespace-nowrap">
                                       <span className={isCrit ? 'text-[#38BDF8]' : ''}>
@@ -2301,9 +2318,27 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                       </span>
                                     </td>
                                     <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap">
-                                      <span className="text-[#E6EDF3]">{Math.round(pubV)}</span>
+                                      <span
+                                        className={
+                                          pubV >= pubCap * 0.95
+                                            ? 'text-[#EF4444]'
+                                            : pubV >= pubCap * 0.8
+                                            ? 'text-[#F59E0B]'
+                                            : 'text-[#E6EDF3]'
+                                        }
+                                      >
+                                        {Math.round(pubV)}
+                                      </span>
                                       <span className="text-[#64748B]">/</span>
-                                      <span className="text-[#FACC15]">{Math.round(privV)}</span>
+                                      <span
+                                        className={
+                                          privV >= privCap * 0.95
+                                            ? 'text-[#EF4444]'
+                                            : 'text-[#FACC15]'
+                                        }
+                                      >
+                                        {Math.round(privV)}
+                                      </span>
                                     </td>
                                     <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap">
                                       <span className="text-[#22C55E]">{Math.round(prod)}</span>

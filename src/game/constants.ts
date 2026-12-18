@@ -462,11 +462,12 @@ export const CRITICAL_RESOURCES: ReadonlySet<PhysicalResourceKey> = new Set<Phys
   'fuel',
 ]);
 
-export const WAREHOUSE_BASE_PUBLIC_CAP = 1100;
-export const WAREHOUSE_CAPITAL_BONUS = 400;
-export const WAREHOUSE_BUILDING_CAP = 650;
-export const CITY_LOGISTICS_STORAGE_CAP = 250;
-export const DEPOT_STORAGE_CAP = 450;
+export const WAREHOUSE_BASE_PUBLIC_CAP = 10000;
+export const WAREHOUSE_BASE_PRIVATE_CAP = 10000;
+export const WAREHOUSE_CAPITAL_BONUS = 2500;
+export const WAREHOUSE_BUILDING_CAP = 5000;
+export const CITY_LOGISTICS_STORAGE_CAP = 2000;
+export const DEPOT_STORAGE_CAP = 3000;
 
 export const TRADABLE_RESOURCE_KEYS: TradableResourceKey[] = [
   ...RAW_RESOURCE_LIST,
@@ -766,7 +767,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     name: 'Склад снабжения',
     short: 'Скл',
     category: 'logistics',
-    description: 'Узел снабжения войск (+4 гекса), +30 Лог. и +450 к гос. вместимости складов города.',
+    description: 'Узел снабжения войск (+4 гекса), +30 Лог. и +3 000/рес. к гос. вместимости складов города.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 100 } },
     woodCost: { raw: { timber: 150 }, derived: { credits: 100 } },
@@ -935,7 +936,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   },
   city_logistics: {
     name: 'Логистический терминал',
-    description: '+65 к пропускной способности городских магистралей и +250 к гос. складу.',
+    description: '+65 к пропускной способности городских магистралей и +2 000/рес. к гос. складу.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
     woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
@@ -943,7 +944,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   },
   warehouse: {
     name: 'Гос. складской комплекс',
-    description: '+650 к вместимости государственного склада города.',
+    description: '+5 000/рес. к вместимости государственного склада города.',
     buildTurns: 1,
     cost: { derived: { steel: 30, credits: 85 } },
     woodCost: { raw: { timber: 110 }, derived: { credits: 85 } },
@@ -1149,6 +1150,29 @@ export function getStockpilePhysicalTotal(sp?: Pick<FactionStockpile, 'raw' | 'd
   for (const r of RAW_RESOURCE_LIST) total += Math.max(0, sp.raw[r] ?? 0);
   for (const d of PHYSICAL_DERIVED_LIST) total += Math.max(0, sp.derived[d] ?? 0);
   return Math.round(total);
+}
+
+export function getStockpileMaxPhysicalEntry(
+  sp?: Pick<FactionStockpile, 'raw' | 'derived'>
+): { resource: PhysicalResourceKey; amount: number } {
+  let maxRes: PhysicalResourceKey = 'food';
+  let maxAmt = 0;
+  if (!sp) return { resource: maxRes, amount: 0 };
+  for (const r of RAW_RESOURCE_LIST) {
+    const v = Math.max(0, sp.raw[r] ?? 0);
+    if (v > maxAmt) {
+      maxAmt = v;
+      maxRes = r;
+    }
+  }
+  for (const d of PHYSICAL_DERIVED_LIST) {
+    const v = Math.max(0, sp.derived[d] ?? 0);
+    if (v > maxAmt) {
+      maxAmt = v;
+      maxRes = d;
+    }
+  }
+  return { resource: maxRes, amount: Math.round(maxAmt) };
 }
 
 export function isRawResourceBuilding(type: HexBuildingType): boolean {

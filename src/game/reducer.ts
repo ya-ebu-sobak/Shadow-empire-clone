@@ -29,7 +29,6 @@ import {
   getPhysicalResourceCategory,
   getResourceMarketPrice,
   getRoadBuildSpec,
-  getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
   getHalfResourceCost,
 } from './constants';
@@ -1358,6 +1357,7 @@ function refillUnitSupplies(
     if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(next, c);
   }
   const routeCache = new Map<string, ReturnType<typeof findLogisticsRoute>>();
+  const autoProcure = isAutoProcureEnabled(next, faction);
 
   const drawFromReachableCities = (
     u: Unit,
@@ -1371,11 +1371,10 @@ function refillUnitSupplies(
     if (!(info?.inSupply) && !inOwnedCity) return 0;
 
     const tileRegionId = next.tiles[u.y * next.width + u.x]?.regionCityId;
-    const candidates: { city: City; dist: number }[] = [];
+    const reachable: { city: City; dist: number }[] = [];
     for (const c of ownedCities) {
-      if (getStockpilePhysicalValue(c.publicStock, res) <= 0.001) continue;
       if (c.x === u.x && c.y === u.y) {
-        candidates.push({ city: c, dist: 0 });
+        reachable.push({ city: c, dist: 0 });
         continue;
       }
       const cacheKey = `${c.id}->${u.x},${u.y}`;
@@ -1386,14 +1385,14 @@ function refillUnitSupplies(
       }
       if (route) {
         const regionBias = c.id === tileRegionId ? -0.2 : 0;
-        candidates.push({ city: c, dist: route.turns + regionBias });
+        reachable.push({ city: c, dist: route.turns + regionBias });
       }
     }
-    candidates.sort((a, b) => a.dist - b.dist);
+    reachable.sort((a, b) => a.dist - b.dist);
 
     let remaining = need;
     let supplied = 0;
-    for (const cand of candidates) {
+    for (const cand of reachable) {
       if (remaining <= 0.001) break;
       const avail = getStockpilePhysicalValue(cand.city.publicStock, res);
       const take = Math.min(remaining, avail);
@@ -1406,6 +1405,36 @@ function refillUnitSupplies(
         supplied += take;
       }
     }
+
+    // Fallback B2G auto-procurement from reachable private warehouses if public stock is empty
+    if (remaining > 0.001 && autoProcure && next.stockpiles[faction]) {
+      const price = getResourceMarketPrice('derived', res);
+      for (const cand of reachable) {
+        if (remaining <= 0.001) break;
+        const privAvail = getStockpilePhysicalValue(cand.city.privateStock, res);
+        if (privAvail <= 0.001) continue;
+        const treasury = Math.max(0, next.stockpiles[faction].derived.credits);
+        const maxAfford = price > 0 ? treasury / price : remaining;
+        const take = Math.min(remaining, privAvail, maxAfford);
+        if (take > 0.001) {
+          const pay = Number((take * price).toFixed(2));
+          addStockpilePhysicalValue(cand.city.privateStock, res, -take);
+          next.stockpiles[faction].derived.credits = Math.max(
+            0,
+            Number((next.stockpiles[faction].derived.credits - pay).toFixed(2))
+          );
+          cand.city.privateEco.regionalPool = Number(
+            (cand.city.privateEco.regionalPool + pay).toFixed(2)
+          );
+          cand.city.logisticsStats!.privateCons[res] = Number(
+            ((cand.city.logisticsStats!.privateCons[res] ?? 0) + take).toFixed(2)
+          );
+          remaining -= take;
+          supplied += take;
+        }
+      }
+    }
+
     return Number(supplied.toFixed(2));
   };
 
@@ -1536,6 +1565,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   refillUnitSupplies(next, active, supLogi);
   advanceConstructionTurn(next, active);
   applyEconomyTurn(next, active);
+  refillUnitSupplies(next, active, supLogi);
 
   for (const u of next.units) {
     if (u.owner !== active) continue;
@@ -3202,7 +3232,7 @@ export function gameReducer(
         );
         const pubSpace = ordered.reduce(
           (s, c) =>
-            s + Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalTotal(c.publicStock)),
+            s + Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey)),
           0
         );
         const maxAfford = stateSp.derived.credits / price;
@@ -3225,7 +3255,7 @@ export function gameReducer(
         let remPut = qty;
         for (const c of ordered) {
           if (remPut <= 0.01) break;
-          const free = Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalTotal(c.publicStock));
+          const free = Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey));
           const put = Math.min(remPut, free);
           if (put > 0.01) {
             addStockpilePhysicalValue(c.publicStock, resKey, put);
@@ -3248,7 +3278,7 @@ export function gameReducer(
         );
         const privSpace = ordered.reduce(
           (s, c) =>
-            s + Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalTotal(c.privateStock)),
+            s + Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey)),
           0
         );
         const totalPool = ordered.reduce((s, c) => s + c.privateEco.regionalPool, 0);
@@ -3274,7 +3304,7 @@ export function gameReducer(
         );
         for (const c of sortedPools) {
           if (remPut <= 0.01 || remCredits <= 0.01) break;
-          const free = Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalTotal(c.privateStock));
+          const free = Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey));
           const maxCanBuy = Math.min(remPut, free, c.privateEco.regionalPool / price);
           if (maxCanBuy > 0.01) {
             const pay = Number((maxCanBuy * price).toFixed(1));

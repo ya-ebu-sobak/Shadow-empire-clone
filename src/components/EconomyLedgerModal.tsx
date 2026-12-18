@@ -7,9 +7,11 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
+  WAREHOUSE_BASE_PUBLIC_CAP,
   getPhysicalResourceName,
   getPhysicalResourceShort,
   getResourceMarketPrice,
+  getStockpileMaxPhysicalEntry,
   getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
 } from '../game/constants';
@@ -1107,7 +1109,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                       {cities.length - unreachableCount} / {cities.length}
                     </div>
                     <div className="text-xs text-[#8B98A8] mt-0.5">
-                      Общая склад. ёмкость по секторам
+                      Лимит складов указан на каждый ресурс
                     </div>
                   </div>
                 </div>
@@ -1134,8 +1136,10 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                       <tbody className="divide-y divide-[#2A3441]">
                         {cities.map((c) => {
                           const st = c.logisticsStats;
+                          const pubPeak = getStockpileMaxPhysicalEntry(c.publicStock);
                           const pubUsed = getStockpilePhysicalTotal(c.publicStock);
-                          const pubCap = st?.publicCap ?? c.publicCapacity ?? 1100;
+                          const pubCap = st?.publicCap ?? c.publicCapacity ?? WAREHOUSE_BASE_PUBLIC_CAP;
+                          const privPeak = getStockpileMaxPhysicalEntry(c.privateStock);
                           const privUsed = getStockpilePhysicalTotal(c.privateStock);
                           const privCap = st?.privateCap ?? getCityPrivateCapacity(c);
                           const flows = economy.cityLogisticsFlows?.[c.id];
@@ -1176,9 +1180,20 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                   <span className="ml-1.5 text-[10px] text-[#EF4444]">[Отрезан]</span>
                                 )}
                               </td>
-                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
-                                <span className={pubUsed >= pubCap * 0.95 ? 'text-[#EF4444]' : 'text-[#E6EDF3]'}>
-                                  {Math.round(pubUsed)}
+                              <td
+                                className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap"
+                                title={`Пик по ресурсу (${getPhysicalResourceName(pubPeak.resource)}): ${pubPeak.amount} / ${pubCap} · Всего на складе: ${Math.round(pubUsed)} ед.`}
+                              >
+                                <span
+                                  className={
+                                    pubPeak.amount >= pubCap * 0.95
+                                      ? 'text-[#EF4444]'
+                                      : pubPeak.amount >= pubCap * 0.8
+                                      ? 'text-[#F59E0B]'
+                                      : 'text-[#E6EDF3]'
+                                  }
+                                >
+                                  {pubPeak.amount}
                                 </span>
                                 <span className="text-[#64748B]"> / {pubCap}</span>
                               </td>
@@ -1203,8 +1218,19 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                   {overflowMode === 'sell' ? 'Автосбыт' : 'Блок'}
                                 </button>
                               </td>
-                              <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
-                                <span className="text-[#FACC15]">{Math.round(privUsed)}</span>
+                              <td
+                                className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap"
+                                title={`Пик по ресурсу (${getPhysicalResourceName(privPeak.resource)}): ${privPeak.amount} / ${privCap} · Всего на складе: ${Math.round(privUsed)} ед.`}
+                              >
+                                <span
+                                  className={
+                                    privPeak.amount >= privCap * 0.95
+                                      ? 'text-[#EF4444]'
+                                      : 'text-[#FACC15]'
+                                  }
+                                >
+                                  {privPeak.amount}
+                                </span>
                                 <span className="text-[#64748B]"> / {privCap}</span>
                               </td>
                               <td className="px-2.5 py-2 text-right font-mono-tabular whitespace-nowrap">
@@ -1243,6 +1269,12 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                   const flows = economy.cityLogisticsFlows?.[activeLogiCity.id];
                   const inMap = getCityInboundInTransit({ cargoShipments }, activeLogiCity.id);
                   const outMap = getCityOutboundInTransit({ cargoShipments }, activeLogiCity.id);
+                  const pubCap = st?.publicCap ?? activeLogiCity.publicCapacity ?? WAREHOUSE_BASE_PUBLIC_CAP;
+                  const privCap = st?.privateCap ?? getCityPrivateCapacity(activeLogiCity);
+                  const pubPeak = getStockpileMaxPhysicalEntry(activeLogiCity.publicStock);
+                  const privPeak = getStockpileMaxPhysicalEntry(activeLogiCity.privateStock);
+                  const pubTotal = getStockpilePhysicalTotal(activeLogiCity.publicStock);
+                  const privTotal = getStockpilePhysicalTotal(activeLogiCity.privateStock);
                   return (
                     <div>
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -1250,10 +1282,8 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                           Детализация склада: {activeLogiCity.name}
                         </h3>
                         <span className="text-xs text-[#8B98A8] font-mono-tabular">
-                          Гос {Math.round(getStockpilePhysicalTotal(activeLogiCity.publicStock))}/
-                          {st?.publicCap ?? activeLogiCity.publicCapacity ?? 1100} · Частн{' '}
-                          {Math.round(getStockpilePhysicalTotal(activeLogiCity.privateStock))}/
-                          {st?.privateCap ?? getCityPrivateCapacity(activeLogiCity)}
+                          Гос (пик/рес) {pubPeak.amount}/{pubCap} (всего {Math.round(pubTotal)}) · Частн{' '}
+                          {privPeak.amount}/{privCap} (всего {Math.round(privTotal)})
                         </span>
                       </div>
                       <div className="border border-[#2A3441] rounded overflow-x-auto">
@@ -1296,10 +1326,24 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                       ({getPhysicalResourceShort(rk)})
                                     </span>
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#E6EDF3]">
+                                  <td
+                                    className={`px-2.5 py-1.5 text-right font-mono-tabular ${
+                                      pubV >= pubCap * 0.95
+                                        ? 'text-[#EF4444]'
+                                        : pubV >= pubCap * 0.8
+                                        ? 'text-[#F59E0B]'
+                                        : 'text-[#E6EDF3]'
+                                    }`}
+                                    title={`${fmt(pubV)} / ${pubCap}`}
+                                  >
                                     {fmt(pubV)}
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#FACC15]">
+                                  <td
+                                    className={`px-2.5 py-1.5 text-right font-mono-tabular ${
+                                      privV >= privCap * 0.95 ? 'text-[#EF4444]' : 'text-[#FACC15]'
+                                    }`}
+                                    title={`${fmt(privV)} / ${privCap}`}
+                                  >
                                     {fmt(privV)}
                                   </td>
                                   <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#22C55E]">

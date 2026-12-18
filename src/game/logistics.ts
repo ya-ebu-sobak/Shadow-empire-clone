@@ -9,6 +9,7 @@ import {
   RAW_RESOURCE_LIST,
   ROAD_META,
   TERRAIN_MOVE_COST,
+  WAREHOUSE_BASE_PRIVATE_CAP,
   WAREHOUSE_BASE_PUBLIC_CAP,
   WAREHOUSE_BUILDING_CAP,
   WAREHOUSE_CAPITAL_BONUS,
@@ -20,7 +21,7 @@ import {
   getPhysicalResourceShort,
   getResourceMarketPrice,
   getRoadBuildSpec,
-  getStockpilePhysicalTotal,
+  getStockpileMaxPhysicalEntry,
   getStockpilePhysicalValue,
   isRaiderOwner,
   makeEmptyStockpile,
@@ -84,11 +85,11 @@ export function getCityPublicCapacity(state: Pick<GameState, 'tiles'>, city: Cit
 export function getCityPrivateCapacity(city: City): number {
   const privCount = city.privateEco?.privateBuildingsCount ?? 0;
   return Math.round(
-    500 +
-      (city.pop / 1000) * 85 +
-      city.civTier * 260 +
-      (city.buildings.housing ?? 0) * 120 +
-      privCount * 90
+    WAREHOUSE_BASE_PRIVATE_CAP +
+      (city.pop / 1000) * 150 +
+      city.civTier * 1000 +
+      (city.buildings.housing ?? 0) * 500 +
+      privCount * 400
   );
 }
 
@@ -162,7 +163,7 @@ export function addResourceToCityWarehouse(
   const stock = sector === 'public' ? city.publicStock : city.privateStock;
   const cap =
     sector === 'public' ? getCityPublicCapacity(state, city) : getCityPrivateCapacity(city);
-  const used = getStockpilePhysicalTotal(stock);
+  const used = getStockpilePhysicalValue(stock, resource);
   const free = Math.max(0, cap - used);
   const accepted = Math.min(amount, free);
   if (accepted > 0) {
@@ -350,6 +351,7 @@ export function dispatchCargoShipment(
   params: {
     faction: number;
     sector: 'public' | 'private';
+    sourceSector?: 'public' | 'private';
     purpose: 'city_order' | 'construction' | 'military';
     sourceCity: City;
     targetCityId: string;
@@ -365,6 +367,7 @@ export function dispatchCargoShipment(
   const {
     faction,
     sector,
+    sourceSector,
     purpose,
     sourceCity,
     targetCityId,
@@ -378,7 +381,8 @@ export function dispatchCargoShipment(
   } = params;
   if (amount <= 0.01) return null;
   ensureCityStocks(sourceCity);
-  const stock = sector === 'public' ? sourceCity.publicStock : sourceCity.privateStock;
+  const srcSec = sourceSector ?? sector;
+  const stock = srcSec === 'public' ? sourceCity.publicStock : sourceCity.privateStock;
   const avail = getStockpilePhysicalValue(stock, resource);
   const sendAmt = Math.min(avail, Number(amount.toFixed(2)));
   if (sendAmt <= 0.01) return null;
@@ -1060,9 +1064,9 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
 
 export function createEmptyCityLogisticsStats(state: Pick<GameState, 'tiles'>, city: City) {
   return {
-    publicUsed: getStockpilePhysicalTotal(city.publicStock),
+    publicUsed: getStockpileMaxPhysicalEntry(city.publicStock).amount,
     publicCap: getCityPublicCapacity(state, city),
-    privateUsed: getStockpilePhysicalTotal(city.privateStock),
+    privateUsed: getStockpileMaxPhysicalEntry(city.privateStock).amount,
     privateCap: getCityPrivateCapacity(city),
     publicProd: {} as Partial<Record<PhysicalResourceKey, number>>,
     publicCons: {} as Partial<Record<PhysicalResourceKey, number>>,
@@ -1570,7 +1574,9 @@ export function runAutomaticCityOrders(
     }
   }
 
-  // B. Reserve replenishment orders per city & sector
+  const autoProcure = state.autoProcurePrivate?.[faction] ?? true;
+
+  // B. Reserve replenishment orders per city & sector (independent cap per resource)
   for (const c of ownedCities) {
     const cfg = c.autoOrderConfig ?? { enabled: true, criticalTurns: 3, normalTurns: 2 };
     if (!cfg.enabled) continue;
@@ -1579,10 +1585,6 @@ export function runAutomaticCityOrders(
     const inboundPriv = getCityInboundInTransit(state, c.id, 'private');
     const pubCap = getCityPublicCapacity(state, c);
     const privCap = getCityPrivateCapacity(c);
-    const pubUsed = getStockpilePhysicalTotal(c.publicStock) +
-      Object.values(inboundPub).reduce((s, v) => s + (v ?? 0), 0);
-    const privUsed = getStockpilePhysicalTotal(c.privateStock) +
-      Object.values(inboundPriv).reduce((s, v) => s + (v ?? 0), 0);
 
     const cons = cityCons.get(c.id);
     const defMap = cityDeficits.get(c.id);
@@ -1590,20 +1592,23 @@ export function runAutomaticCityOrders(
     for (const sector of ['public', 'private'] as const) {
       const stock = sector === 'public' ? c.publicStock : c.privateStock;
       const inbound = sector === 'public' ? inboundPub : inboundPriv;
-      let spaceLeft = Math.max(0, (sector === 'public' ? pubCap - pubUsed : privCap - privUsed));
-      if (spaceLeft <= 1) continue; // Warehouse already full
+      const cap = sector === 'public' ? pubCap : privCap;
 
       for (const r of PHYSICAL_RESOURCE_KEYS) {
         const isCrit = CRITICAL_RESOURCES.has(r);
+        const includePrivFallbackDeficit =
+          sector === 'private' && !autoProcure && (r === 'food' || r === 'water');
         const turnCons =
           (sector === 'public' ? cons?.pub[r] ?? 0 : cons?.priv[r] ?? 0) +
-          (sector === 'public' ? defMap?.[r] ?? 0 : 0);
+          (sector === 'public' || includePrivFallbackDeficit ? defMap?.[r] ?? 0 : 0);
         if (turnCons <= 0.05) continue;
 
         const targetTurns = isCrit ? cfg.criticalTurns : cfg.normalTurns;
         const targetStock = turnCons * targetTurns;
         const current = getStockpilePhysicalValue(stock, r);
         const inWay = inbound[r] ?? 0;
+        const spaceLeft = Math.max(0, cap - current - inWay);
+        if (spaceLeft <= 0.5) continue;
 
         // If stock + inbound already >= target, do NOT order
         const missing = Math.max(0, targetStock - current - inWay);
@@ -1611,7 +1616,6 @@ export function runAutomaticCityOrders(
 
         const capped = Math.min(missing, spaceLeft);
         if (capped <= 0.5) continue;
-        spaceLeft -= capped;
 
         orders.push({
           targetCity: c,
@@ -1722,6 +1726,68 @@ export function runAutomaticCityOrders(
       }
     }
 
+    // Fallback B2G procurement across connected cities for unmet public orders (e.g. private farms feeding regional cities)
+    if (ord.sector === 'public' && stillNeeded > 0.1 && autoProcure && state.stockpiles[faction]) {
+      const privCandidates: { city: City; surplus: number; route: LogisticsRouteResult }[] = [];
+      for (const src of ownedCities) {
+        if (src.id === ord.targetCity.id && ord.reason !== 'construction') continue;
+        if (src.id === ord.targetCity.id && ord.targetX === src.x && ord.targetY === src.y) continue;
+        const avail = getStockpilePhysicalValue(src.privateStock, ord.resource);
+        const privCons = cityCons.get(src.id)?.priv[ord.resource] ?? 0;
+        const reserveBuffer = src.id === ord.targetCity.id ? 0 : Math.max(privCons * 2, ord.priority === 'critical' ? 12 : 5);
+        const surplus = Math.max(0, avail - reserveBuffer);
+        if (surplus <= 0.5) continue;
+
+        const route = findLogisticsRoute(state, [src.x, src.y], [ord.targetX, ord.targetY], faction);
+        if (!route) continue;
+        privCandidates.push({ city: src, surplus, route });
+      }
+      privCandidates.sort((a, b) => a.route.turns - b.route.turns || b.surplus - a.surplus);
+
+      const price = getResourceMarketPrice(getPhysicalResourceCategory(ord.resource), ord.resource);
+      for (const cand of privCandidates) {
+        if (stillNeeded <= 0.1) break;
+        const treasury = Math.max(0, state.stockpiles[faction].derived.credits);
+        const maxAfford = price > 0 ? treasury / price : stillNeeded;
+        const sendAmt = Math.min(stillNeeded, cand.surplus, maxAfford);
+        if (sendAmt <= 0.1) continue;
+
+        const shipped = dispatchCargoShipment(state, {
+          faction,
+          sector: 'public',
+          sourceSector: 'private',
+          purpose: ord.reason === 'construction' ? 'construction' : 'city_order',
+          sourceCity: cand.city,
+          targetCityId: ord.targetCity.id,
+          targetX: ord.targetX,
+          targetY: ord.targetY,
+          targetProjectId: ord.projectId,
+          resource: ord.resource,
+          amount: sendAmt,
+          routeInfo: cand.route,
+          unitPriceCredits: price,
+        });
+        if (shipped) {
+          const pay = Number((shipped.amount * price).toFixed(2));
+          state.stockpiles[faction].derived.credits = Math.max(
+            0,
+            Number((state.stockpiles[faction].derived.credits - pay).toFixed(2))
+          );
+          cand.city.privateEco.regionalPool = Number(
+            (cand.city.privateEco.regionalPool + pay).toFixed(2)
+          );
+          stillNeeded = Math.max(0, stillNeeded - shipped.amount);
+          fulfilled += shipped.amount;
+          if (!cand.city.logisticsStats) {
+            cand.city.logisticsStats = createEmptyCityLogisticsStats(state, cand.city);
+          }
+          cand.city.logisticsStats.exports[ord.resource] = Number(
+            ((cand.city.logisticsStats.exports[ord.resource] ?? 0) + shipped.amount).toFixed(2)
+          );
+        }
+      }
+    }
+
     const stats = ord.targetCity.logisticsStats!;
     if (stillNeeded > 0.1) {
       stats.unfulfilledOrders[ord.resource] = Number(
@@ -1745,9 +1811,9 @@ export function runAutomaticCityOrders(
     if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
     c.logisticsStats.inTransitIn = getCityInboundInTransit(state, c.id);
     c.logisticsStats.inTransitOut = getCityOutboundInTransit(state, c.id);
-    c.logisticsStats.publicUsed = getStockpilePhysicalTotal(c.publicStock);
+    c.logisticsStats.publicUsed = getStockpileMaxPhysicalEntry(c.publicStock).amount;
     c.logisticsStats.publicCap = getCityPublicCapacity(state, c);
-    c.logisticsStats.privateUsed = getStockpilePhysicalTotal(c.privateStock);
+    c.logisticsStats.privateUsed = getStockpileMaxPhysicalEntry(c.privateStock).amount;
     c.logisticsStats.privateCap = getCityPrivateCapacity(c);
   }
 }
