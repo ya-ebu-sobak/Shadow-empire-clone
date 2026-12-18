@@ -50,10 +50,25 @@ function makeInitialCity(
   isCapital: boolean,
   r: () => number
 ): City {
-  const pop = isCapital ? 14000 : 6000;
+  const pop = isCapital ? 14000 : owner === -1 ? Math.round(4500 + r() * 10500) : 6000;
+  // Neutral cities start with infrastructure sized to their population, not random buildings.
+  const neutralBuildings = owner === -1
+    ? {
+        housing: pop >= 8500 ? 1 : 0,
+        hospital: pop >= 11000 ? 1 : 0,
+        security_hq: pop >= 9000 ? 1 : 0,
+        entertainment_hub: pop >= 12500 ? 1 : 0,
+        city_logistics: 1,
+        warehouse: pop >= 10000 ? 1 : 0,
+        hitech_fab: 0,
+        power_grid: 1,
+      }
+    : null;
+  const neutralJobs = 0;
+  const neutralStockScale = (pop / 10000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
   const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
-  const privateJobs = isCapital ? 500 : 0; // starter farm (500)
+  const privateJobs = isCapital ? 500 : neutralJobs;
   return {
     id,
     name,
@@ -87,13 +102,13 @@ function makeInitialCity(
     },
     policy: {
       publicWage: 25,
-      incomeTaxRate: 15,
-      salesTaxRate: 10,
+      incomeTaxRate: owner === -1 ? 0 : 15,
+      salesTaxRate: owner === -1 ? 0 : 10,
       subsidyPerTurn: 0,
     },
     privateEco: {
-      citizenCredits: isCapital ? 650 : 280,
-      regionalPool: isCapital ? 200 : 80,
+      citizenCredits: isCapital ? 650 : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
+      regionalPool: isCapital ? 200 : owner === -1 ? Math.round((pop / 1000) * (18 + r() * 25)) : 80,
       lastWagesPaidPublic: 0,
       lastWagesPaidPrivate: 0,
       lastIncomeTax: 0,
@@ -124,7 +139,7 @@ function makeInitialCity(
           hitech_fab: 0,
           power_grid: 1,
         }
-      : {
+      : neutralBuildings ?? {
           housing: 0,
           hospital: 0,
           security_hq: 0,
@@ -135,7 +150,27 @@ function makeInitialCity(
           power_grid: 0,
         },
     publicStock: makeEmptyStockpile(),
-    privateStock: makeEmptyStockpile(),
+    privateStock: owner === -1
+      ? {
+          raw: {
+            iron: Number((12 * neutralStockScale).toFixed(1)),
+            timber: Number((20 * neutralStockScale).toFixed(1)),
+            water: Number((20 * neutralStockScale).toFixed(1)),
+            coal: Number((10 * neutralStockScale).toFixed(1)),
+            oil: Number((8 * neutralStockScale).toFixed(1)),
+            rare: 0,
+            uranium: 0,
+          },
+          derived: {
+            food: Number((30 * neutralStockScale).toFixed(1)),
+            fuel: Number((10 * neutralStockScale).toFixed(1)),
+            steel: Number((12 * neutralStockScale).toFixed(1)),
+            ammo: 0,
+            hitech: 0,
+            credits: 0,
+          },
+        }
+      : makeEmptyStockpile(),
     overflowMode: 'block',
     autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
     avgConsumption: {},

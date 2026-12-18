@@ -290,6 +290,8 @@ export interface City {
   x: number;
   y: number;
   owner: number; // -1 neutral, 0..3 faction
+  /** Used only by the isolated neutral-market simulation. */
+  privateSectorOnly?: boolean;
   isCapital: boolean;
   pop: number; // Exact integer headcount (e.g. 14000)
   qol: number; // Standard of living 0..100

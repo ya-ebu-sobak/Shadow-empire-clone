@@ -1122,33 +1122,69 @@ export function canClaimOrControl(
 
 export function assignRegions(state: GameState): void {
   const citiesByFaction = new Map<number, typeof state.cities>();
-  for (const c of state.cities) {
-    if (c.owner < 0) continue;
-    const list = citiesByFaction.get(c.owner) ?? [];
-    list.push(c);
-    citiesByFaction.set(c.owner, list);
+  for (const city of state.cities) {
+    const list = citiesByFaction.get(city.owner) ?? [];
+    list.push(city);
+    citiesByFaction.set(city.owner, list);
   }
 
-  for (const t of state.tiles) {
-    if (t.owner < 0) {
-      t.regionCityId = null;
-      continue;
+  for (const tile of state.tiles) tile.regionCityId = null;
+
+  // Each city controls a compact local economic region. Larger populations
+  // receive more hexes, while unused faction territory remains outside any region.
+  for (const [faction, cities] of citiesByFaction) {
+    const ownedTiles = state.tiles
+      .map((tile, index) => ({ tile, index }))
+      .filter(({ tile }) => tile.owner === faction);
+    const assigned = new Set<number>();
+    const regionCounts = new Map<string, number>();
+    const regionLimits = new Map<string, number>();
+    for (const city of cities) {
+      regionLimits.set(
+        city.id,
+        Math.max(10, Math.min(20, 10 + Math.floor((city.pop - 5000) / 1000)))
+      );
     }
-    const fCities = citiesByFaction.get(t.owner);
-    if (!fCities || fCities.length === 0) {
-      t.regionCityId = null;
-      continue;
+
+    // Keep every city hex inside its own region.
+    for (const city of cities) {
+      const cityTile = ownedTiles.find(({ tile }) => tile.x === city.x && tile.y === city.y);
+      if (!cityTile) continue;
+      cityTile.tile.regionCityId = city.id;
+      assigned.add(cityTile.index);
+      regionCounts.set(city.id, 1);
     }
-    let bestId = fCities[0].id;
-    let bestScore = Infinity;
-    for (const c of fCities) {
-      const dist = hexDistance(t.x, t.y, c.x, c.y, state.width) - (c.isCapital ? 0.15 : 0);
-      if (dist < bestScore) {
-        bestScore = dist;
-        bestId = c.id;
+
+    // Fill each region with the nearest still-unassigned hexes. Sorting all
+    // city/hex pairs gives contested hexes to the closest city first.
+    const candidates: { index: number; cityId: string; distance: number; capitalBias: number }[] = [];
+    for (const { tile, index } of ownedTiles) {
+      if (assigned.has(index)) continue;
+      for (const city of cities) {
+        candidates.push({
+          index,
+          cityId: city.id,
+          distance: hexDistance(tile.x, tile.y, city.x, city.y, state.width),
+          capitalBias: city.isCapital ? -0.15 : 0,
+        });
       }
     }
-    t.regionCityId = bestId;
+    candidates.sort(
+      (a, b) =>
+        a.distance + a.capitalBias - (b.distance + b.capitalBias) ||
+        a.index - b.index ||
+        a.cityId.localeCompare(b.cityId)
+    );
+
+    for (const candidate of candidates) {
+      if (assigned.has(candidate.index)) continue;
+      const count = regionCounts.get(candidate.cityId) ?? 0;
+      if (count >= (regionLimits.get(candidate.cityId) ?? 10)) continue;
+      const tile = state.tiles[candidate.index];
+      tile.regionCityId = candidate.cityId;
+      assigned.add(candidate.index);
+      regionCounts.set(candidate.cityId, count + 1);
+    }
   }
 }
 
@@ -1169,7 +1205,8 @@ export function reclaimTerritory(state: GameState): void {
 
   for (const c of cities) {
     if (c.owner < 0) continue;
-    tiles[c.y * width + c.x].owner = c.owner;
+    const cityTile = tiles[c.y * width + c.x];
+    cityTile.owner = c.owner;
     const rad = c.isCapital ? 2 : 1;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -1182,17 +1219,6 @@ export function reclaimTerritory(state: GameState): void {
       }
     }
   }
-  for (const t of tiles) {
-    if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
-      for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
-        const nt = tiles[ny * width + nx];
-        if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
-          nt.owner = t.owner;
-        }
-      }
-    }
-  }
-
   const capturingUnits: { unit: Unit; headcount: number }[] = [];
   for (const u of units) {
     if (u.owner < 0 || u.carriedBy !== null) continue;
@@ -1294,6 +1320,61 @@ export function reclaimTerritory(state: GameState): void {
       for (const b of t.buildings) b.demolishPending = false;
       t.owner = winner;
     }
+  }
+
+  // Projects on captured hexes become assets of the new territorial owner.
+  // Rebind their logistics references and return old-faction shipments to their
+  // source warehouses, so cargo cannot remain stranded on a project that changed hands.
+  for (const t of tiles) {
+    if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
+      for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
+        const nt = tiles[ny * width + nx];
+        if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
+          nt.owner = t.owner;
+        }
+      }
+    }
+  }
+
+  const cityIdsByOwner = new Map<number, Set<string>>();
+  for (const city of cities) {
+    const ids = cityIdsByOwner.get(city.owner) ?? new Set<string>();
+    ids.add(city.id);
+    cityIdsByOwner.set(city.owner, ids);
+  }
+  const transferredProjects = new Map<string, { oldFaction: number; newFaction: number }>();
+  for (const t of tiles) {
+    if (t.owner < 0) continue;
+    const ownerCityIds = cityIdsByOwner.get(t.owner) ?? new Set<string>();
+    const isValidSupplyCity = (cityId?: string) => Boolean(cityId && ownerCityIds.has(cityId));
+    const reassignProject = (project: HexConstructionProject) => {
+      if (project.faction !== t.owner) {
+        transferredProjects.set(project.id, {
+          oldFaction: project.faction,
+          newFaction: t.owner,
+        });
+        project.faction = t.owner;
+      }
+      if (!isValidSupplyCity(project.supplyCityId)) project.supplyCityId = undefined;
+      if (project.regionCityId && !isValidSupplyCity(project.regionCityId)) {
+        project.regionCityId = undefined;
+      }
+    };
+    for (const project of t.buildingProjects) reassignProject(project);
+    if (t.roadProject) reassignProject(t.roadProject);
+  }
+  if (transferredProjects.size > 0 && state.cargoShipments?.length) {
+    state.cargoShipments = state.cargoShipments.filter((shipment) => {
+      const transfer = shipment.targetProjectId
+        ? transferredProjects.get(shipment.targetProjectId)
+        : undefined;
+      if (!transfer || shipment.faction !== transfer.oldFaction) return true;
+      const sourceCity = cities.find((city) => city.id === shipment.sourceCityId);
+      if (sourceCity) {
+        addResourceToCityWarehouse(state, sourceCity, shipment.sector, shipment.resource, shipment.amount, true);
+      }
+      return false;
+    });
   }
 
   assignRegions(state);
