@@ -125,6 +125,8 @@ export function createRaiderModels(): UnitModel[] {
     });
     return {
       ...built,
+      // Raider infantry formations can be larger than the regular 500-person chassis.
+      fullSize: arch.chassis === 'inf' ? 1500 : built.fullSize,
       step: arch.step,
       minFormSize: arch.step,
     };
