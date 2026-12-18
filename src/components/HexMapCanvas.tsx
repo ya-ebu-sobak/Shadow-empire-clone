@@ -545,7 +545,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     // 1.7 Subtle Internal Region Borders in Territory Layer
     if (layer === 'territory') {
       for (const tile of state.tiles) {
-        if (tile.owner < 0 || !tile.regionCityId) continue;
+        if (!tile.regionCityId) continue;
         const k = hexKey(tile.x, tile.y);
         if (!visible.has(k) && tile.owner !== viewerFaction) continue;
         const [baseCx, cy] = hexCenter(tile.x, tile.y);
