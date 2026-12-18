@@ -1229,6 +1229,25 @@ export function reclaimTerritory(state: GameState): void {
       }
     }
   }
+  // Projects on captured hexes become assets of the new territorial owner.
+  // Rebind their logistics references so construction can continue from the new
+  // owner's regional network instead of remaining attached to the former faction.
+  for (const t of tiles) {
+    if (t.owner < 0) continue;
+    const ownerCities = cities.filter((city) => city.owner === t.owner);
+    const isValidSupplyCity = (cityId?: string) =>
+      Boolean(cityId && ownerCities.some((city) => city.id === cityId));
+    const reassignProject = (project: HexConstructionProject) => {
+      project.faction = t.owner;
+      if (!isValidSupplyCity(project.supplyCityId)) project.supplyCityId = undefined;
+      if (project.regionCityId && !isValidSupplyCity(project.regionCityId)) {
+        project.regionCityId = undefined;
+      }
+    };
+    for (const project of t.buildingProjects) reassignProject(project);
+    if (t.roadProject) reassignProject(t.roadProject);
+  }
+
   for (const t of tiles) {
     if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
       for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
