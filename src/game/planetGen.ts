@@ -51,21 +51,21 @@ function makeInitialCity(
   r: () => number
 ): City {
   const pop = isCapital ? 14000 : owner === -1 ? Math.round(4500 + r() * 10500) : 6000;
+  // Neutral cities start with infrastructure sized to their population, not random buildings.
   const neutralBuildings = owner === -1
     ? {
-        housing: pop >= 10500 || r() < 0.28 ? 1 : 0,
-        hospital: r() < 0.22 ? 1 : 0,
-        security_hq: r() < 0.2 ? 1 : 0,
-        entertainment_hub: r() < 0.24 ? 1 : 0,
-        city_logistics: r() < 0.38 ? 1 : 0,
-        warehouse: r() < 0.25 ? 1 : 0,
+        housing: pop >= 8500 ? 1 : 0,
+        hospital: pop >= 11000 ? 1 : 0,
+        security_hq: pop >= 9000 ? 1 : 0,
+        entertainment_hub: pop >= 12500 ? 1 : 0,
+        city_logistics: 1,
+        warehouse: pop >= 10000 ? 1 : 0,
         hitech_fab: 0,
-        power_grid: r() < 0.35 ? 1 : 0,
+        power_grid: 1,
       }
     : null;
-  const neutralJobs = owner === -1
-    ? 450 + Object.values(neutralBuildings!).reduce((sum, count) => sum + count * 280, 0)
-    : 0;
+  const neutralJobs = 0;
+  const neutralStockScale = (pop / 10000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
   const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : neutralJobs;
@@ -122,7 +122,7 @@ function makeInitialCity(
       availableWorkers,
       unemployed: Math.max(0, availableWorkers - publicJobs - privateJobs),
       openJobs: 0,
-      privateBuildingsCount: isCapital ? 1 : owner === -1 ? Math.max(1, Math.round(neutralJobs / 500)) : 0,
+      privateBuildingsCount: isCapital ? 1 : 0,
       privateConfidence: 65,
       lastPrivateProjectNote: null,
     },
@@ -150,7 +150,27 @@ function makeInitialCity(
           power_grid: 0,
         },
     publicStock: makeEmptyStockpile(),
-    privateStock: makeEmptyStockpile(),
+    privateStock: owner === -1
+      ? {
+          raw: {
+            iron: Number((12 * neutralStockScale).toFixed(1)),
+            timber: Number((20 * neutralStockScale).toFixed(1)),
+            water: Number((20 * neutralStockScale).toFixed(1)),
+            coal: Number((10 * neutralStockScale).toFixed(1)),
+            oil: Number((8 * neutralStockScale).toFixed(1)),
+            rare: 0,
+            uranium: 0,
+          },
+          derived: {
+            food: Number((30 * neutralStockScale).toFixed(1)),
+            fuel: Number((10 * neutralStockScale).toFixed(1)),
+            steel: Number((12 * neutralStockScale).toFixed(1)),
+            ammo: 0,
+            hitech: 0,
+            credits: 0,
+          },
+        }
+      : makeEmptyStockpile(),
     overflowMode: 'block',
     autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
     avgConsumption: {},
