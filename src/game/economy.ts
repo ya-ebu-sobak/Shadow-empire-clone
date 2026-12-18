@@ -4905,9 +4905,9 @@ export function applyEconomyTurn(state: GameState, faction: number, skipNeutralS
         reg.citizenSpending
       ).toFixed(1)
     );
-    // Save from disposable cash after taxes and actual household spending.
-    const savingsRate = 0.2;
-    const citizenSavings = Number((Math.max(0, citizenCashBeforeSavings) * savingsRate).toFixed(1));
+    // Save a share of this turn's disposable income, not the accumulated cash balance.
+    const disposableIncome = Math.max(0, grossCitizenIncome - reg.incomeTaxCollected - reg.citizenSpending);
+    const citizenSavings = Number((disposableIncome * 0.2).toFixed(1));
     c.privateEco.citizenCredits = Math.max(
       0,
       Number((citizenCashBeforeSavings - citizenSavings).toFixed(1))
@@ -5175,7 +5175,7 @@ function runNeutralCityEconomy(state: GameState): void {
     autoProcurePrivate: [false], autoTradeRules: [{}], research: [[]], cargoShipments: [], log: [],
   } as GameState;
   sim.cities = neutralCities.map((city) => ({
-    ...city,
+    ...structuredClone(city),
     owner: 0,
     isCapital: false,
     policy: { ...city.policy, incomeTaxRate: 0, salesTaxRate: 0, subsidyPerTurn: 0 },
@@ -5183,6 +5183,9 @@ function runNeutralCityEconomy(state: GameState): void {
   }));
   sim.tiles = state.tiles.map((tile) => ({
     ...tile,
+    localStock: tile.localStock ? { ...tile.localStock } : tile.localStock,
+    deposit: tile.deposit ? { ...tile.deposit } : tile.deposit,
+    ruins: tile.ruins ? { ...tile.ruins } : tile.ruins,
     owner: tile.owner === -1 ? 0 : -2,
     regionCityId: null,
     buildings: tile.owner === -1
