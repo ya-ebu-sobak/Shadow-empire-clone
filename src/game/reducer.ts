@@ -1174,7 +1174,12 @@ function moveUnitStepToTile(
       const prevOwner = city.owner;
       city.owner = unit.owner;
       city.pendingDemolishes = {};
-      city.construction = null;
+      // The city and its local economy are captured intact, including an active
+      // construction project and its already reserved/delivered materials.
+      if (city.construction) {
+        city.construction.supplyCityId = city.id;
+        city.construction.stalledReason = undefined;
+      }
       city.pop = Math.max(500, Math.round(city.pop * 0.85));
       tile.road = Math.max(1, tile.road) as RoadTier;
       ensureCityStocks(city);
