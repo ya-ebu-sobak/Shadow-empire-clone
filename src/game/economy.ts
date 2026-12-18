@@ -889,7 +889,7 @@ function computeRegionLabor(
   estPrivateWageBudget: number
 ): RegionLaborAllocation {
   const availableWorkers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
-  let publicJobsNeeded = Math.round(
+  const cityServiceJobs = Math.round(
     (getActiveCityBuildings(city, 'hospital') +
       getActiveCityBuildings(city, 'security_hq') +
       getActiveCityBuildings(city, 'entertainment_hub') +
@@ -898,8 +898,9 @@ function computeRegionLabor(
       getActiveCityBuildings(city, 'hitech_fab')) *
       WORKERS_PER_CITY_BUILDING
   );
+  let publicJobsNeeded = city.privateSectorOnly ? 0 : cityServiceJobs;
 
-  let privateJobsNeeded = 0;
+  let privateJobsNeeded = city.privateSectorOnly ? cityServiceJobs : 0;
   for (const t of regionTiles) {
     for (const b of t.buildings) {
       const rate = getHexBuildingRate(b);
@@ -2303,7 +2304,7 @@ export function computeFactionEconomy(
     }
 
     const estPrivateWageBudget =
-      regPrivBuildings > 0
+      regPrivBuildings > 0 || c.privateSectorOnly
         ? Math.max(estPrivateOutputValue, c.privateEco.lastPrivateRevenue * 0.8) +
           c.privateEco.regionalPool * 0.35
         : 0;
@@ -5177,6 +5178,7 @@ function runNeutralCityEconomy(state: GameState): void {
   sim.cities = neutralCities.map((city) => ({
     ...structuredClone(city),
     owner: 0,
+    privateSectorOnly: true,
     isCapital: false,
     policy: { ...city.policy, incomeTaxRate: 0, salesTaxRate: 0, subsidyPerTurn: 0 },
     autoOrderConfig: { enabled: false, criticalTurns: 3, normalTurns: 2 },
@@ -5220,7 +5222,13 @@ function runNeutralCityEconomy(state: GameState): void {
   for (const city of neutralCities) {
     const simulated = simulatedCities.get(city.id);
     if (!simulated) continue;
-    Object.assign(city, simulated, { owner: -1, isCapital: city.isCapital, policy: city.policy, autoOrderConfig: city.autoOrderConfig });
+    Object.assign(city, simulated, {
+      owner: -1,
+      privateSectorOnly: undefined,
+      isCapital: city.isCapital,
+      policy: city.policy,
+      autoOrderConfig: city.autoOrderConfig,
+    });
   }
 
   for (let i = 0; i < state.tiles.length; i++) {
