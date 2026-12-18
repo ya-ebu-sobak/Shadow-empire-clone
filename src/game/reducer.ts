@@ -1178,7 +1178,6 @@ function moveUnitStepToTile(
       // construction project and its already reserved/delivered materials.
       if (city.construction) {
         city.construction.supplyCityId = city.id;
-        city.construction.stalledReason = undefined;
       }
       city.pop = Math.max(500, Math.round(city.pop * 0.85));
       tile.road = Math.max(1, tile.road) as RoadTier;
