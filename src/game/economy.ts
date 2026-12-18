@@ -4821,7 +4821,7 @@ function runPrivateInvestmentAI(
   }
 }
 
-export function applyEconomyTurn(state: GameState, faction: number, skipNeutralSimulation = false): void {
+export function applyEconomyTurn(state: GameState, faction: number): void {
   if (!state.privateStockpiles) {
     state.privateStockpiles = state.players.map(() => createEmptyPrivateStockpile());
   }
@@ -5189,10 +5189,10 @@ function runNeutralCityEconomy(state: GameState): void {
     owner: tile.owner === -1 ? 0 : -2,
     regionCityId: null,
     buildings: tile.owner === -1
-      ? tile.buildings.map((building) => ({ ...building, ownership: 'private' as const }))
+      ? structuredClone(tile.buildings).map((building) => ({ ...building, ownership: 'private' as const }))
       : [],
     buildingProjects: tile.owner === -1
-      ? tile.buildingProjects.map((project) => ({
+      ? structuredClone(tile.buildingProjects).map((project) => ({
           ...project,
           faction: 0,
           ownership: 'private' as const,
@@ -5200,7 +5200,7 @@ function runNeutralCityEconomy(state: GameState): void {
         }))
       : [],
     roadProject: tile.owner === -1 && tile.roadProject
-      ? { ...tile.roadProject, faction: 0, ownership: 'private' as const, fundedByPool: true }
+      ? { ...structuredClone(tile.roadProject), faction: 0, ownership: 'private' as const, fundedByPool: true }
       : null,
   }));
   const villagePartners = getVillageTradePartnerMap(state);
@@ -5214,7 +5214,7 @@ function runNeutralCityEconomy(state: GameState): void {
 
   assignRegions(sim);
   advanceConstructionTurn(sim, 0);
-  applyEconomyTurn(sim, 0, true);
+  applyEconomyTurn(sim, 0);
 
   const simulatedCities = new Map(sim.cities.map((city) => [city.id, city]));
   for (const city of neutralCities) {
