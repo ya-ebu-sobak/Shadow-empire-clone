@@ -1158,53 +1158,72 @@ function moveUnitStepToTile(
     }
   }
 
-  reclaimTerritory(next);
-
   const tile = next.tiles[targetY * next.width + targetX];
+  let capturedCity: (typeof next.cities)[number] | null = null;
+  let previousCityOwner = -1;
+
   if (tile && unit.owner >= 0) {
     const canCapture = getUnitHeadcount(next, unit) > 300;
     const city = next.cities.find((c) => c.x === targetX && c.y === targetY);
-    if (
-      canCapture &&
-      tile.owner === unit.owner &&
-      city &&
-      city.owner !== unit.owner &&
-      unit.type !== 'art'
-    ) {
-      const prevOwner = city.owner;
-      city.owner = unit.owner;
-      // Re-run territorial synchronization after the owner changes so projects
-      // and their in-transit cargo are transferred in this same capture action.
-      reclaimTerritory(next);
-      city.pendingDemolishes = {};
-      // The city and its local economy are captured intact, including an active
-      // construction project and its already reserved/delivered materials.
-      if (city.construction) {
-        city.construction.supplyCityId = city.id;
+    if (canCapture && city && city.owner !== unit.owner && unit.type !== 'art') {
+      // Check the same local force balance used by reclaimTerritory before
+      // changing the city owner. This lets the move use one territory pass.
+      const influence = new Map<number, number>();
+      for (const nearby of next.units) {
+        if (nearby.owner < 0 || nearby.carriedBy !== null) continue;
+        if (hexDistance(nearby.x, nearby.y, targetX, targetY, next.width) > 1) continue;
+        influence.set(
+          nearby.owner,
+          (influence.get(nearby.owner) ?? 0) + getUnitHeadcount(next, nearby)
+        );
       }
-      city.pop = Math.max(500, Math.round(city.pop * 0.85));
-      tile.road = Math.max(1, tile.road) as RoadTier;
-      ensureCityStocks(city);
-      if (next.cargoShipments?.length) {
-        for (const s of next.cargoShipments) {
-          if (s.faction === prevOwner && s.targetCityId === city.id) {
-            const srcCity = next.cities.find((c) => c.id === s.sourceCityId && c.owner === prevOwner);
-            if (srcCity) {
-              s.targetCityId = srcCity.id;
-              s.targetX = srcCity.x;
-              s.targetY = srcCity.y;
-              s.purpose = 'city_order';
-              s.targetProjectId = undefined;
-            } else {
-              s.stalled = true;
-              s.stallReason = 'Город захвачен';
-            }
+      const sortedInfluence = Array.from(influence.entries()).sort((a, b) => b[1] - a[1]);
+      const [winningFaction, winningStrength] = sortedInfluence[0] ?? [-1, 0];
+      const secondStrength = sortedInfluence[1]?.[1] ?? 0;
+      if (
+        winningFaction === unit.owner &&
+        (secondStrength <= 0 || winningStrength >= secondStrength * 1.5)
+      ) {
+        previousCityOwner = city.owner;
+        city.owner = unit.owner;
+        capturedCity = city;
+      }
+    }
+  }
+
+  // City ownership is updated first, so this single full pass synchronizes
+  // its territory, nearby unit captures, projects and in-transit cargo.
+  reclaimTerritory(next);
+
+  if (capturedCity) {
+    const city = capturedCity;
+    city.pendingDemolishes = {};
+    // Preserve the captured city's active construction and delivered materials.
+    if (city.construction) {
+      city.construction.supplyCityId = city.id;
+    }
+    city.pop = Math.max(500, Math.round(city.pop * 0.85));
+    tile!.road = Math.max(1, tile!.road) as RoadTier;
+    ensureCityStocks(city);
+    if (next.cargoShipments?.length) {
+      for (const s of next.cargoShipments) {
+        if (s.faction === previousCityOwner && s.targetCityId === city.id) {
+          const srcCity = next.cities.find((c) => c.id === s.sourceCityId && c.owner === previousCityOwner);
+          if (srcCity) {
+            s.targetCityId = srcCity.id;
+            s.targetX = srcCity.x;
+            s.targetY = srcCity.y;
+            s.purpose = 'city_order';
+            s.targetProjectId = undefined;
+          } else {
+            s.stalled = true;
+            s.stallReason = 'Город захвачен';
           }
         }
       }
-      syncFactionStockpilesFromCities(next);
-      next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
     }
+    syncFactionStockpilesFromCities(next);
+    next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
   }
   const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
   if (alive.length === 1) next.winner = alive[0];
