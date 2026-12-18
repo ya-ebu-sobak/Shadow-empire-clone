@@ -4904,7 +4904,7 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
         reg.citizenSpending
       ).toFixed(1)
     );
-    const savingsRate = citizenCashBeforeSavings < 0 ? 0.1 : 0.2;
+    const savingsRate = c.privateEco.citizenCredits < 0 ? 0.1 : 0.2;
     const citizenSavings = Math.min(
       Math.max(0, citizenCashBeforeSavings),
       Math.max(0, grossCitizenIncome * savingsRate)
@@ -5183,7 +5183,7 @@ function runNeutralCityEconomy(state: GameState): void {
       deaths,
       overcrowdingDeaths: 0,
       starvationDeaths: 0,
-      migrationIn: city.demographics.migrationIn ?? 0,
+      migrationIn: 0,
       netChange: births - deaths,
     };
 
@@ -5215,7 +5215,6 @@ function runNeutralCityEconomy(state: GameState): void {
 }
 
 function migrationDestinationScore(
-  state: GameState,
   origin: City | null,
   destination: City,
   routeCost: number,
@@ -5257,7 +5256,7 @@ function runMigration(state: GameState, activeFaction: number): void {
     for (const city of destinations) {
       const routeCost = getMigrationRouteCost(state, [village.x, village.y], [city.x, city.y]);
       if (!Number.isFinite(routeCost)) continue;
-      const score = migrationDestinationScore(state, null, city, routeCost, village.qol);
+      const score = migrationDestinationScore(null, city, routeCost, village.qol);
       if (score > bestScore) {
         bestScore = score;
         bestCity = city;
@@ -5294,7 +5293,7 @@ function runMigration(state: GameState, activeFaction: number): void {
       if (destination.id === origin.id) continue;
       const routeCost = getMigrationRouteCost(state, [origin.x, origin.y], [destination.x, destination.y]);
       if (!Number.isFinite(routeCost)) continue;
-      const score = migrationDestinationScore(state, origin, destination, routeCost, origin.qol);
+      const score = migrationDestinationScore(origin, destination, routeCost, origin.qol);
       if (score > bestScore) {
         bestScore = score;
         bestCity = destination;
@@ -5310,6 +5309,7 @@ function runMigration(state: GameState, activeFaction: number): void {
     );
     if (migrants <= 0) continue;
     origin.pop -= migrants;
+    origin.demographics.netChange -= migrants;
     bestCity.pop += migrants;
     bestCity.demographics.migrationIn += migrants;
     bestCity.demographics.netChange += migrants;
