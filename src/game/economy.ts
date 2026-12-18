@@ -849,11 +849,17 @@ function allocateCompetitiveWorkers(
   if (totalNeeded <= availableWorkers) {
     return { publicWorkers: publicJobsNeeded, privateWorkers: privateJobsNeeded };
   }
-  if (privateJobsNeeded <= 0 || privateWage <= 0) {
-    const pub = Math.min(availableWorkers, publicJobsNeeded);
+  if (privateJobsNeeded <= 0) {
     return {
-      publicWorkers: pub,
-      privateWorkers: Math.min(availableWorkers - pub, privateJobsNeeded),
+      publicWorkers: Math.min(availableWorkers, publicJobsNeeded),
+      privateWorkers: 0,
+    };
+  }
+  if (privateWage <= 0) {
+    // Unfunded private jobs cannot claim workers as if they were paid.
+    return {
+      publicWorkers: Math.min(availableWorkers, publicJobsNeeded),
+      privateWorkers: 0,
     };
   }
   if (publicJobsNeeded <= 0 || publicWage <= 0) {
