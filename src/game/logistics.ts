@@ -1122,33 +1122,69 @@ export function canClaimOrControl(
 
 export function assignRegions(state: GameState): void {
   const citiesByFaction = new Map<number, typeof state.cities>();
-  for (const c of state.cities) {
-    if (c.owner < 0) continue;
-    const list = citiesByFaction.get(c.owner) ?? [];
-    list.push(c);
-    citiesByFaction.set(c.owner, list);
+  for (const city of state.cities) {
+    if (city.owner < 0) continue;
+    const list = citiesByFaction.get(city.owner) ?? [];
+    list.push(city);
+    citiesByFaction.set(city.owner, list);
   }
 
-  for (const t of state.tiles) {
-    if (t.owner < 0) {
-      t.regionCityId = null;
-      continue;
+  for (const tile of state.tiles) tile.regionCityId = null;
+
+  // Each city controls a compact local economic region. Larger populations
+  // receive more hexes, while unused faction territory remains outside any region.
+  for (const [faction, cities] of citiesByFaction) {
+    const ownedTiles = state.tiles
+      .map((tile, index) => ({ tile, index }))
+      .filter(({ tile }) => tile.owner === faction);
+    const assigned = new Set<number>();
+    const regionCounts = new Map<string, number>();
+    const regionLimits = new Map(
+      cities.map((city) => [
+        city.id,
+        Math.max(10, Math.min(20, 10 + Math.floor((city.pop - 5000) / 1000))),
+      ])
+    );
+
+    // Keep every city hex inside its own region.
+    for (const city of cities) {
+      const cityTile = ownedTiles.find(({ tile }) => tile.x === city.x && tile.y === city.y);
+      if (!cityTile) continue;
+      cityTile.tile.regionCityId = city.id;
+      assigned.add(cityTile.index);
+      regionCounts.set(city.id, 1);
     }
-    const fCities = citiesByFaction.get(t.owner);
-    if (!fCities || fCities.length === 0) {
-      t.regionCityId = null;
-      continue;
-    }
-    let bestId = fCities[0].id;
-    let bestScore = Infinity;
-    for (const c of fCities) {
-      const dist = hexDistance(t.x, t.y, c.x, c.y, state.width) - (c.isCapital ? 0.15 : 0);
-      if (dist < bestScore) {
-        bestScore = dist;
-        bestId = c.id;
+
+    // Fill each region with the nearest still-unassigned hexes. Sorting all
+    // city/hex pairs gives contested hexes to the closest city first.
+    const candidates: { index: number; cityId: string; distance: number; capitalBias: number }[] = [];
+    for (const { tile, index } of ownedTiles) {
+      if (assigned.has(index)) continue;
+      for (const city of cities) {
+        candidates.push({
+          index,
+          cityId: city.id,
+          distance: hexDistance(tile.x, tile.y, city.x, city.y, state.width),
+          capitalBias: city.isCapital ? -0.15 : 0,
+        });
       }
     }
-    t.regionCityId = bestId;
+    candidates.sort(
+      (a, b) =>
+        a.distance + a.capitalBias - (b.distance + b.capitalBias) ||
+        a.index - b.index ||
+        a.cityId.localeCompare(b.cityId)
+    );
+
+    for (const candidate of candidates) {
+      if (assigned.has(candidate.index)) continue;
+      const count = regionCounts.get(candidate.cityId) ?? 0;
+      if (count >= (regionLimits.get(candidate.cityId) ?? 10)) continue;
+      const tile = state.tiles[candidate.index];
+      tile.regionCityId = candidate.cityId;
+      assigned.add(candidate.index);
+      regionCounts.set(candidate.cityId, count + 1);
+    }
   }
 }
 
