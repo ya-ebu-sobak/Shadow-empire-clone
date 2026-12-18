@@ -1123,7 +1123,6 @@ export function canClaimOrControl(
 export function assignRegions(state: GameState): void {
   const citiesByFaction = new Map<number, typeof state.cities>();
   for (const city of state.cities) {
-    if (city.owner < 0) continue;
     const list = citiesByFaction.get(city.owner) ?? [];
     list.push(city);
     citiesByFaction.set(city.owner, list);
