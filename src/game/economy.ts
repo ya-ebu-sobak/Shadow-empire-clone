@@ -5178,6 +5178,10 @@ function runNeutralCityEconomy(state: GameState): void {
       ? { ...tile.roadProject, faction: 0, ownership: 'private' as const, fundedByPool: true }
       : null,
   }));
+  sim.villages = state.villages.filter((village) => {
+    const tile = state.tiles[village.y * state.width + village.x];
+    return tile?.owner === -1;
+  });
   sim.units = [];
   sim.models = [];
   sim.reserves = [];
