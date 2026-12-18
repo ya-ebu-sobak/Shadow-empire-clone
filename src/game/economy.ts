@@ -5176,7 +5176,7 @@ function runNeutralCityEconomy(state: GameState): void {
       : [],
     roadProject: tile.owner === -1 && tile.roadProject
       ? { ...tile.roadProject, faction: 0, ownership: 'private' as const, fundedByPool: true }
-      : tile.roadProject,
+      : null,
   }));
   sim.units = [];
   sim.models = [];
@@ -5194,6 +5194,7 @@ function runNeutralCityEconomy(state: GameState): void {
   sim.log = [];
 
   assignRegions(sim);
+  advanceConstructionTurn(sim, 0);
   applyEconomyTurn(sim, 0, true);
 
   const simulatedCities = new Map(sim.cities.map((city) => [city.id, city]));
