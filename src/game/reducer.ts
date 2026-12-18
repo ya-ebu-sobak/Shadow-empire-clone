@@ -56,6 +56,7 @@ import {
 import {
   advanceConstructionTurn,
   applyEconomyTurn,
+  advanceNeutralWorldTurn,
   preSimulateNeutralCities,
   canAffordCost,
   computeCostMaterialWeight,
@@ -3339,6 +3340,7 @@ export function gameReducer(
         } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
 
         if (next.turn > turnBefore && next.winner === null) {
+          advanceNeutralWorldTurn(next);
           runRaidersTurn(next, {
             computeReach: computeUnitReach,
             moveUnit: moveUnitStepToTile,
