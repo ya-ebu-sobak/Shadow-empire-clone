@@ -17,6 +17,7 @@ import {
   hexDistance,
   hexKey,
   riverEdgeKey,
+  setRoadEdgeTier,
   tileHasRiver,
   wrapX,
 } from './hexMath';
@@ -26,6 +27,7 @@ import type {
   PlanetConfig,
   RawResourceType,
   ResourceDeposit,
+  RoadTier,
   RuinsDeposit,
   TerrainType,
   Village,
@@ -36,6 +38,7 @@ export interface GeneratedWorld {
   height: number;
   tiles: HexTile[];
   riverEdges: string[];
+  roadEdges: Record<string, RoadTier>;
   cities: City[];
   villages: Village[];
   capitals: [number, number][];
@@ -101,9 +104,9 @@ function makeInitialCity(
       netChange: 0,
     },
     policy: {
-      publicWage: 25,
-      incomeTaxRate: owner === -1 ? 0 : 15,
-      salesTaxRate: owner === -1 ? 0 : 10,
+      publicWage: 10,
+      incomeTaxRate: isCapital ? 15 : 0,
+      salesTaxRate: isCapital ? 10 : 0,
       subsidyPerTurn: 0,
     },
     privateEco: {
@@ -545,6 +548,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   // Cities (spawn on ruins!)
   const cities: City[] = [];
   const citySet = new Set<string>();
+  const roadEdges: Record<string, RoadTier> = {};
   activeCaps.forEach(([cx, cy], idx) => {
     const capId = `cap-${idx}`;
     citySet.add(hexKey(cx, cy));
@@ -577,7 +581,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       tiles[ny * width + nx].regionCityId = capId;
     }
 
-    // Starter Sawmill on adjacent forest + dirt road
+    // Starter Sawmill on adjacent forest + explicit dirt road to capital only
     const forestNb = nbs.find(([nx, ny]) => tiles[ny * width + nx].terrain === 2);
     if (forestNb) {
       const ft = tiles[forestNb[1] * width + forestNb[0]];
@@ -589,9 +593,10 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         ownership: 'public',
       });
       ft.road = 1;
+      setRoadEdgeTier(roadEdges, cx, cy, ft.x, ft.y, 1);
     }
 
-    // Starter Private Farm on best adjacent open tile + dirt road
+    // Starter Private Farm on best adjacent open tile + explicit dirt road to capital only
     const farmNb = nbs
       .filter(([nx, ny]) => {
         const nt = tiles[ny * width + nx];
@@ -612,6 +617,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         ownership: 'private',
       });
       fmt.road = 1;
+      setRoadEdgeTier(roadEdges, cx, cy, fmt.x, fmt.y, 1);
     }
 
     cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r));
@@ -878,5 +884,5 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     }
   }
 
-  return { width, height, tiles, riverEdges, cities, villages, capitals };
+  return { width, height, tiles, riverEdges, roadEdges, cities, villages, capitals };
 }

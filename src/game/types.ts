@@ -129,6 +129,7 @@ export interface HexConstructionProject {
   cost: ResourceCost;
   engineerCarried?: boolean;
   resource?: RawResourceType;
+  roadConnectTo?: [number, number][];
 }
 
 export interface CityConstructionProject {
@@ -168,8 +169,8 @@ export interface HexTile {
 }
 
 export interface RegionPolicy {
-  publicWage: number; // Credits per 1,000 public workers per turn (1.0 .. 5.0)
-  incomeTaxRate: number; // % (5 .. 40)
+  publicWage: number; // Integer credits per 1,000 public workers per turn (default 10)
+  incomeTaxRate: number; // % (0 .. 40)
   salesTaxRate: number; // % (0 .. 25)
   subsidyPerTurn: number; // Credits injected per turn from state treasury into regionalPool
 }
@@ -767,6 +768,7 @@ export interface GameState {
   players: PlayerSlot[];
   tiles: HexTile[];
   riverEdges: string[]; // Normalized "x1,y1|x2,y2" hex-edge river segments
+  roadEdges?: Record<string, RoadTier>; // Normalized "x1,y1|x2,y2" explicit road connections -> RoadTier
   cities: City[];
   villages: Village[];
   units: Unit[];
@@ -832,7 +834,7 @@ export type GameAction =
   | { type: 'CANCEL_DEMOLISH_HEX'; x: number; y: number; buildingId: string }
   | { type: 'NATIONALIZE_HEX'; x: number; y: number; buildingId: string; material?: BuildMaterial }
   | { type: 'PRIVATIZE_HEX'; x: number; y: number; buildingId: string }
-  | { type: 'BUILD_ROAD'; x: number; y: number; tier: RoadTier; material?: BuildMaterial }
+  | { type: 'BUILD_ROAD'; x: number; y: number; tier: RoadTier; material?: BuildMaterial; connectTo?: [number, number][] }
   | { type: 'BUILD_ROAD_PATH'; path: [number, number][]; tier: RoadTier; material?: BuildMaterial }
   | { type: 'BUILD_CITY'; cityId: string; building: CityBuildingType; material?: BuildMaterial }
   | { type: 'TOGGLE_PAUSE_CITY_BUILDING'; cityId: string; building: CityBuildingType; delta: -1 | 1 }

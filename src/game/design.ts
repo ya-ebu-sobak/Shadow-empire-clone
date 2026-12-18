@@ -248,6 +248,23 @@ export function getModelFullCost(model: UnitModel): ResourceCost {
   return getModelStepsCost(model, model.fullSize / model.step);
 }
 
+export function getUnitPocketSupplyCost(
+  model: Pick<UnitModel, 'supplyCapacity' | 'fullSize' | 'fuelPerMove'>,
+  size: number
+): ResourceCost {
+  const ratio = Math.max(0, size) / Math.max(1, model.fullSize);
+  const cap = Number((model.supplyCapacity * ratio).toFixed(2));
+  if (cap <= 0) return {};
+  const derived: Partial<Record<DerivedResourceType, number>> = {
+    food: cap,
+    ammo: cap,
+  };
+  if (model.fuelPerMove > 0) {
+    derived.fuel = cap;
+  }
+  return { derived };
+}
+
 export function getTrainingTurns(model: UnitModel): number {
   if (model.kind === 'personnel') {
     return model.weaponTier >= 3 || model.armorTier >= 3 ? 2 : 1;

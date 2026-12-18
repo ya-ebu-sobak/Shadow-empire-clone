@@ -35,7 +35,7 @@ import {
   getPrivateStockpile,
   isAutoProcureEnabled,
 } from './game/economy';
-import { findRoadPath, hexKey } from './game/hexMath';
+import { findRoadPath, getNeighbors, getRoadEdgeTier, hexKey, setRoadEdgeTier } from './game/hexMath';
 import {
   computeFactionLogistics,
   ensureCityStocks,
@@ -216,10 +216,25 @@ function normalizeGameState(parsed: GameState): GameState {
       })
     : parsed.cities;
 
+  // Migrate legacy saves that did not store explicit roadEdges
+  let roadEdges: Record<string, RoadTier> = parsed.roadEdges ? { ...parsed.roadEdges } : {};
+  if (!parsed.roadEdges && Array.isArray(tiles) && parsed.width > 0 && parsed.height > 0) {
+    for (const t of tiles) {
+      if (t.road <= 0) continue;
+      for (const [nx, ny] of getNeighbors(t.x, t.y, parsed.width, parsed.height)) {
+        const nt = tiles[ny * parsed.width + nx];
+        if (nt && nt.road > 0) {
+          setRoadEdgeTier(roadEdges, t.x, t.y, nx, ny, Math.min(t.road, nt.road) as RoadTier);
+        }
+      }
+    }
+  }
+
   const normalized: GameState = {
     ...parsed,
     version: STATE_VERSION,
     tiles,
+    roadEdges,
     cities,
     villages,
     models,
@@ -555,19 +570,21 @@ export default function App() {
       roadTool.anchor,
       hoveredHex,
       roadTool.tier,
-      state.currentFaction
+      state.currentFaction,
+      state.roadEdges
     );
-  }, [roadTool, hoveredHex, state.phase, state.tiles, state.width, state.height, state.currentFaction]);
+  }, [roadTool, hoveredHex, state.phase, state.tiles, state.width, state.height, state.currentFaction, state.roadEdges]);
 
   const roadPreviewNewSegments = useMemo(() => {
     if (!roadPreviewPath || !roadTool) return 0;
     let count = 0;
-    for (const [rx, ry] of roadPreviewPath) {
-      const tile = state.tiles[ry * state.width + rx];
-      if (tile && tile.road < roadTool.tier) count++;
+    for (let i = 1; i < roadPreviewPath.length; i++) {
+      const [px, py] = roadPreviewPath[i - 1];
+      const [rx, ry] = roadPreviewPath[i];
+      if (getRoadEdgeTier(state.roadEdges, px, py, rx, ry) < roadTool.tier) count++;
     }
     return count;
-  }, [roadPreviewPath, roadTool, state.tiles, state.width]);
+  }, [roadPreviewPath, roadTool, state.roadEdges]);
 
   // LMB: selection (single, Shift+LMB multi-toggle, or committing road segment when roadTool is active)
   const handleHexLeftClick = (x: number, y: number, shiftKey = false) => {
@@ -582,7 +599,8 @@ export default function App() {
         roadTool.anchor,
         [x, y],
         roadTool.tier,
-        state.currentFaction
+        state.currentFaction,
+        state.roadEdges
       );
       if (path && path.length > 0) {
         dispatch({

@@ -28,12 +28,13 @@ import {
   multiplyResourceCost,
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
-import { getNeighbors, hexDistance, hexKey, riverEdgeKey } from './hexMath';
+import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
 import type {
   BuildMaterial,
   CargoShipment,
   City,
   GameState,
+  HexConstructionProject,
   HexLogisticsInfo,
   HexTile,
   LogisticsEdgeInfo,
@@ -214,8 +215,12 @@ export function addResourceToCityWarehouse(
   };
 }
 
-export function getEdgeSpeedStepCost(from: HexTile, to: HexTile): number {
-  const linkTier = Math.min(from.road, to.road) as RoadTier;
+export function getEdgeSpeedStepCost(
+  from: HexTile,
+  to: HexTile,
+  roadEdges?: Record<string, RoadTier>
+): number {
+  const linkTier = getRoadEdgeTier(roadEdges, from.x, from.y, to.x, to.y);
   if (linkTier === 3) return 0.25;
   if (linkTier === 2) return 0.4;
   if (linkTier === 1) return 0.7;
@@ -250,7 +255,7 @@ export interface LogisticsRouteResult {
 }
 
 export function findLogisticsRoute(
-  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities'>,
+  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities' | 'roadEdges'>,
   from: [number, number],
   to: [number, number],
   faction: number
@@ -290,7 +295,7 @@ export function findLogisticsRoute(
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
       if (!nt || !canHexPassLogistics(state, nt, faction)) continue;
-      const stepCost = getEdgeSpeedStepCost(fromTile, nt);
+      const stepCost = getEdgeSpeedStepCost(fromTile, nt, state.roadEdges);
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
       if (nextCost < (distMap.get(nk) ?? Infinity) - 1e-6) {
@@ -315,9 +320,9 @@ export function findLogisticsRoute(
   for (let i = 0; i < route.length - 1; i++) {
     const a = tiles[route[i][1] * width + route[i][0]];
     const b = tiles[route[i + 1][1] * width + route[i + 1][0]];
-    const linkTier = Math.min(a.road, b.road) as RoadTier;
+    const linkTier = getRoadEdgeTier(state.roadEdges, a.x, a.y, b.x, b.y);
     if (linkTier < minRoadTier) minRoadTier = linkTier;
-    totalTravelTime += getEdgeSpeedStepCost(a, b);
+    totalTravelTime += getEdgeSpeedStepCost(a, b, state.roadEdges);
   }
 
   // City logistics & truck stations speed up dispatch/unloading up to 15%
@@ -418,9 +423,14 @@ export function dispatchCargoShipment(
   return shipment;
 }
 
-function stepNextFlow(flow: number, from: HexTile, to: HexTile): number {
+function stepNextFlow(
+  flow: number,
+  from: HexTile,
+  to: HexTile,
+  roadEdges?: Record<string, RoadTier>
+): number {
   if (TERRAIN_MOVE_COST[to.terrain] > 9) return 0;
-  const linkTier = Math.min(from.road, to.road) as RoadTier;
+  const linkTier = getRoadEdgeTier(roadEdges, from.x, from.y, to.x, to.y);
   if (linkTier >= 1) {
     const mountDrag = to.terrain === 4 ? 4 : 0;
     return flow - (ROAD_META[linkTier].baseDecay + mountDrag);
@@ -514,7 +524,7 @@ export function computeFactionLogistics(
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
-        const nextFlow = stepNextFlow(flow, fromTile, toTile);
+        const nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
         if (nextFlow <= 1) continue;
         if (nextFlow > distMap[nIdx]) {
           distMap[nIdx] = nextFlow;
@@ -596,7 +606,7 @@ export function computeFactionLogistics(
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
         connectedToCapital.add(hexKey(nx, ny));
-        let nextFlow = stepNextFlow(flow, fromTile, toTile);
+        let nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
         if (nextFlow <= 1) continue;
 
         if (!relayedHubs.has(nIdx) && toTile.owner === faction) {
@@ -891,10 +901,11 @@ export function computeFactionLogistics(
     const tB = tiles[item.b[1] * width + item.b[0]];
     const capA = availableLis[item.a[1] * width + item.a[0]];
     const capB = availableLis[item.b[1] * width + item.b[0]];
-    const roadCap = ROAD_CAP[Math.min(tA.road, tB.road) as RoadTier];
+    const linkTier = getRoadEdgeTier(state.roadEdges, tA.x, tA.y, tB.x, tB.y);
+    const roadCap = ROAD_CAP[linkTier];
     const capacity = Math.max(1, Math.min(roadCap, Math.max(capA, capB) || roadCap));
     const ratio = Number((item.load / capacity).toFixed(2));
-    const bottleneck = ratio > 1 || (item.load > 0 && Math.min(tA.road, tB.road) === 0 && ratio >= 0.85);
+    const bottleneck = ratio > 1 || (item.load > 0 && linkTier === 0 && ratio >= 0.85);
     edges[ek] = {
       a: item.a,
       b: item.b,
@@ -1406,19 +1417,22 @@ export function findAutoRoadPlan(
     cities.filter((c) => c.owner === faction).map((c) => hexKey(c.x, c.y))
   );
   const targetKey = hexKey(x, y);
-  if (
-    ownedCityKeys.has(targetKey) ||
-    target.road >= 1 ||
-    (target.roadProject && (target.roadProject.targetRoad ?? 0) >= 1)
-  ) {
+  const hasExplicitConnection = (t: HexTile): boolean =>
+    getNeighbors(t.x, t.y, width, height).some(
+      ([nx, ny]) =>
+        tiles[ny * width + nx]?.owner === faction &&
+        getRoadEdgeTier(state.roadEdges, t.x, t.y, nx, ny) >= 1
+    );
+  const hasPlannedConnection = (a: HexTile, b: HexTile): boolean => {
+    const ap = a.roadProject?.roadConnectTo;
+    const bp = b.roadProject?.roadConnectTo;
+    if (ap?.some(([px, py]) => px === b.x && py === b.y)) return true;
+    if (bp?.some(([px, py]) => px === a.x && py === a.y)) return true;
+    return false;
+  };
+  if (ownedCityKeys.has(targetKey)) {
     return { pathTiles: [], neededTiles: [], cost: {} };
   }
-
-  const isChainLink = (t: HexTile): boolean =>
-    t.owner === faction &&
-    (ownedCityKeys.has(hexKey(t.x, t.y)) ||
-      t.road >= 1 ||
-      Boolean(t.roadProject && (t.roadProject.targetRoad ?? 0) >= 1));
 
   const chainSet = new Set<string>();
   const bfsQueue: [number, number][] = [];
@@ -1446,20 +1460,31 @@ export function findAutoRoadPlan(
 
   while (bfsQueue.length > 0) {
     const [cx, cy] = bfsQueue.shift()!;
+    const ct = tiles[cy * width + cx];
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nk = hexKey(nx, ny);
       if (chainSet.has(nk)) continue;
       const nt = tiles[ny * width + nx];
-      if (isChainLink(nt)) {
+      if (!nt || nt.owner !== faction) continue;
+      if (
+        getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
+        hasPlannedConnection(ct, nt)
+      ) {
         chainSet.add(nk);
         bfsQueue.push([nx, ny]);
       }
     }
   }
 
+  if (chainSet.has(targetKey)) {
+    return { pathTiles: [], neededTiles: [], cost: {} };
+  }
+
   if (chainSet.size === 0) {
     for (const t of tiles) {
-      if (isChainLink(t)) chainSet.add(hexKey(t.x, t.y));
+      if (t.owner === faction && (ownedCityKeys.has(hexKey(t.x, t.y)) || hasExplicitConnection(t))) {
+        chainSet.add(hexKey(t.x, t.y));
+      }
     }
   }
   if (chainSet.size === 0) {
@@ -1482,14 +1507,16 @@ export function findAutoRoadPlan(
       break;
     }
 
+    const ct = tiles[cy * width + cx];
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
       if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
       if (nt.owner !== faction) continue;
 
-      const hasRoadOrProj =
-        nt.road >= 1 || Boolean(nt.roadProject && (nt.roadProject.targetRoad ?? 0) >= 1);
-      const stepCost = hasRoadOrProj
+      const hasEdgeOrProj =
+        getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
+        hasPlannedConnection(ct, nt);
+      const stepCost = hasEdgeOrProj
         ? 0.05
         : nt.terrain === 4
           ? 1.4
@@ -1516,10 +1543,17 @@ export function findAutoRoadPlan(
     cur = prev.get(hexKey(cur[0], cur[1])) ?? null;
   }
 
-  const neededTiles = pathTiles.filter(
-    (t) =>
-      t.road === 0 && !(t.roadProject && (t.roadProject.targetRoad ?? 0) >= 1)
-  );
+  const neededTiles: HexTile[] = [];
+  for (let i = 1; i < pathTiles.length; i++) {
+    const prevTile = pathTiles[i - 1];
+    const t = pathTiles[i];
+    if (
+      getRoadEdgeTier(state.roadEdges, prevTile.x, prevTile.y, t.x, t.y) < 1 &&
+      !hasPlannedConnection(prevTile, t)
+    ) {
+      neededTiles.push(t);
+    }
+  }
   const roadSpec = getRoadBuildSpec(1, material);
   const cost =
     neededTiles.length > 0

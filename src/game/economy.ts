@@ -48,8 +48,11 @@ import {
 import {
   findRoadPath,
   getNeighbors,
+  getRoadEdgeTier,
+  hasAnyRoadEdge,
   hexDistance,
   hexKey,
+  setRoadEdgeTier,
   tileHasRiver,
   tileHasSeaNeighbor,
 } from './hexMath';
@@ -81,6 +84,7 @@ import type {
   HexBuilding,
   HexBuildingLevel,
   HexBuildingType,
+  HexConstructionProject,
   HexTile,
   HexUpgradeLevel,
   LogisticsSnapshot,
@@ -130,9 +134,9 @@ export function getVillageTradePartnerMap(state: GameState, includeNeutral = fal
   for (const v of state.villages) {
     const tile = state.tiles[v.y * state.width + v.x];
     const hasRoadNear =
-      (tile?.road ?? 0) > 0 ||
-      getNeighbors(v.x, v.y, state.width, state.height).some(
-        ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
+      hasAnyRoadEdge(state.roadEdges, v.x, v.y, state.width, state.height) ||
+      getNeighbors(v.x, v.y, state.width, state.height).some(([nx, ny]) =>
+        hasAnyRoadEdge(state.roadEdges, nx, ny, state.width, state.height)
       );
     const maxDist = hasRoadNear ? 14 : 9;
 
@@ -813,13 +817,26 @@ export function isBuildingUnlocked(
 export function getWaterPumpSource(
   state: GameState,
   tile: HexTile,
-  riverSet?: Set<string>
+  riverSet?: Set<string>,
+  level = 1
 ): 'aquifer' | 'river' | 'sea' | null {
-  if (tile.deposit?.type === 'water' && tile.deposit.reserves > 0) return 'aquifer';
   const rSet = riverSet ?? new Set(state.riverEdges);
-  if (tileHasRiver(rSet, tile.x, tile.y, state.width, state.height)) return 'river';
-  if (tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height)) return 'sea';
-  return null;
+  const hasRiver = tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
+  const hasSea = tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height);
+  const hasAquifer = tile.deposit?.type === 'water' && tile.deposit.reserves > 0;
+  if (hasAquifer && tile.deposit) {
+    if (!hasRiver && !hasSea) return 'aquifer';
+    const levelMult = getHexLevelOutputMult(Math.max(1, Math.min(MAX_HEX_LEVEL, Math.round(level))) as HexBuildingLevel);
+    const surfaceOut = HEX_BUILDING_DEFS.water_pump.baseOutput * levelMult;
+    const aquiferOut = Math.min(
+      tile.deposit.reserves,
+      surfaceOut * RICHNESS_MULT[tile.deposit.richness] * DIFFICULTY_MULT[tile.deposit.difficulty]
+    );
+    if (aquiferOut > surfaceOut) return 'aquifer';
+  }
+  if (hasRiver) return 'river';
+  if (hasSea) return 'sea';
+  return hasAquifer ? 'aquifer' : null;
 }
 
 interface RegionLaborAllocation {
@@ -1151,7 +1168,7 @@ export function computeHexExtractionForecast(
     potential =
       def.baseOutput * levelMult * forestBonus * rate * energyRatio * workforceRatio;
   } else if (building.type === 'water_pump') {
-    const src = getWaterPumpSource(state, tile, rSet);
+    const src = getWaterPumpSource(state, tile, rSet, building.level);
     if (!src) return { potential: 0, delivered: 0, buffered: 0, lostToLogistics: 0, lisEff };
     if (src === 'aquifer' && tile.deposit) {
       const richMult = RICHNESS_MULT[tile.deposit.richness];
@@ -2382,7 +2399,7 @@ export function computeFactionEconomy(
       const res = computeHexExtractionForecast(t, b, state, logistics, 1, wf, 1, riverSet);
       if (
         b.type === 'water_pump' &&
-        getWaterPumpSource(state, t, riverSet) === 'aquifer' &&
+        getWaterPumpSource(state, t, riverSet, b.level) === 'aquifer' &&
         t.deposit
       ) {
         const k = hexKey(t.x, t.y);
@@ -2736,7 +2753,7 @@ export function computeFactionEconomy(
       b.type === 'wind_catcher'
     ) {
       const src =
-        b.type === 'water_pump' ? getWaterPumpSource(state, t, riverSet) : null;
+        b.type === 'water_pump' ? getWaterPumpSource(state, t, riverSet, b.level) : null;
       const res = computeHexExtractionForecast(t, b, state, logistics, energyRatio, wf, 1, riverSet);
       let delivered = res.delivered;
       let buffered = res.buffered;
@@ -4352,6 +4369,17 @@ function commitPrivateCost(
   );
 }
 
+function mergeRoadConnectTo(
+  proj: HexConstructionProject,
+  x: number,
+  y: number
+): void {
+  if (!proj.roadConnectTo) proj.roadConnectTo = [];
+  if (!proj.roadConnectTo.some(([px, py]) => px === x && py === y)) {
+    proj.roadConnectTo.push([x, y]);
+  }
+}
+
 function queuePrivateRoad(state: GameState, faction: number, city: City): boolean {
   const { width, height, tiles } = state;
   ensureCityStocks(city);
@@ -4361,7 +4389,9 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
 
   const cityHexes = new Set(state.cities.filter((c) => c.owner === faction).map((c) => hexKey(c.x, c.y)));
   const sources = tiles.filter(
-    (t) => t.owner === faction && (t.road > 0 || cityHexes.has(hexKey(t.x, t.y)))
+    (t) =>
+      t.owner === faction &&
+      (cityHexes.has(hexKey(t.x, t.y)) || hasAnyRoadEdge(state.roadEdges, t.x, t.y, width, height))
   );
   if (sources.length === 0) return false;
 
@@ -4369,9 +4399,9 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
     (t) =>
       t.owner === faction &&
       t.regionCityId === city.id &&
-      t.road === 0 &&
-      !t.roadProject &&
       !cityHexes.has(hexKey(t.x, t.y)) &&
+      !hasAnyRoadEdge(state.roadEdges, t.x, t.y, width, height) &&
+      !t.roadProject?.roadConnectTo?.length &&
       (t.buildings.some((b) => b.ownership === 'private') ||
         t.buildingProjects.some((p) => p.ownership === 'private'))
   );
@@ -4383,16 +4413,31 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
       hexDistance(a.x, a.y, nearest(a).x, nearest(a).y, width) - hexDistance(b.x, b.y, nearest(b).x, nearest(b).y, width)
   );
 
+  const hasPlannedEdge = (a: HexTile, b: HexTile) =>
+    Boolean(
+      a.roadProject?.roadConnectTo?.some(([px, py]) => px === b.x && py === b.y) ||
+        b.roadProject?.roadConnectTo?.some(([px, py]) => px === a.x && py === a.y)
+    );
+
   for (const target of targets) {
     const src = nearest(target);
-    const path = findRoadPath(tiles, width, height, [src.x, src.y], [target.x, target.y], 1, faction);
-    if (!path) continue;
+    const path = findRoadPath(tiles, width, height, [src.x, src.y], [target.x, target.y], 1, faction, state.roadEdges);
+    if (!path || path.length < 2) continue;
     const pathTiles = path.map(([x, y]) => tiles[y * width + x]);
     if (pathTiles.some((t) => t.owner !== faction)) continue;
 
-    const todo = pathTiles.filter((t) => t.road < 1 && !t.roadProject);
     let queued = 0;
-    for (const t of todo) {
+    for (let i = 1; i < pathTiles.length; i++) {
+      const prevT = pathTiles[i - 1];
+      const t = pathTiles[i];
+      if (getRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, t.x, t.y) >= 1) continue;
+      if (hasPlannedEdge(prevT, t)) continue;
+      if (t.roadProject && (t.roadProject.targetRoad ?? 0) >= 1 && t.roadProject.fundedByPool) {
+        mergeRoadConnectTo(t.roadProject, prevT.x, prevT.y);
+        continue;
+      }
+      if (t.roadProject) break;
+
       const steelSpec = getRoadBuildSpec(1, 'steel');
       let res = checkPrivateCost(
         city.privateEco.regionalPool,
@@ -4436,6 +4481,7 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
         requiredMaterials: reqMap,
         reservedMaterials: { ...reqMap },
         deliveredMaterials: {},
+        roadConnectTo: [[prevT.x, prevT.y]],
       };
       queued++;
     }
@@ -4466,15 +4512,13 @@ function runPrivateInvestmentAI(
     if (!regSnap) continue;
     if (queuePrivateRoad(state, faction, c)) continue;
     const pool = c.privateEco.regionalPool;
-    if (pool < 80) continue;
+    if (pool < 60) continue;
 
-    // 1. Check City Public Infrastructure Investment (using local city warehouses)
+    // 1. Check City Public Infrastructure Investment (ancient generator power_grid is forbidden)
     if (!c.construction) {
       let desiredCityBuild: keyof typeof CITY_BUILDING_DEFS | null = null;
       if (c.pop > getCityPopCap(c) * 0.88 || regSnap.qolBreakdown.housingScore < 6) {
         desiredCityBuild = 'housing';
-      } else if (eco.energyRatio < 0.92) {
-        desiredCityBuild = 'power_grid';
       } else if (regSnap.health < 45) {
         desiredCityBuild = 'hospital';
       } else if (regSnap.safety < 45) {
@@ -4510,6 +4554,90 @@ function runPrivateInvestmentAI(
         }
       }
     }
+
+    // Helper: find & upgrade existing private hex buildings before spamming new ones
+    const getUpgradeCandidates = (allowedTypes?: HexBuildingType[]) => {
+      const allowedSet = allowedTypes ? new Set(allowedTypes) : null;
+      const list: { tile: HexTile; building: HexBuilding }[] = [];
+      for (const t of state.tiles) {
+        if (t.owner !== faction || t.regionCityId !== c.id) continue;
+        for (const b of t.buildings) {
+          if (b.ownership !== 'private' || b.level >= MAX_HEX_LEVEL || b.demolishPending) continue;
+          if (allowedSet && !allowedSet.has(b.type)) continue;
+          if (t.buildingProjects.some((p) => p.kind === 'upgrade' && p.targetBuildingId === b.id)) {
+            continue;
+          }
+          const def = HEX_BUILDING_DEFS[b.type];
+          if (b.type === 'recycler' && ruinsTotal(t.ruins) <= 0) continue;
+          if (
+            def.depositRequired &&
+            b.type !== 'deep_extractor' &&
+            b.type !== 'water_pump' &&
+            (!t.deposit || t.deposit.reserves <= 0)
+          ) {
+            continue;
+          }
+          if (b.type === 'water_pump' && !getWaterPumpSource(state, t, riverSet, b.level + 1)) {
+            continue;
+          }
+          list.push({ tile: t, building: b });
+        }
+      }
+      // Prefer lower-level buildings first, and those already connected to a road
+      list.sort((a, b) => {
+        if (a.building.level !== b.building.level) return a.building.level - b.building.level;
+        const aConn = hasAnyRoadEdge(state.roadEdges, a.tile.x, a.tile.y, state.width, state.height) ? 0 : 1;
+        const bConn = hasAnyRoadEdge(state.roadEdges, b.tile.x, b.tile.y, state.width, state.height) ? 0 : 1;
+        return aConn - bConn;
+      });
+      return list;
+    };
+
+    const tryPrivateUpgrade = (allowedTypes?: HexBuildingType[]): boolean => {
+      const candidates = getUpgradeCandidates(allowedTypes);
+      for (const { tile: ut, building: ub } of candidates) {
+        const nextLevel = (ub.level + 1) as HexUpgradeLevel;
+        const baseDef = HEX_BUILDING_DEFS[ub.type];
+        const mult = HEX_UPGRADE_COST_MULT[nextLevel];
+        const scaledDef = {
+          buildTurns: HEX_UPGRADE_TURNS[nextLevel],
+          cost: multiplyResourceCost(baseDef.cost, mult),
+          woodCost: multiplyResourceCost(baseDef.woodCost, mult),
+        };
+        const res = resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef);
+        if (!res.affordable) continue;
+
+        commitPrivateCost(state, faction, c, res);
+        const matWeight = computeCostMaterialWeight(res.cost);
+        const reqMap = extractPhysicalCostMap(res.cost);
+        const onSite = ut.x === c.x && ut.y === c.y;
+        ut.buildingProjects.push({
+          id: `priv-u-${ub.id}-${state.turn}`,
+          faction,
+          kind: 'upgrade',
+          buildingType: ub.type,
+          targetBuildingId: ub.id,
+          targetLevel: nextLevel,
+          ownership: 'private',
+          fundedByPool: true,
+          regionCityId: c.id,
+          supplyCityId: c.id,
+          turnsDone: 0,
+          turnsTotal: res.buildTurns,
+          materialsTotal: matWeight,
+          materialsDelivered: onSite ? matWeight : 0,
+          cost: res.cost,
+          material: res.material,
+          requiredMaterials: reqMap,
+          reservedMaterials: { ...reqMap },
+          deliveredMaterials: onSite ? { ...reqMap } : {},
+        });
+        c.privateEco.lastPrivateProjectNote = `Частная модернизация: ${baseDef.name} → ур. ${nextLevel} (${ut.x}, ${ut.y})`;
+        state.log.push(`Частный сектор (${c.name}) улучшает «${baseDef.name}» до ур. ${nextLevel}`);
+        return true;
+      }
+      return false;
+    };
 
     // 2. Private Recycler on city hex itself if it has unexploited ruins
     const cityTile = state.tiles[c.y * state.width + c.x];
@@ -4552,12 +4680,20 @@ function runPrivateInvestmentAI(
       }
     }
 
+    // 2b. Prioritize upgrading existing private buildings for urgent deficits before placing new buildings
+    const combinedFoodNet = eco.derivedNet.food + eco.privateDerivedNet.food;
+    const foodDeficitNow = combinedFoodNet < 6 || regSnap.qolBreakdown.foodScore < 6;
+    if (foodDeficitNow && tryPrivateUpgrade(['farm'])) continue;
+    if (eco.waterRatio < 0.98 && tryPrivateUpgrade(['water_pump', 'glacier_water_pump', 'wind_catcher'])) continue;
+    if (eco.energyRatio < 0.95 && tryPrivateUpgrade(['coal_power', 'wood_power', 'solar_panel', 'nuclear_plant'])) continue;
+    if ((eco.disconnectedBuildings > 0 || eco.bottleneckHexes > 0) && tryPrivateUpgrade(['truck_station', 'depot'])) continue;
+
     // 3. Private Hex Property in region tiles
     const roadNodes = state.tiles.filter(
       (t) =>
         t.owner === faction &&
-        (t.road > 0 ||
-          Boolean(t.roadProject && (t.roadProject.targetRoad ?? 0) >= 1) ||
+        (hasAnyRoadEdge(state.roadEdges, t.x, t.y, state.width, state.height) ||
+          Boolean(t.roadProject?.roadConnectTo?.length) ||
           state.cities.some((ct) => ct.owner === faction && ct.x === t.x && ct.y === t.y))
     );
     const distToRoad = (t: HexTile) =>
@@ -4593,8 +4729,6 @@ function runPrivateInvestmentAI(
           !villageSet.has(hexKey(t.x, t.y))
       )
       .sort((a, b) => distToRoad(a) - distToRoad(b));
-
-    if (ruinRegionTiles.length === 0 && freeRegionTiles.length === 0) continue;
 
     const canPrivateAffordWithRoad = (t: HexTile, bt: HexBuildingType) => {
       const def = HEX_BUILDING_DEFS[bt];
@@ -4634,19 +4768,49 @@ function runPrivateInvestmentAI(
       return null;
     };
 
+    const hasRegionPrivateType = (types: HexBuildingType[]) =>
+      getUpgradeCandidates(types).length > 0;
+
     let chosenTile: HexTile | null = null;
     let chosenType: HexBuildingType | null = null;
 
+    // Try general upgrade of existing private buildings BEFORE spamming new copies
+    const anyUpgradeFirst = tryPrivateUpgrade([
+      'steel_mill',
+      'refinery',
+      'biofuel_plant',
+      'ammo_plant',
+      'iron_mine',
+      'coal_mine',
+      'oil_derrick',
+      'rare_mine',
+      'uranium_mine',
+      'sawmill',
+      'farm',
+      'water_pump',
+      'glacier_water_pump',
+      'wind_catcher',
+      'coal_power',
+      'wood_power',
+      'solar_panel',
+      'recycler',
+      'truck_station',
+      'depot',
+    ]);
+    if (anyUpgradeFirst) continue;
+
+    if (ruinRegionTiles.length === 0 && freeRegionTiles.length === 0) continue;
+
+    // Only build new structures when no upgradeable private building of that type could be upgraded
     const ruinTile = ruinRegionTiles.find(
       (t) => canPrivateAffordWithRoad(t, 'recycler') !== null
     );
-    if (ruinTile) {
+    if (ruinTile && !hasRegionPrivateType(['recycler'])) {
       chosenTile = ruinTile;
       chosenType = 'recycler';
     }
 
-    const combinedFoodNet = eco.derivedNet.food + eco.privateDerivedNet.food;
-    if (!chosenTile && (combinedFoodNet < 6 || regSnap.qolBreakdown.foodScore < 6)) {
+    if (!chosenTile && foodDeficitNow && !hasRegionPrivateType(['farm'])) {
       const farmTiles = freeRegionTiles
         .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0 && canPrivateAffordWithRoad(t, 'farm') !== null)
         .sort((a, b) => TERRAIN_FERTILITY[b.terrain] - TERRAIN_FERTILITY[a.terrain]);
@@ -4656,7 +4820,11 @@ function runPrivateInvestmentAI(
       }
     }
 
-    if (!chosenTile && eco.waterRatio < 0.98) {
+    if (
+      !chosenTile &&
+      eco.waterRatio < 0.98 &&
+      !hasRegionPrivateType(['water_pump', 'glacier_water_pump', 'wind_catcher'])
+    ) {
       const gTile = freeRegionTiles.find(
         (t) =>
           t.terrain === 7 &&
@@ -4699,6 +4867,7 @@ function runPrivateInvestmentAI(
       const depTile = freeRegionTiles.find((t) => {
         if (!t.deposit || t.deposit.reserves <= 0) return false;
         const bt = map[t.deposit.type];
+        if (hasRegionPrivateType([bt])) return false;
         return canPrivateAffordWithRoad(t, bt) !== null;
       });
       if (depTile && depTile.deposit) {
@@ -4707,7 +4876,7 @@ function runPrivateInvestmentAI(
       }
     }
 
-    if (!chosenTile) {
+    if (!chosenTile && !hasRegionPrivateType(['sawmill'])) {
       const forestTile = freeRegionTiles.find(
         (t) => t.terrain === 2 && canPrivateAffordWithRoad(t, 'sawmill') !== null
       );
@@ -4718,9 +4887,15 @@ function runPrivateInvestmentAI(
     }
 
     if (!chosenTile) {
-      const candidateTile = freeRegionTiles.find((t) => t.road > 0) ?? freeRegionTiles[0];
+      const candidateTile =
+        freeRegionTiles.find((t) =>
+          hasAnyRoadEdge(state.roadEdges, t.x, t.y, state.width, state.height)
+        ) ?? freeRegionTiles[0];
       if (candidateTile) {
-        if (eco.energyRatio < 0.95) {
+        if (
+          eco.energyRatio < 0.95 &&
+          !hasRegionPrivateType(['coal_power', 'wood_power', 'solar_panel', 'nuclear_plant'])
+        ) {
           const pwrType: HexBuildingType =
             combinedRaw('coal') >= 12 ? 'coal_power' : 'wood_power';
           if (canPrivateAffordWithRoad(candidateTile, pwrType) !== null) {
@@ -4731,6 +4906,7 @@ function runPrivateInvestmentAI(
         if (
           !chosenTile &&
           eco.disconnectedBuildings > 0 &&
+          !hasRegionPrivateType(['truck_station', 'depot']) &&
           canPrivateAffordWithRoad(candidateTile, 'truck_station') !== null
         ) {
           chosenTile = candidateTile;
@@ -4740,6 +4916,7 @@ function runPrivateInvestmentAI(
           !chosenTile &&
           combinedRaw('iron') >= 16 &&
           combinedRaw('coal') >= 8 &&
+          !hasRegionPrivateType(['steel_mill']) &&
           canPrivateAffordWithRoad(candidateTile, 'steel_mill') !== null
         ) {
           chosenTile = candidateTile;
@@ -4748,6 +4925,7 @@ function runPrivateInvestmentAI(
         if (
           !chosenTile &&
           combinedRaw('oil') >= 16 &&
+          !hasRegionPrivateType(['refinery']) &&
           canPrivateAffordWithRoad(candidateTile, 'refinery') !== null
         ) {
           chosenTile = candidateTile;
@@ -4756,6 +4934,7 @@ function runPrivateInvestmentAI(
         if (
           !chosenTile &&
           TERRAIN_FERTILITY[candidateTile.terrain] >= 0.6 &&
+          !hasRegionPrivateType(['farm']) &&
           canPrivateAffordWithRoad(candidateTile, 'farm') !== null
         ) {
           chosenTile = candidateTile;
@@ -4796,6 +4975,13 @@ function runPrivateInvestmentAI(
         const roadMatWeight = computeCostMaterialWeight(roadSpec.cost);
         const rReq = extractPhysicalCostMap(roadSpec.cost);
         for (const rt of bundle.plan.neededTiles) {
+          const pIdx = bundle.plan.pathTiles.indexOf(rt);
+          const prevT = pIdx > 0 ? bundle.plan.pathTiles[pIdx - 1] : undefined;
+          const connectTo: [number, number][] = prevT ? [[prevT.x, prevT.y]] : [];
+          if (rt.roadProject && rt.roadProject.fundedByPool) {
+            for (const [cx, cy] of connectTo) mergeRoadConnectTo(rt.roadProject, cx, cy);
+            continue;
+          }
           rt.roadProject = {
             id: `pr-${rt.x}-${rt.y}-${state.turn}`,
             faction,
@@ -4814,6 +5000,7 @@ function runPrivateInvestmentAI(
             requiredMaterials: rReq,
             reservedMaterials: { ...rReq },
             deliveredMaterials: {},
+            roadConnectTo: connectTo.length > 0 ? connectTo : undefined,
           };
         }
 
@@ -4874,7 +5061,7 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
           t.ruins.hitech = Math.max(0, Number(((t.ruins.hitech ?? 0) - rec.hitech).toFixed(1)));
         }
       } else if (def.depositRequired && b.type !== 'deep_extractor' && t.deposit) {
-        if (b.type === 'water_pump' && getWaterPumpSource(state, t, riverSet) !== 'aquifer') {
+        if (b.type === 'water_pump' && getWaterPumpSource(state, t, riverSet, b.level) !== 'aquifer') {
           continue;
         }
         const forecast = computeHexExtractionForecast(
@@ -5157,7 +5344,8 @@ function getMigrationRouteCosts(
       const tile = state.tiles[ny * state.width + nx];
       if (!tile || TERRAIN_MOVE_COST[tile.terrain] >= 9) continue;
       const terrainCost = Math.max(1, TERRAIN_MOVE_COST[tile.terrain]);
-      const roadFactor = tile.road > 0 ? 0.58 : 1;
+      const roadFactor =
+        getRoadEdgeTier(state.roadEdges, current.x, current.y, nx, ny) > 0 ? 0.58 : 1;
       const nextCost = current.cost + terrainCost * roadFactor;
       const key = hexKey(nx, ny);
       if (nextCost <= maxCost && nextCost < (costs.get(key) ?? Infinity)) {
@@ -5178,6 +5366,7 @@ function runNeutralCityEconomy(state: GameState): void {
   // neutral ownership (-1), so this simulation cannot touch a player's economy.
   const sim = {
     ...state,
+    roadEdges: state.roadEdges ? { ...state.roadEdges } : {},
     players: [{ id: 'neutral-market', name: 'Нейтральный рынок', isAI: true, color: '#888888' }],
     cities: [], tiles: [], villages: [], units: [], models: [], reserves: [], trainingQueue: [], returnQueue: [],
     stockpiles: [createEmptyPrivateStockpile()], privateStockpiles: [createEmptyPrivateStockpile()],
@@ -5256,6 +5445,21 @@ function runNeutralCityEconomy(state: GameState): void {
     original.localStock = simulated.localStock;
     original.deposit = simulated.deposit;
     original.ruins = simulated.ruins;
+  }
+  if (sim.roadEdges) {
+    if (!state.roadEdges) state.roadEdges = {};
+    for (const [ek, tier] of Object.entries(sim.roadEdges)) {
+      if ((state.roadEdges[ek] ?? 0) < tier) {
+        const [aStr, bStr] = ek.split('|');
+        const [ax, ay] = aStr.split(',').map(Number);
+        const [bx, by] = bStr.split(',').map(Number);
+        const tA = state.tiles[ay * state.width + ax];
+        const tB = state.tiles[by * state.width + bx];
+        if (tA?.owner === -1 && tB?.owner === -1) {
+          state.roadEdges[ek] = tier;
+        }
+      }
+    }
   }
 
   const otherShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.faction !== -1);
@@ -5655,7 +5859,11 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
     if (storLis <= 0) {
       const maxAdj = getNeighbors(t.x, t.y, state.width, state.height).reduce((mx, [nx, ny]) => {
         const nt = state.tiles[ny * state.width + nx];
-        if (nt.owner === faction || nt.road > 0) {
+        const connected =
+          getRoadEdgeTier(state.roadEdges, t.x, t.y, nx, ny) > 0 ||
+          Boolean(proj.roadConnectTo?.some(([px, py]) => px === nx && py === ny)) ||
+          Boolean(nt.roadProject?.roadConnectTo?.some(([px, py]) => px === t.x && py === t.y));
+        if (nt.owner === faction && connected) {
           return Math.max(mx, logistics.hexes[hexKey(nx, ny)]?.storageDeliveryLis ?? 0);
         }
         return mx;
@@ -5678,7 +5886,15 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
     if (stalled) stalledCount++;
 
     if (completed && proj.targetRoad) {
-      t.road = proj.targetRoad;
+      t.road = Math.max(t.road, proj.targetRoad) as RoadTier;
+      if (proj.roadConnectTo && proj.roadConnectTo.length > 0) {
+        if (!state.roadEdges) state.roadEdges = {};
+        for (const [nx, ny] of proj.roadConnectTo) {
+          setRoadEdgeTier(state.roadEdges, t.x, t.y, nx, ny, proj.targetRoad);
+          const nt = state.tiles[ny * state.width + nx];
+          if (nt) nt.road = Math.max(nt.road, proj.targetRoad) as RoadTier;
+        }
+      }
       t.roadProject = null;
       roadCompletedAny = true;
       state.log.push(`Достроена дорога (${t.x}, ${t.y})`);

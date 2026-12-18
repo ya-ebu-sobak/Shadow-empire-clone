@@ -19,6 +19,8 @@ import {
   DIRS_ODD_R,
   EDGE_TO_DIR,
   getNeighbors,
+  getRoadEdgeTier,
+  hasAnyRoadEdge,
   HEX_SIZE,
   hexCenter,
   hexKey,
@@ -586,45 +588,48 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
-    // 2. Road Network Links
-    for (const tile of state.tiles) {
-      if (tile.road === 0) continue;
-      const k = hexKey(tile.x, tile.y);
-      if (!visible.has(k)) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const logi = logistics.hexes[k];
-      const bottleneck = Boolean(logi?.isBottleneck);
+    // 2. Road Network Links (strictly explicit edges only — no automatic neighbor connections)
+    const drawnRoadEdges = new Set<string>();
+    if (state.roadEdges) {
+      for (const [ek, tier] of Object.entries(state.roadEdges)) {
+        if (tier <= 0 || drawnRoadEdges.has(ek)) continue;
+        drawnRoadEdges.add(ek);
+        const [aPart, bPart] = ek.split('|');
+        const [ax, ay] = aPart.split(',').map(Number);
+        const [bx, by] = bPart.split(',').map(Number);
+        const kA = hexKey(ax, ay);
+        const kB = hexKey(bx, by);
+        if (!visible.has(kA) && !visible.has(kB)) continue;
+        const [baseAx, ayPx] = hexCenter(ax, ay);
+        const [rawBx, byPx] = hexCenter(bx, by);
+        const dx = wrapDeltaX(rawBx - baseAx, wrapW);
+        const bottleneck = Boolean(logistics.hexes[kA]?.isBottleneck || logistics.hexes[kB]?.isBottleneck);
 
-      const links: { dx: number; ncy: number; tier: RoadTier }[] = [];
-      for (const [nx, ny] of getNeighbors(tile.x, tile.y, state.width, state.height)) {
-        const nt = state.tiles[ny * state.width + nx];
-        if (nt.road > 0 && visible.has(hexKey(nx, ny))) {
-          const [rawNcx, ncy] = hexCenter(nx, ny);
-          links.push({
-            dx: wrapDeltaX(rawNcx - baseCx, wrapW),
-            ncy,
-            tier: Math.min(tile.road, nt.road) as RoadTier,
-          });
-        }
-      }
-
-      for (const shiftX of shifts) {
-        const cx = baseCx + shiftX;
-        if (cx < visMinWx || cx > visMaxWx) continue;
-        if (links.length > 0) {
-          for (const link of links) {
-            drawRoadLink(ctx, cx, cy, cx + link.dx, link.ncy, link.tier, bottleneck, layer === 'logistics');
-          }
-        } else {
-          ctx.fillStyle = tile.road === 3 ? '#E2E8F0' : tile.road === 2 ? '#E08A3C' : '#9A7B4F';
-          ctx.beginPath();
-          ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
-          ctx.fill();
+        for (const shiftX of shifts) {
+          const cx = baseAx + shiftX;
+          if (Math.max(cx, cx + dx) < visMinWx || Math.min(cx, cx + dx) > visMaxWx) continue;
+          drawRoadLink(ctx, cx, ayPx, cx + dx, byPx, tier, bottleneck, layer === 'logistics');
         }
       }
     }
+    // Isolated road hubs without any explicit edge yet
+    for (const tile of state.tiles) {
+      if (tile.road === 0) continue;
+      if (hasAnyRoadEdge(state.roadEdges, tile.x, tile.y, state.width, state.height)) continue;
+      const k = hexKey(tile.x, tile.y);
+      if (!visible.has(k)) continue;
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+        ctx.fillStyle = tile.road === 3 ? '#E2E8F0' : tile.road === 2 ? '#E08A3C' : '#9A7B4F';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
-    // 2.2 Road Construction Blueprints
+    // 2.2 Road Construction Blueprints (strictly explicit roadConnectTo links)
     for (const tile of state.tiles) {
       const rp = tile.roadProject;
       if (!rp) continue;
@@ -635,12 +640,10 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const hasDelivery = rp.engineerCarried || (logi?.storageDeliveryLis ?? 0) > 0 || rp.materialsDelivered >= rp.materialsTotal;
 
       const projLinks: { dx: number; ncy: number }[] = [];
-      for (const [nx, ny] of getNeighbors(tile.x, tile.y, state.width, state.height)) {
-        const nt = state.tiles[ny * state.width + nx];
-        if (nt.road > 0 || nt.roadProject) {
-          const [rawNcx, ncy] = hexCenter(nx, ny);
-          projLinks.push({ dx: wrapDeltaX(rawNcx - baseCx, wrapW), ncy });
-        }
+      for (const [nx, ny] of rp.roadConnectTo ?? []) {
+        if (getRoadEdgeTier(state.roadEdges, tile.x, tile.y, nx, ny) >= (rp.targetRoad ?? 1)) continue;
+        const [rawNcx, ncy] = hexCenter(nx, ny);
+        projLinks.push({ dx: wrapDeltaX(rawNcx - baseCx, wrapW), ncy });
       }
 
       for (const shiftX of shifts) {

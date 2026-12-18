@@ -154,8 +154,8 @@ export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
 export const WORKERS_PER_CITY_BUILDING = 450;
 export const WORKFORCE_PARTICIPATION = 0.72;
 export const BASE_PRIVATE_WAGE = 22; // Credits per 1,000 private workers per turn
-export const PUBLIC_WAGE_STEPS = [10, 15, 20, 25, 30, 40, 50] as const;
-export const INCOME_TAX_STEPS = [5, 10, 15, 20, 25, 30, 40] as const;
+export const PUBLIC_WAGE_STEPS = [0, 5, 10, 15, 20, 25, 30, 40, 50] as const;
+export const INCOME_TAX_STEPS = [0, 5, 10, 15, 20, 25, 30, 40] as const;
 export const SALES_TAX_STEPS = [0, 5, 10, 15, 20, 25] as const;
 export const SUBSIDY_PER_TURN_STEPS = [0, 50, 100, 200, 350] as const;
 export const MIN_CITY_POP_RECRUIT = 2500;
@@ -960,7 +960,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   },
   power_grid: {
     name: 'Древний генератор',
-    description: 'Статично вырабатывает от 8 до 20 Энергии в ход (выпуск случайно меняется каждый ход). Без топлива.',
+    description: 'Статично вырабатывает от 8 до 20 Энергии в ход (выпуск случайно меняется каждый ход). Без топлива. Древняя технология: нельзя строить или улучшать.',
     buildTurns: 1,
     cost: { derived: { steel: 35, credits: 120 } },
     woodCost: { raw: { timber: 140 }, derived: { credits: 120 } },

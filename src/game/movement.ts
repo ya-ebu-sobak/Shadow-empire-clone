@@ -1,12 +1,16 @@
 import { TERRAIN_MOVE_COST, isRaiderOwner } from './constants';
 import { computeDetection, type DetectionInfo } from './combat';
 import { getUnitModel } from './design';
-import { getNeighbors, hexKey } from './hexMath';
+import { getNeighbors, getRoadEdgeTier, hexKey } from './hexMath';
 import type { GameState, HexTile, RoadTier, Unit, UnitModel } from './types';
 
-function getStepCost(fromTile: HexTile, toTile: HexTile): number {
+function getStepCost(
+  fromTile: HexTile,
+  toTile: HexTile,
+  roadEdges?: Record<string, RoadTier>
+): number {
   let stepCost = TERRAIN_MOVE_COST[toTile.terrain];
-  const linkRoad = Math.min(fromTile.road, toTile.road) as RoadTier;
+  const linkRoad = getRoadEdgeTier(roadEdges, fromTile.x, fromTile.y, toTile.x, toTile.y);
   if (linkRoad >= 2) stepCost = 0.5;
   else if (linkRoad === 1) stepCost = Math.min(stepCost, 1);
   return stepCost;
@@ -93,7 +97,7 @@ export function computeUnitReach(
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const stepCost = getStepCost(fromTile, toTile);
+      const stepCost = getStepCost(fromTile, toTile, state.roadEdges);
       const rem = mv - stepCost;
       if (rem < -0.001 && !fromIsStart) continue;
       const clampedRem = Math.max(0, Number(rem.toFixed(2)));
@@ -174,7 +178,7 @@ export function findUnitPath(
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const nextCost = cost + getStepCost(fromTile, toTile);
+      const nextCost = cost + getStepCost(fromTile, toTile, state.roadEdges);
       if (nextCost < (dist.get(nKey) ?? Infinity) - 1e-9) {
         dist.set(nKey, nextCost);
         prev.set(nKey, [cx, cy]);

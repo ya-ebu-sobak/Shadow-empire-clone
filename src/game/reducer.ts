@@ -51,6 +51,7 @@ import {
   getTrainingTurns,
   getUnitMaxAp,
   getUnitModel,
+  getUnitPocketSupplyCost,
   redesignExistingModel,
 } from './design';
 import {
@@ -75,7 +76,7 @@ import {
   resolveUpgradeMaterial,
   ruinsTotal,
 } from './economy';
-import { getNeighbors, hexDistance, hexKey, planetName } from './hexMath';
+import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, planetName, setRoadEdgeTier } from './hexMath';
 import {
   addResourceToCityWarehouse,
   advanceCargoShipments,
@@ -165,7 +166,7 @@ export function createUnitFromModel(
     readiness: opts?.readiness ?? READINESS_CFG.start,
     experience: opts?.experience ?? 0,
     entrenchment: 0,
-    fuel: cap,
+    fuel: model.fuelPerMove > 0 ? cap : 0,
     ammo: cap,
     food: cap,
     breakthrough: 0,
@@ -260,6 +261,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     players,
     tiles: world.tiles,
     riverEdges: world.riverEdges,
+    roadEdges: world.roadEdges,
     cities: world.cities,
     villages: world.villages,
     units: [],
@@ -356,6 +358,7 @@ export function startGameState(state: GameState): GameState {
     currentFaction: 0,
     tiles: world.tiles,
     riverEdges: world.riverEdges,
+    roadEdges: world.roadEdges,
     cities: world.cities,
     villages: world.villages,
     units,
@@ -1207,6 +1210,11 @@ function moveUnitStepToTile(
       city.construction.supplyCityId = city.id;
     }
     city.pop = Math.max(500, Math.round(city.pop * 0.85));
+    city.policy = {
+      ...city.policy,
+      incomeTaxRate: 0,
+      salesTaxRate: 0,
+    };
     tile!.road = Math.max(1, tile!.road) as RoadTier;
     ensureCityStocks(city);
     if (next.cargoShipments?.length) {
@@ -1306,7 +1314,10 @@ function tryRecruitUnitInternal(
     const freshPop = getPopulationForSize(model, freshSize);
     if (freshPop > availPop) continue;
 
-    let totalCost = getModelStepsCost(model, freshSteps);
+    let totalCost = addResourceCosts(
+      getModelStepsCost(model, freshSteps),
+      getUnitPocketSupplyCost(model, targetSize)
+    );
     if (asHq) totalCost = addResourceCosts(totalCost, HQ_SURCHARGE);
 
     const check = resolveCostWithProcurement(
@@ -1338,7 +1349,7 @@ function tryRecruitUnitInternal(
     }
     return {
       ok: false,
-      reason: 'Недостаточно ресурсов для минимального состава (60%)',
+      reason: 'Недостаточно ресурсов или снабжения (боеприпасы/еда/топливо) для минимального состава (60%)',
     };
   }
 
@@ -1657,9 +1668,16 @@ function runBasicAI(state: GameState, faction: number): void {
         builtTurn: state.turn,
         ownership: 'public',
       });
+      if (!state.roadEdges) state.roadEdges = {};
       for (const rt of plan.neededTiles) {
         if (rt.owner !== faction) continue;
+        const pIdx = plan.pathTiles.indexOf(rt);
+        const prevT = pIdx > 0 ? plan.pathTiles[pIdx - 1] : undefined;
         rt.road = Math.max(1, rt.road) as RoadTier;
+        if (prevT) {
+          setRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, rt.x, rt.y, 1);
+          prevT.road = Math.max(1, prevT.road) as RoadTier;
+        }
         rt.roadProject = null;
       }
       reclaimTerritory(state);
@@ -1689,9 +1707,16 @@ function runBasicAI(state: GameState, faction: number): void {
           builtTurn: state.turn,
           ownership: 'public',
         });
+        if (!state.roadEdges) state.roadEdges = {};
         for (const rt of plan.neededTiles) {
           if (rt.owner !== faction) continue;
+          const pIdx = plan.pathTiles.indexOf(rt);
+          const prevT = pIdx > 0 ? plan.pathTiles[pIdx - 1] : undefined;
           rt.road = Math.max(1, rt.road) as RoadTier;
+          if (prevT) {
+            setRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, rt.x, rt.y, 1);
+            prevT.road = Math.max(1, prevT.road) as RoadTier;
+          }
           rt.roadProject = null;
         }
         reclaimTerritory(state);
@@ -1943,6 +1968,9 @@ export function gameReducer(
         const roadMat = computeCostMaterialWeight(roadSpec.cost);
         const roadCredits = roadSpec.cost.derived?.credits ?? 0;
         for (const rt of roadPlan.neededTiles) {
+          const pIdx = roadPlan.pathTiles.indexOf(rt);
+          const prevT = pIdx > 0 ? roadPlan.pathTiles[pIdx - 1] : undefined;
+          const connectTo: [number, number][] = prevT ? [[prevT.x, prevT.y]] : [];
           const rRes = reserveProjectMaterialsInSectorCity(
             next,
             faction,
@@ -1963,6 +1991,15 @@ export function gameReducer(
             roadCredits,
             rRes.supplyCityId ?? rt.regionCityId ?? undefined
           );
+          if (rt.roadProject && !rt.roadProject.fundedByPool && (rt.roadProject.targetRoad ?? 0) >= 1) {
+            if (!rt.roadProject.roadConnectTo) rt.roadProject.roadConnectTo = [];
+            for (const [cx, cy] of connectTo) {
+              if (!rt.roadProject.roadConnectTo.some(([px, py]) => px === cx && py === cy)) {
+                rt.roadProject.roadConnectTo.push([cx, cy]);
+              }
+            }
+            continue;
+          }
           rt.roadProject = {
             id: `r-${rt.x}-${rt.y}-${next.turn}`,
             faction,
@@ -1979,6 +2016,7 @@ export function gameReducer(
             reservedMaterials: rRes.reservedMaterials,
             deliveredMaterials: rRes.deliveredMaterials,
             cost: roadSpec.cost,
+            roadConnectTo: connectTo.length > 0 ? connectTo : undefined,
           };
         }
       }
@@ -2418,6 +2456,7 @@ export function gameReducer(
         reservedMaterials: rRes.reservedMaterials,
         deliveredMaterials: rRes.deliveredMaterials,
         cost: resolved.cost,
+        roadConnectTo: action.connectTo,
       };
       const wageNote = roadCredits > 0 ? ` · з/п жителям +${roadCredits}` : '';
       next.log.push(`Заложена ${meta.name} (${tile.x}, ${tile.y}) · ${resolved.buildTurns} ход.${wageNote}`);
@@ -2431,14 +2470,24 @@ export function gameReducer(
       const prefMat: BuildMaterial = action.material ?? 'steel';
       let queuedCount = 0;
       let totalRoadCredits = 0;
-      for (const [rx, ry] of action.path) {
+      const hasPlannedEdge = (a: HexTile, b: HexTile) =>
+        Boolean(
+          a.roadProject?.roadConnectTo?.some(([px, py]) => px === b.x && py === b.y) ||
+            b.roadProject?.roadConnectTo?.some(([px, py]) => px === a.x && py === a.y)
+        );
+      for (let i = 1; i < action.path.length; i++) {
+        const [px, py] = action.path[i - 1];
+        const [rx, ry] = action.path[i];
+        const prevTile = next.tiles[py * next.width + px];
         const tile = next.tiles[ry * next.width + rx];
-        if (!tile) break;
-        if (tile.road >= action.tier) continue;
-        if (tile.roadProject && (tile.roadProject.targetRoad ?? 0) >= action.tier) continue;
-        if (TERRAIN_MOVE_COST[tile.terrain] > 9) break;
-        if (tile.owner !== faction) break;
+        if (!prevTile || !tile) break;
+        if (getRoadEdgeTier(next.roadEdges, px, py, rx, ry) >= action.tier) continue;
+        if (hasPlannedEdge(prevTile, tile) && (tile.roadProject?.targetRoad ?? 0) >= action.tier) continue;
+        if (tile.roadProject?.fundedByPool && (tile.roadProject.targetRoad ?? 0) >= action.tier) continue;
+        if (TERRAIN_MOVE_COST[tile.terrain] > 9 || TERRAIN_MOVE_COST[prevTile.terrain] > 9) break;
+        if (tile.owner !== faction || prevTile.owner !== faction) break;
         if (!canClaimOrControl(tile, faction, next)) break;
+        if (tile.roadProject?.fundedByPool) break;
         const resolved = resolveRoadMaterial(
           next.stockpiles[faction],
           action.tier,
@@ -2449,7 +2498,7 @@ export function gameReducer(
         if ((next.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < (resolved.cost.derived?.credits ?? 0)) {
           break;
         }
-        if (tile.roadProject && !tile.roadProject.fundedByPool) {
+        if (tile.roadProject && !tile.roadProject.fundedByPool && (tile.roadProject.targetRoad ?? 0) < action.tier) {
           refundProjectWithWages(
             next,
             faction,
@@ -2461,6 +2510,7 @@ export function gameReducer(
             tile.roadProject.supplyCityId ?? tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined,
             { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials }
           );
+          tile.roadProject = null;
         }
         const rRes = reserveProjectMaterialsInSectorCity(
           next,
@@ -2481,33 +2531,53 @@ export function gameReducer(
           roadCredits,
           rRes.supplyCityId ?? tile.regionCityId ?? undefined
         );
-        tile.roadProject = {
-          id: `r-${tile.x}-${tile.y}-${next.turn}`,
-          faction,
-          kind: 'road',
-          targetRoad: action.tier,
-          material: resolved.material,
-          regionCityId: rRegionId,
-          supplyCityId: rRes.supplyCityId ?? rRegionId,
-          turnsDone: 0,
-          turnsTotal: resolved.buildTurns,
-          materialsTotal: computeCostMaterialWeight(resolved.cost),
-          materialsDelivered: 0,
-          requiredMaterials: rRes.requiredMaterials,
-          reservedMaterials: rRes.reservedMaterials,
-          deliveredMaterials: rRes.deliveredMaterials,
-          cost: resolved.cost,
-        };
+        if (tile.roadProject && !tile.roadProject.fundedByPool && (tile.roadProject.targetRoad ?? 0) >= action.tier) {
+          // Merge additional paid connecting edge into existing project on this tile
+          if (!tile.roadProject.roadConnectTo) tile.roadProject.roadConnectTo = [];
+          if (!tile.roadProject.roadConnectTo.some(([cx, cy]) => cx === px && cy === py)) {
+            tile.roadProject.roadConnectTo.push([px, py]);
+          }
+          tile.roadProject.cost = addResourceCosts(tile.roadProject.cost, resolved.cost);
+          tile.roadProject.materialsTotal += computeCostMaterialWeight(resolved.cost);
+          if (!tile.roadProject.requiredMaterials) tile.roadProject.requiredMaterials = {};
+          if (!tile.roadProject.reservedMaterials) tile.roadProject.reservedMaterials = {};
+          for (const [mk, mv] of Object.entries(rRes.requiredMaterials) as [PhysicalResourceKey, number][]) {
+            tile.roadProject.requiredMaterials[mk] = Number(((tile.roadProject.requiredMaterials[mk] ?? 0) + mv).toFixed(2));
+          }
+          for (const [mk, mv] of Object.entries(rRes.reservedMaterials) as [PhysicalResourceKey, number][]) {
+            tile.roadProject.reservedMaterials[mk] = Number(((tile.roadProject.reservedMaterials[mk] ?? 0) + mv).toFixed(2));
+          }
+        } else {
+          tile.roadProject = {
+            id: `r-${tile.x}-${tile.y}-${next.turn}`,
+            faction,
+            kind: 'road',
+            targetRoad: action.tier,
+            material: resolved.material,
+            regionCityId: rRegionId,
+            supplyCityId: rRes.supplyCityId ?? rRegionId,
+            turnsDone: 0,
+            turnsTotal: resolved.buildTurns,
+            materialsTotal: computeCostMaterialWeight(resolved.cost),
+            materialsDelivered: 0,
+            requiredMaterials: rRes.requiredMaterials,
+            reservedMaterials: rRes.reservedMaterials,
+            deliveredMaterials: rRes.deliveredMaterials,
+            cost: resolved.cost,
+            roadConnectTo: [[px, py]],
+          };
+        }
         totalRoadCredits += roadCredits;
         queuedCount++;
       }
       if (queuedCount === 0) return state;
       const wageNote = totalRoadCredits > 0 ? ` · з/п жителям +${totalRoadCredits}` : '';
-      next.log.push(`Заложена ${meta.name}: ${queuedCount} гекс. (${meta.buildTurns} ход.)${wageNote}`);
+      next.log.push(`Заложена ${meta.name}: ${queuedCount} уч. (${meta.buildTurns} ход.)${wageNote}`);
       next.log = next.log.slice(-10);
       return next;
     }
     case 'BUILD_CITY': {
+      if (action.building === 'power_grid') return state;
       const next = structuredClone(state);
       const faction = next.currentFaction;
       const city = next.cities.find((c) => c.id === action.cityId);
@@ -3126,7 +3196,12 @@ export function gameReducer(
       const next = structuredClone(state);
       const city = next.cities.find((c) => c.id === action.cityId);
       if (!city || city.owner !== next.currentFaction) return state;
-      city.policy = { ...city.policy, ...action.patch };
+      const sanitizedPatch = { ...action.patch };
+      if (sanitizedPatch.publicWage !== undefined) {
+        if (!Number.isFinite(sanitizedPatch.publicWage)) return state;
+        sanitizedPatch.publicWage = Math.max(0, Math.min(200, Math.round(sanitizedPatch.publicWage)));
+      }
+      city.policy = { ...city.policy, ...sanitizedPatch };
       return next;
     }
     case 'SUBSIDIZE_REGION': {

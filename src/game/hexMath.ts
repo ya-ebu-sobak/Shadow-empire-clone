@@ -45,6 +45,46 @@ export function riverEdgeKey(x1: number, y1: number, x2: number, y2: number): st
   return `${x2},${y2}|${x1},${y1}`;
 }
 
+export function getRoadEdgeTier(
+  roadEdges: Record<string, 0 | 1 | 2 | 3> | undefined,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): 0 | 1 | 2 | 3 {
+  if (!roadEdges) return 0;
+  return roadEdges[riverEdgeKey(x1, y1, x2, y2)] ?? 0;
+}
+
+export function setRoadEdgeTier(
+  roadEdges: Record<string, 0 | 1 | 2 | 3>,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  tier: 0 | 1 | 2 | 3
+): void {
+  if (tier <= 0) return;
+  const ek = riverEdgeKey(x1, y1, x2, y2);
+  if ((roadEdges[ek] ?? 0) < tier) {
+    roadEdges[ek] = tier;
+  }
+}
+
+export function hasAnyRoadEdge(
+  roadEdges: Record<string, 0 | 1 | 2 | 3> | undefined,
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): boolean {
+  if (!roadEdges) return false;
+  for (const [nx, ny] of getNeighbors(x, y, width, height)) {
+    if (getRoadEdgeTier(roadEdges, x, y, nx, ny) > 0) return true;
+  }
+  return false;
+}
+
 export function getNeighbors(
   x: number,
   y: number,
@@ -180,7 +220,8 @@ export function findRoadPath(
   from: [number, number],
   to: [number, number],
   tier: number,
-  faction: number
+  faction: number,
+  roadEdges?: Record<string, 0 | 1 | 2 | 3>
 ): [number, number][] | null {
   const startTile = tiles[from[1] * width + from[0]];
   const endTile = tiles[to[1] * width + to[0]];
@@ -208,8 +249,8 @@ export function findRoadPath(
       if (nt.terrain === 0 || nt.terrain === 6) continue;
       if (nt.owner !== faction) continue;
 
-      // Prefer already upgraded tiles
-      const stepCost = nt.road >= tier ? 0.25 : 1;
+      // Prefer already built explicit road edges of at least this tier
+      const stepCost = getRoadEdgeTier(roadEdges, cx, cy, nx, ny) >= tier ? 0.25 : 1;
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
       if (nextCost < (distMap.get(nk) ?? Infinity)) {

@@ -32,7 +32,6 @@ import {
   INCOME_TAX_STEPS,
   MAX_HEX_LEVEL,
   PHYSICAL_RESOURCE_KEYS,
-  PUBLIC_WAGE_STEPS,
   RAW_RESOURCE_META,
   ROAD_META,
   SALES_TAX_STEPS,
@@ -69,6 +68,7 @@ import {
   getRefitCost,
   getUnitMaxAp,
   getUnitModel,
+  getUnitPocketSupplyCost,
   roundToStep,
 } from '../game/design';
 import {
@@ -90,6 +90,7 @@ import {
 } from '../game/economy';
 import {
   getNeighbors,
+  hasAnyRoadEdge,
   hexDistance,
   hexKey,
   tileHasRiver,
@@ -191,6 +192,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
   const [recruitAsHq, setRecruitAsHq] = useState(false);
   const [showAllCityRes, setShowAllCityRes] = useState(false);
+  const [wageDraft, setWageDraft] = useState<string | null>(null);
 
   const selectedUnitsList = state.units.filter(
     (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
@@ -339,9 +341,9 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   );
 
   const villageHasRoadNear = village
-    ? tile.road > 0 ||
-      getNeighbors(village.x, village.y, state.width, state.height).some(
-        ([nx, ny]) => state.tiles[ny * state.width + nx].road > 0
+    ? hasAnyRoadEdge(state.roadEdges, village.x, village.y, state.width, state.height) ||
+      getNeighbors(village.x, village.y, state.width, state.height).some(([nx, ny]) =>
+        hasAnyRoadEdge(state.roadEdges, nx, ny, state.width, state.height)
       )
     : false;
   const villagePartnerCity = village
@@ -2524,39 +2526,115 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             −{regSnap.publicWagesCost} Кред/ход
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setWageDraft(null);
                               onDispatch({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  publicWage: stepValue(PUBLIC_WAGE_STEPS, city.policy.publicWage, -1),
+                                  publicWage: Math.max(0, Math.round(city.policy.publicWage) - 5),
                                 },
-                              })
-                            }
+                              });
+                            }}
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
+                            title="−5"
+                          >
+                            −5
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWageDraft(null);
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  publicWage: Math.max(0, Math.round(city.policy.publicWage) - 1),
+                                },
+                              });
+                            }}
                             className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            title="−1"
                           >
                             −
                           </button>
-                          <span className="font-mono-tabular w-10 text-center text-[#E6EDF3]">
-                            {city.policy.publicWage.toFixed(1)}
-                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={200}
+                            step={1}
+                            value={wageDraft ?? String(Math.round(city.policy.publicWage))}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setWageDraft(raw);
+                              if (/^\d+$/.test(raw)) {
+                                const v = Math.max(0, Math.min(200, parseInt(raw, 10)));
+                                onDispatch({
+                                  type: 'UPDATE_REGION_POLICY',
+                                  cityId: city.id,
+                                  patch: { publicWage: v },
+                                });
+                              }
+                            }}
+                            onBlur={() => {
+                              if (wageDraft !== null) {
+                                const parsed = parseInt(wageDraft, 10);
+                                if (Number.isFinite(parsed)) {
+                                  onDispatch({
+                                    type: 'UPDATE_REGION_POLICY',
+                                    cityId: city.id,
+                                    patch: { publicWage: Math.max(0, Math.min(200, parsed)) },
+                                  });
+                                }
+                              }
+                              setWageDraft(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                (e.currentTarget as HTMLInputElement).blur();
+                              } else if (e.key === 'Escape') {
+                                setWageDraft(null);
+                                (e.currentTarget as HTMLInputElement).blur();
+                              }
+                            }}
+                            className="font-mono-tabular w-11 h-6 text-center text-[#E6EDF3] bg-[#0F1419] border border-[#2A3441] focus:border-[#E08A3C] focus:outline-none rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              setWageDraft(null);
                               onDispatch({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  publicWage: stepValue(PUBLIC_WAGE_STEPS, city.policy.publicWage, 1),
+                                  publicWage: Math.min(200, Math.round(city.policy.publicWage) + 1),
                                 },
-                              })
-                            }
+                              });
+                            }}
                             className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            title="+1"
                           >
                             +
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWageDraft(null);
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  publicWage: Math.min(200, Math.round(city.policy.publicWage) + 5),
+                                },
+                              });
+                            }}
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
+                            title="+5"
+                          >
+                            +5
                           </button>
                         </div>
                       </div>
@@ -2838,7 +2916,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           );
                           const creditsOk =
                             stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0);
-                          const locked = Boolean(city.construction) || !creditsOk;
+                          const isAncientGen = cbKey === 'power_grid';
+                          const locked = isAncientGen || Boolean(city.construction) || !creditsOk;
                           const cityPreview = getCityBuildingPreview(cbKey);
                           const fullWorkers = count * cityPreview.workers;
                           const usedWorkers = Math.round(effectiveActive * cityPreview.workers);
@@ -2876,12 +2955,17 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                     {cb.name}{' '}
                                     <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
                                       ({pausedCount > 0 ? `${unpausedCount}/${count}` : count}
-                                      {unpausedCount > 0 && ratePct < 100 ? ` · ${ratePct}%` : ''}) · {resolved.buildTurns} х.
-                                      {resolved.autoSwitched && (
-                                        <span className="text-[#F59E0B]">
-                                          {' '}
-                                          [{resolved.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                                        </span>
+                                      {unpausedCount > 0 && ratePct < 100 ? ` · ${ratePct}%` : ''})
+                                      {!isAncientGen && (
+                                        <>
+                                          {' '}· {resolved.buildTurns} х.
+                                          {resolved.autoSwitched && (
+                                            <span className="text-[#F59E0B]">
+                                              {' '}
+                                              [{resolved.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
+                                            </span>
+                                          )}
+                                        </>
                                       )}
                                     </span>
                                   </span>
@@ -2894,19 +2978,25 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                   <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Ход</span>
                                   <FlowLabel flows={cityPreview.flows} compact />
                                 </div>
-                                <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                                  <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                                  <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                                  {resolved.procurementCredits > 0 ? (
-                                    <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                                      рынок +{resolved.procurementCredits} Кр
-                                    </span>
-                                  ) : !resolved.affordable && creditsOk ? (
-                                    <span className="text-[10px] text-[#F59E0B] shrink-0">
-                                      под заказ
-                                    </span>
-                                  ) : null}
-                                </div>
+                                {isAncientGen ? (
+                                  <div className="text-[10.5px] text-[#8B98A8]">
+                                    Древняя технология — постройка и улучшение недоступны
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
+                                    <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
+                                    <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
+                                    {resolved.procurementCredits > 0 ? (
+                                      <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
+                                        рынок +{resolved.procurementCredits} Кр
+                                      </span>
+                                    ) : !resolved.affordable && creditsOk ? (
+                                      <span className="text-[10px] text-[#F59E0B] shrink-0">
+                                        под заказ
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                )}
                               </button>
 
                               {count > 0 && (
@@ -3313,7 +3403,10 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                   const freshPop = getPopulationForSize(m, freshSize);
                                   if (freshPop > availPop) continue;
 
-                                  let cost = getModelStepsCost(m, freshSteps);
+                                  let cost = addResourceCosts(
+                                    getModelStepsCost(m, freshSteps),
+                                    getUnitPocketSupplyCost(m, targetSize)
+                                  );
                                   if (recruitAsHq) cost = addResourceCosts(cost, HQ_SURCHARGE);
                                   const proc = resolveCostWithProcurement(
                                     stockpile,
@@ -3331,9 +3424,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                   }
                                 }
 
+                                const fallbackBase = addResourceCosts(
+                                  getModelStepsCost(m, fullSteps),
+                                  getUnitPocketSupplyCost(m, fullSteps * m.step)
+                                );
                                 const fallbackCost = recruitAsHq
-                                  ? addResourceCosts(getModelStepsCost(m, fullSteps), HQ_SURCHARGE)
-                                  : getModelStepsCost(m, fullSteps);
+                                  ? addResourceCosts(fallbackBase, HQ_SURCHARGE)
+                                  : fallbackBase;
                                 const displayCost = chosenSize > 0 ? chosenCost : fallbackCost;
                                 const canRecruit =
                                   city.builtUnitTurn !== state.turn && !hqLimitReached && chosenSize > 0;
