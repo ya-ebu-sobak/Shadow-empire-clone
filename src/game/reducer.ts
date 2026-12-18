@@ -56,6 +56,7 @@ import {
 import {
   advanceConstructionTurn,
   applyEconomyTurn,
+  preSimulateNeutralCities,
   canAffordCost,
   computeCostMaterialWeight,
   createEmptyPrivateStockpile,
@@ -395,6 +396,7 @@ export function startGameState(state: GameState): GameState {
     }
   }
   syncFactionStockpilesFromCities(next);
+  preSimulateNeutralCities(next, 6);
   ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
   syncHqInvariants(next);
