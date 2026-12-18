@@ -1230,15 +1230,27 @@ export function reclaimTerritory(state: GameState): void {
     }
   }
   // Projects on captured hexes become assets of the new territorial owner.
-  // Rebind their logistics references so construction can continue from the new
-  // owner's regional network instead of remaining attached to the former faction.
+  // Rebind their logistics references and return old-faction shipments to their
+  // source warehouses, so cargo cannot remain stranded on a project that changed hands.
+  const cityIdsByOwner = new Map<number, Set<string>>();
+  for (const city of cities) {
+    const ids = cityIdsByOwner.get(city.owner) ?? new Set<string>();
+    ids.add(city.id);
+    cityIdsByOwner.set(city.owner, ids);
+  }
+  const transferredProjects = new Map<string, { oldFaction: number; newFaction: number }>();
   for (const t of tiles) {
     if (t.owner < 0) continue;
-    const ownerCities = cities.filter((city) => city.owner === t.owner);
-    const isValidSupplyCity = (cityId?: string) =>
-      Boolean(cityId && ownerCities.some((city) => city.id === cityId));
+    const ownerCityIds = cityIdsByOwner.get(t.owner) ?? new Set<string>();
+    const isValidSupplyCity = (cityId?: string) => Boolean(cityId && ownerCityIds.has(cityId));
     const reassignProject = (project: HexConstructionProject) => {
-      project.faction = t.owner;
+      if (project.faction !== t.owner) {
+        transferredProjects.set(project.id, {
+          oldFaction: project.faction,
+          newFaction: t.owner,
+        });
+        project.faction = t.owner;
+      }
       if (!isValidSupplyCity(project.supplyCityId)) project.supplyCityId = undefined;
       if (project.regionCityId && !isValidSupplyCity(project.regionCityId)) {
         project.regionCityId = undefined;
@@ -1246,6 +1258,19 @@ export function reclaimTerritory(state: GameState): void {
     };
     for (const project of t.buildingProjects) reassignProject(project);
     if (t.roadProject) reassignProject(t.roadProject);
+  }
+  if (transferredProjects.size > 0 && state.cargoShipments?.length) {
+    state.cargoShipments = state.cargoShipments.filter((shipment) => {
+      const transfer = shipment.targetProjectId
+        ? transferredProjects.get(shipment.targetProjectId)
+        : undefined;
+      if (!transfer || shipment.faction !== transfer.oldFaction) return true;
+      const sourceCity = cities.find((city) => city.id === shipment.sourceCityId);
+      if (sourceCity) {
+        addResourceToCityWarehouse(state, sourceCity, shipment.sector, shipment.resource, shipment.amount, true);
+      }
+      return false;
+    });
   }
 
   for (const t of tiles) {
