@@ -905,11 +905,11 @@ export interface CityBuildingDef {
 export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   housing: {
     name: 'Жилой массив',
-    description: '+8 000 к мягкому лимиту населения региона.',
-    buildTurns: 1,
-    cost: { derived: { steel: 35, credits: 100 } },
-    woodCost: { raw: { timber: 140 }, derived: { credits: 100 } },
-    energyNeed: 1,
+    description: '+50 000 к лимиту населения региона.',
+    buildTurns: 2,
+    cost: { derived: { steel: 220, credits: 625 } },
+    woodCost: { raw: { timber: 875 }, derived: { credits: 625 } },
+    energyNeed: 6,
   },
   hospital: {
     name: 'Госпиталь',

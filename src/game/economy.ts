@@ -786,7 +786,7 @@ export function getActiveCityBuildings(city: City, type: City['construction'] ex
 }
 
 export function getCityPopCap(city: City): number {
-  return Math.round(8000 + getActiveCityBuildings(city, 'housing') * 8000);
+  return Math.round(50000 + getActiveCityBuildings(city, 'housing') * 50000);
 }
 
 export function formatPop(n: number): string {
@@ -1757,7 +1757,7 @@ export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS
   switch (building) {
     case 'housing':
       return {
-        flows: [{ label: '+8к Жилья', direction: 'in' }, ...energyOut],
+        flows: [{ label: '+50к Жилья', direction: 'in' }, ...energyOut],
         workers: 0,
       };
     case 'hospital':
@@ -6114,7 +6114,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       (s, t) => s + t.buildings.filter((b) => b.type === 'farm').length,
       0
     );
-    while (estFoodProd < foodNeed * 1.05 && farmCount < 3) {
+    while (estFoodProd < foodNeed * 1.05 && farmCount < Math.max(3, Math.ceil(city.pop / 15000) * 3)) {
       const farmTile = getFreeTiles()
         .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0 && !t.deposit)
         .sort((a, b) => {
@@ -6153,7 +6153,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
           ).length,
         0
       );
-      while (estWaterProd < waterNeed * 1.05 && waterCount < 2) {
+      while (estWaterProd < waterNeed * 1.05 && waterCount < Math.max(2, Math.ceil(city.pop / 25000) * 2)) {
         const free = getFreeTiles().sort((a, b) => distToCity(a) - distToCity(b));
         const glacierTile = free.find((t) => t.terrain === 7);
         const pumpTile = free.find((t) => getWaterPumpSource(state, t, riverSet) !== null);

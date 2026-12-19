@@ -44,6 +44,12 @@ export interface GeneratedWorld {
   capitals: [number, number][];
 }
 
+function rollInitialCityPopulation(owner: number, isCapital: boolean, r: () => number): number {
+  if (isCapital) return Math.round(30000 + r() * 30000);
+  if (owner === -1) return Math.round(30000 + r() * 60000);
+  return Math.round(30000 + r() * 15000);
+}
+
 function makeInitialCity(
   id: string,
   name: string,
@@ -51,24 +57,32 @@ function makeInitialCity(
   y: number,
   owner: number,
   isCapital: boolean,
+  pop: number,
   r: () => number
 ): City {
-  const pop = isCapital ? 14000 : owner === -1 ? Math.round(4500 + r() * 10500) : 6000;
-  // Neutral cities start with infrastructure sized to their population, not random buildings.
-  const neutralBuildings = owner === -1
-    ? {
-        housing: pop >= 8500 ? 1 : 0,
-        hospital: pop >= 11000 ? 1 : 0,
-        security_hq: pop >= 9000 ? 1 : 0,
-        entertainment_hub: pop >= 12500 ? 1 : 0,
-        city_logistics: 1,
-        warehouse: pop >= 10000 ? 1 : 0,
-        hitech_fab: 0,
-        power_grid: 1,
-      }
-    : null;
+  // Keep a 15% housing reserve so cities can grow before needing construction.
+  const housing = Math.max(0, Math.ceil((pop * 1.15 - 50000) / 50000));
+  const hospital = Math.max(1, Math.ceil(pop / 40000));
+  const security_hq = Math.max(1, Math.ceil(pop / 50000));
+  const entertainment_hub = Math.max(1, Math.ceil(pop / 50000));
+  const warehouse = Math.max(1, Math.ceil(pop / 35000));
+  const city_logistics = 1;
+  const cityEnergyNeed =
+    housing * 6 + hospital * 2 + security_hq + entertainment_hub * 2 + city_logistics * 2 + warehouse;
+  // Each ancient generator can produce as little as 8 energy; size the fleet for a 20% reserve.
+  const cityBuildings = {
+    housing,
+    hospital,
+    security_hq,
+    entertainment_hub,
+    city_logistics,
+    warehouse,
+    hitech_fab: 0,
+    power_grid: Math.max(1, Math.ceil((cityEnergyNeed * 1.2) / 8)),
+  };
   const neutralJobs = 0;
-  const neutralStockScale = (pop / 10000) * (0.85 + r() * 0.3);
+  // Keep neutral starting stocks close to the old per-city scale despite larger populations.
+  const neutralStockScale = (pop / 15000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
   const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : neutralJobs;
@@ -131,27 +145,7 @@ function makeInitialCity(
     },
     builtUnitTurn: 0,
     builtBuildingTurn: 0,
-    buildings: isCapital
-      ? {
-          housing: 1,
-          hospital: 0,
-          security_hq: 0,
-          entertainment_hub: 0,
-          city_logistics: 1,
-          warehouse: 0,
-          hitech_fab: 0,
-          power_grid: 1,
-        }
-      : neutralBuildings ?? {
-          housing: 0,
-          hospital: 0,
-          security_hq: 0,
-          entertainment_hub: 0,
-          city_logistics: 0,
-          warehouse: 0,
-          hitech_fab: 0,
-          power_grid: 0,
-        },
+    buildings: cityBuildings,
     publicStock: makeEmptyStockpile(),
     privateStock: owner === -1
       ? {
@@ -616,38 +610,80 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       setRoadEdgeTier(roadEdges, cx, cy, ft.x, ft.y, 1);
     }
 
-    // Starter Private Farm on best adjacent open tile + explicit dirt road to capital only
-    const farmNb = nbs
-      .filter(([nx, ny]) => {
-        const nt = tiles[ny * width + nx];
-        return nt.buildings.length === 0 && TERRAIN_FERTILITY[nt.terrain] > 0;
+    // Preserve the existing seeded RNG sequence: name first, then population, then city setup.
+    const cityName = generateCityName(r, idx, true);
+    const cityPop = rollInitialCityPopulation(idx, true, r);
+
+    // Starter farms use the first ring, then expand to the second ring if needed.
+    const farmCandidateMap = new Map<string, [number, number]>();
+    for (const [nx, ny] of nbs) {
+      farmCandidateMap.set(hexKey(nx, ny), [nx, ny]);
+      for (const [fx, fy] of getNeighbors(nx, ny, width, height)) {
+        if (hexDistance(cx, cy, fx, fy, width) === 2) {
+          farmCandidateMap.set(hexKey(fx, fy), [fx, fy]);
+        }
+      }
+    }
+    const isValidRoadConnector = (mx: number, my: number): boolean => {
+      const tile = tiles[my * width + mx];
+      return !!tile &&
+        TERRAIN_MOVE_COST[tile.terrain] < 9 &&
+        tile.terrain !== 4 &&
+        tile.terrain !== 6 &&
+        tile.terrain !== 7 &&
+        tile.buildings.length === 0;
+    };
+    const getValidFarmConnector = (fx: number, fy: number): [number, number] | undefined =>
+      getCommonNeighbors(cx, cy, fx, fy, width, height)
+        .find(([mx, my]) => isValidRoadConnector(mx, my));
+    const farmTiles = [...farmCandidateMap.values()]
+      .filter(([fx, fy]) => {
+        const tile = tiles[fy * width + fx];
+        if (!tile || tile.buildings.length > 0 || TERRAIN_FERTILITY[tile.terrain] <= 0) return false;
+        return hexDistance(cx, cy, fx, fy, width) === 1 || !!getValidFarmConnector(fx, fy);
       })
-      .sort(
-        (a, b) =>
-          TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
-          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
-      )[0];
-    if (farmNb) {
-      const fmt = tiles[farmNb[1] * width + farmNb[0]];
+      .sort((a, b) => {
+        const dist = hexDistance(cx, cy, a[0], a[1], width) - hexDistance(cx, cy, b[0], b[1], width);
+        if (dist !== 0) return dist;
+        return TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
+          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain];
+      });
+    const starterFarmCount = Math.min(farmTiles.length, Math.ceil(cityPop / 15000));
+    for (let farmIndex = 0; farmIndex < starterFarmCount; farmIndex++) {
+      const [fx, fy] = farmTiles[farmIndex];
+      const fmt = tiles[fy * width + fx];
       fmt.buildings.push({
-        id: `init-farm-${idx}`,
+        id: `init-farm-${idx}-${farmIndex}`,
         type: 'farm',
         level: 1,
         builtTurn: 1,
         ownership: 'private',
       });
-      fmt.road = 1;
-      setRoadEdgeTier(roadEdges, cx, cy, fmt.x, fmt.y, 1);
+      if (hexDistance(cx, cy, fx, fy, width) === 1) {
+        fmt.road = 1;
+        setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
+      } else {
+        const connector = getValidFarmConnector(fx, fy);
+        // Farm candidates without a valid connector are filtered out above.
+        if (!connector) continue;
+        const [mx, my] = connector;
+        tiles[my * width + mx].road = Math.max(tiles[my * width + mx].road, 1) as RoadTier;
+        fmt.road = 1;
+        setRoadEdgeTier(roadEdges, cx, cy, mx, my, 1);
+        setRoadEdgeTier(roadEdges, mx, my, fx, fy, 1);
+      }
     }
 
-    cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r));
+    cities.push(makeInitialCity(capId, cityName, cx, cy, idx, true, cityPop, r));
   });
 
   neutralSpots.forEach(([nx, ny], idx) => {
     citySet.add(hexKey(nx, ny));
     tiles[ny * width + nx].ruins = makeRuins(r, 'city');
     tiles[ny * width + nx].road = 1;
-    cities.push(makeInitialCity(`neu-${idx}`, generateCityName(r, idx, false), nx, ny, -1, false, r));
+    const cityName = generateCityName(r, idx, false);
+    const cityPop = rollInitialCityPopulation(-1, false, r);
+    cities.push(makeInitialCity(`neu-${idx}`, cityName, nx, ny, -1, false, cityPop, r));
   });
 
   // Free Villages outside faction control (sources of labor migration and private trade)
