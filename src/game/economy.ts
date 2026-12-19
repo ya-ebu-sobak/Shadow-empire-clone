@@ -786,7 +786,7 @@ export function getActiveCityBuildings(city: City, type: City['construction'] ex
 }
 
 export function getCityPopCap(city: City): number {
-  return Math.round(8000 + getActiveCityBuildings(city, 'housing') * 8000);
+  return Math.round(50000 + getActiveCityBuildings(city, 'housing') * 50000);
 }
 
 export function formatPop(n: number): string {
