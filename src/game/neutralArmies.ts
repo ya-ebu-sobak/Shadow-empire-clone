@@ -41,7 +41,7 @@ function takePrivateDerived(city: City, resource: 'food' | 'ammo', amount: numbe
  */
 export function advanceNeutralCityArmies(cities: City[]): void {
   for (const city of cities) {
-    if (city.owner !== -1) continue;
+    if (city.owner !== -1 || !city.privateEco || !city.privateStock?.derived) continue;
     const army = ensureArmy(city);
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
@@ -76,8 +76,8 @@ export function advanceNeutralCityArmies(cities: City[]): void {
 
     // Grow slowly, only when the private pool and physical inputs can pay for it.
     const room = Math.max(0, army.targetPersonnel - army.personnel);
-    const recruit = Math.min(MAX_GROWTH_PER_TURN, room, pop, workers * 0.08);
-    if (recruit >= 1) {
+    const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, pop, workers * 0.08));
+    if (fullyPaid && fullySupplied && recruit >= 1) {
       const credits = recruit * RECRUIT_CREDITS_PER_PERSON;
       const ammo = recruit * RECRUIT_AMMO_PER_PERSON;
       const steel = recruit * RECRUIT_STEEL_PER_PERSON;
@@ -100,8 +100,6 @@ export function advanceNeutralCityArmies(cities: City[]): void {
       const returned = Math.min(desertions, army.personnel);
       army.personnel -= returned;
       city.pop += returned;
-      army.unpaidTurns = Math.max(0, army.unpaidTurns - 1);
-      army.shortageTurns = Math.max(0, army.shortageTurns - 1);
     }
   }
 }
