@@ -294,6 +294,8 @@ export interface NeutralCityArmy {
   lastFoodUse: number;
   lastAmmoUse: number;
   lastWages: number;
+  /** Tactical Unit representing this city's militia in the shared combat system. */
+  unitId?: number;
 }
 
 export interface City {
