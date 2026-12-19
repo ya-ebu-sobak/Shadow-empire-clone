@@ -116,9 +116,9 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
             onChange={(e) => update('players', Number(e.target.value))}
             className="w-full bg-[#141A21] border border-[#2A3441] rounded px-3 py-2 text-xs text-[#E6EDF3]"
           >
-            {[2, 3, 4].map((n) => (
+            {[1, 2, 3, 4].map((n) => (
               <option key={n} value={n}>
-                {n} фракции
+                {n === 1 ? '1 фракция (без ИИ)' : `${n} фракции`}
               </option>
             ))}
           </select>
