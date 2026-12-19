@@ -22,7 +22,7 @@ import {
   resolveUpgradeMaterial,
   ruinsTotal,
 } from '../game/economy';
-import type { ResourceFlowToken } from '../game/economy';
+import type { NeutralEconomySnapshot, ResourceFlowToken } from '../game/economy';
 import { tileHasRiver } from '../game/hexMath';
 import type {
   BuildMaterial,
@@ -46,6 +46,7 @@ interface HexBuildingCardProps {
   economy: EconomyBreakdown;
   waterBonus: number;
   buildMaterial: BuildMaterial;
+  neutralEco?: NeutralEconomySnapshot | null;
   onDispatch: (action: GameAction) => void;
   onAfterOneShot?: () => void;
   compact?: boolean;
@@ -61,6 +62,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
   economy,
   waterBonus,
   buildMaterial,
+  neutralEco = null,
   onDispatch,
   onAfterOneShot,
   compact = false,
@@ -80,45 +82,73 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
   const regionCity = tile.regionCityId
     ? state.cities.find((c) => c.id === tile.regionCityId) ?? null
     : null;
+  const isNeutralCityActive =
+    tile.owner === -1 &&
+    regionCity?.owner === -1 &&
+    Boolean(neutralEco);
+  const isOperating = isControlledByViewer || isNeutralCityActive;
+
+  const simState = isNeutralCityActive && neutralEco ? neutralEco.sim : state;
+  const simTile =
+    isNeutralCityActive && neutralEco
+      ? neutralEco.sim.tiles[hy * state.width + hx] ?? tile
+      : tile;
+  const simBuilding =
+    isNeutralCityActive && neutralEco
+      ? simTile.buildings.find((nb) => nb.id === b.id) ?? { ...b, ownership: 'private' as const }
+      : b;
+  const simLogistics =
+    isNeutralCityActive && neutralEco ? neutralEco.logistics : logistics;
+  const simEconomy =
+    isNeutralCityActive && neutralEco ? neutralEco.economy : economy;
+  const simWaterBonus =
+    isNeutralCityActive && neutralEco
+      ? neutralEco.economy.waterRatio >= 1
+        ? 1.3
+        : 0.85
+      : waterBonus;
+
   const regSnap = city
-    ? economy.regions.find((r) => r.cityId === city.id) ?? null
+    ? simEconomy.regions.find((r) => r.cityId === city.id) ?? null
     : regionCity
-      ? economy.regions.find((r) => r.cityId === regionCity.id) ?? null
+      ? simEconomy.regions.find((r) => r.cityId === regionCity.id) ?? null
       : null;
 
-  const bDef = HEX_BUILDING_DEFS[b.type];
-  const isPriv = b.ownership === 'private';
-  const saleVal = Math.round(PRIVATE_POOL_BUILD_COST[b.type] * b.level * 0.75);
-  const requiredWorkers = getHexBuildingWorkers(b.type, b.level);
-  const rate = getHexBuildingRate(b);
+  const bDef = HEX_BUILDING_DEFS[simBuilding.type];
+  const isPriv = simBuilding.ownership === 'private';
+  const saleVal = Math.round(PRIVATE_POOL_BUILD_COST[simBuilding.type] * simBuilding.level * 0.75);
+  const requiredWorkers = getHexBuildingWorkers(simBuilding.type, simBuilding.level);
+  const rate = getHexBuildingRate(simBuilding);
   const ratePct = Math.round(rate * 100);
-  const effectiveWorkers = isControlledByViewer ? Math.round(requiredWorkers * rate) : 0;
   const bWfRatio = regSnap
     ? isPriv
       ? regSnap.privateWorkforceRatio
       : regSnap.publicWorkforceRatio
     : 1;
+  const effectiveWorkers = isOperating
+    ? Math.round(requiredWorkers * rate * (isNeutralCityActive ? bWfRatio : 1))
+    : 0;
 
-  const extractionForecast = isControlledByViewer
+  const extractionForecast = isOperating
     ? computeHexExtractionForecast(
-        tile,
-        b,
-        state,
-        logistics,
-        economy.energyRatio,
+        simTile,
+        simBuilding,
+        simState,
+        simLogistics,
+        simEconomy.energyRatio,
         bWfRatio,
-        waterBonus,
+        simWaterBonus,
         riverSet
       )
     : null;
 
   const recyclerForecast =
-    b.type === 'recycler' && isControlledByViewer
-      ? computeRecyclerForecast(tile, b, logistics, economy.energyRatio, bWfRatio)
+    simBuilding.type === 'recycler' && isOperating
+      ? computeRecyclerForecast(simTile, simBuilding, simLogistics, simEconomy.energyRatio, bWfRatio)
       : null;
 
   const recyclerFlows: ResourceFlowToken[] =
-    b.type === 'recycler' && recyclerForecast
+    simBuilding.type === 'recycler' && recyclerForecast
       ? [
           ...(recyclerForecast.credits > 0
             ? [{ label: `+${recyclerForecast.credits} Кред`, direction: 'in' as const }]
@@ -144,7 +174,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
           ...(bDef.energyNeed > 0 && rate > 0
             ? [
                 {
-                  label: `−${Number((bDef.energyNeed * b.level * rate).toFixed(1))} Эн`,
+                  label: `−${Number((bDef.energyNeed * simBuilding.level * rate).toFixed(1))} Эн`,
                   direction: 'out' as const,
                 },
               ]
@@ -152,12 +182,12 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
         ]
       : [];
 
-  const allocRatio = economy.buildingAllocations[b.id] ?? 1;
-  const buildingFlows = !isControlledByViewer
+  const allocRatio = simEconomy.buildingAllocations[simBuilding.id] ?? 1;
+  const buildingFlows = !isOperating
     ? []
-    : b.type === 'recycler'
+    : simBuilding.type === 'recycler'
       ? recyclerFlows
-      : getExistingHexBuildingFlows(tile, b, extractionForecast?.delivered, allocRatio);
+      : getExistingHexBuildingFlows(simTile, simBuilding, extractionForecast?.delivered, allocRatio);
 
   const resolvedUpgrade =
     b.ownership === 'public'
@@ -224,40 +254,47 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
       </div>
 
       <div className={`text-[11px] font-medium ${isPriv ? 'text-[#FACC15]' : 'text-[#8B98A8]'}`}>
-        {isPriv
-          ? b.type === 'recycler'
-            ? 'Частная собственность · руины (частн. склад) + налоги'
-            : 'Частная собственность · 100% на частн. склад'
-          : 'Государственная собственность'}
+        {isNeutralCityActive && regionCity
+          ? `Частная собственность · ${regionCity.name} (нейтральный город)`
+          : isPriv
+            ? b.type === 'recycler'
+              ? 'Частная собственность · руины (частн. склад) + налоги'
+              : 'Частная собственность · 100% на частн. склад'
+            : 'Государственная собственность'}
       </div>
 
       <div className="bg-[#141A21] border border-[#2A3441] rounded p-2.5 text-xs space-y-1.5">
         <div className="flex items-start gap-2">
           <span className="w-9 shrink-0 text-[10px] text-[#64748B] pt-0.5">Ход</span>
-          {isControlledByViewer ? (
+          {isOperating ? (
             <FlowLabel flows={buildingFlows} compact />
           ) : (
             <span className="text-[11px] font-medium text-[#EF4444]">Объект не работает</span>
           )}
         </div>
-        {!isControlledByViewer && (
+        {isNeutralCityActive && regionCity && (
+          <div className="text-[11px] leading-snug text-[#94A3B8]">
+            Автономная экономика города «{regionCity.name}»: объект работает, выпуск идёт в склад города.
+          </div>
+        )}
+        {!isOperating && (
           <div className="text-[11px] leading-snug text-[#FCA5A5]">
             {tile.owner < 0
               ? 'Гекс потерян (нейтральная зона / бандиты): выпуск, расход сырья и энергии остановлены.'
               : `Гекс контролирует ${FACTION_NAMES[tile.owner]}: выпуск, расход сырья и энергии остановлены.`}
           </div>
         )}
-        {isControlledByViewer && b.paused && (
+        {isOperating && simBuilding.paused && (
           <div className="text-[11px] text-[#F59E0B]">
             Здание отключено: освобождено {requiredWorkers} раб., энергия и сырьё не расходуются.
           </div>
         )}
-        {isControlledByViewer && !b.paused && ratePct < 100 && (
+        {isOperating && !simBuilding.paused && ratePct < 100 && (
           <div className="text-[11px] text-[#38BDF8]">
             Мощность {ratePct}%: занято {effectiveWorkers} из {requiredWorkers} раб., выпуск и расход снижены.
           </div>
         )}
-        {isControlledByViewer && !b.paused && allocRatio < 0.99 && (
+        {isOperating && !simBuilding.paused && allocRatio < 0.99 && (
           <div className="text-[11px] text-[#EF4444]">
             Дефицит сырья: загрузка {Math.round(allocRatio * 100)}%
           </div>
@@ -267,7 +304,7 @@ export const HexBuildingCard: React.FC<HexBuildingCardProps> = ({
             Руины полностью разобраны — постройку можно снести.
           </div>
         )}
-        {isControlledByViewer && b.type === 'farm' && onRiver && (
+        {isOperating && b.type === 'farm' && onRiver && (
           <div className="text-[11px] text-[#38BDF8]">
             Река: бесплатный полив (+25% урожая)
           </div>

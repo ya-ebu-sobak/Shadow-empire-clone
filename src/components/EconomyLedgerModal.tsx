@@ -42,6 +42,8 @@ interface EconomyLedgerModalProps {
   stockpile: FactionStockpile;
   privateStockpile: FactionStockpile;
   autoProcure: boolean;
+  autoProcureEnergy: boolean;
+  autoProcureLogistics: boolean;
   autoTradeRules: Partial<Record<TradableResourceKey, AutoTradeRule>>;
   canAct: boolean;
   onDispatch: (action: GameAction) => void;
@@ -68,6 +70,8 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   stockpile,
   privateStockpile,
   autoProcure,
+  autoProcureEnergy,
+  autoProcureLogistics,
   autoTradeRules,
   canAct,
   onDispatch,
@@ -172,34 +176,81 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
             <>
               {/* 4 System Health Metrics */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
-                  <div className="text-xs text-[#8B98A8]">Энергосеть</div>
-                  <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
-                    {economy.energyProduced} / {economy.energyRequired}
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 flex flex-col justify-between gap-1.5">
+                  <div>
+                    <div className="text-xs text-[#8B98A8]">Энергосеть</div>
+                    <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
+                      {economy.energyProduced} / {economy.energyRequired}
+                    </div>
+                    <div className="text-[11px] font-mono-tabular text-[#8B98A8] mt-0.5">
+                      Гос {economy.pubEnergyProduced}/{economy.pubEnergyRequired} ·{' '}
+                      <span className="text-[#FACC15]">
+                        Частн {economy.privEnergyProduced}/{economy.privEnergyRequired}
+                      </span>
+                    </div>
+                    <div
+                      className={`text-[11px] mt-0.5 ${
+                        economy.pubEnergyRatio < 1 || economy.privEnergyRatio < 1
+                          ? 'text-[#EF4444]'
+                          : 'text-[#22C55E]'
+                      }`}
+                    >
+                      КПД: гос {Math.round(economy.pubEnergyRatio * 100)}% · частн{' '}
+                      {Math.round(economy.privEnergyRatio * 100)}%
+                    </div>
                   </div>
-                  <div
-                    className={`text-xs mt-0.5 ${
-                      economy.energyRatio < 1 ? 'text-[#EF4444]' : 'text-[#22C55E]'
+                  <button
+                    type="button"
+                    disabled={!canAct}
+                    onClick={() => onDispatch({ type: 'TOGGLE_AUTO_PROCURE_ENERGY' })}
+                    className={`w-full px-2 py-1 rounded border text-[10.5px] font-medium transition-colors disabled:opacity-45 ${
+                      autoProcureEnergy
+                        ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
+                        : 'border-[#2A3441] bg-[#182028] text-[#8B98A8] hover:text-[#E6EDF3]'
                     }`}
+                    title="Если государству не хватает своей энергии, автоматически закупает излишек у частного сектора"
                   >
-                    КПД питания {Math.round(economy.energyRatio * 100)}%
-                  </div>
+                    Закупка частн. энергии: {autoProcureEnergy ? 'ВКЛ' : 'ВЫКЛ'}
+                  </button>
                 </div>
 
-                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
-                  <div className="text-xs text-[#8B98A8]">Логистика (пропускн.)</div>
-                  <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
-                    {economy.lisUsed} / {economy.lisGenerated}
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 flex flex-col justify-between gap-1.5">
+                  <div>
+                    <div className="text-xs text-[#8B98A8]">Логистика (пропускн.)</div>
+                    <div className="font-mono-tabular text-lg font-semibold text-[#E6EDF3] mt-0.5">
+                      {economy.lisUsed} / {economy.lisGenerated}
+                    </div>
+                    <div className="text-[11px] font-mono-tabular text-[#8B98A8] mt-0.5">
+                      Гос {economy.pubLisUsed}/{economy.pubLisGenerated} ·{' '}
+                      <span className="text-[#FACC15]">
+                        Частн {economy.privLisUsed}/{economy.privLisGenerated}
+                      </span>
+                    </div>
+                    <div
+                      className={`text-[11px] mt-0.5 ${
+                        economy.bottleneckHexes > 0 ||
+                        economy.disconnectedBuildings > 0 ||
+                        economy.pubLisRatio < 1
+                          ? 'text-[#F59E0B]'
+                          : 'text-[#22C55E]'
+                      }`}
+                    >
+                      Узких: {economy.bottleneckHexes} · Без сети: {economy.disconnectedBuildings}
+                    </div>
                   </div>
-                  <div
-                    className={`text-xs mt-0.5 ${
-                      economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0
-                        ? 'text-[#F59E0B]'
-                        : 'text-[#22C55E]'
+                  <button
+                    type="button"
+                    disabled={!canAct}
+                    onClick={() => onDispatch({ type: 'TOGGLE_AUTO_PROCURE_LOGISTICS' })}
+                    className={`w-full px-2 py-1 rounded border text-[10.5px] font-medium transition-colors disabled:opacity-45 ${
+                      autoProcureLogistics
+                        ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
+                        : 'border-[#2A3441] bg-[#182028] text-[#8B98A8] hover:text-[#E6EDF3]'
                     }`}
+                    title="Если государству не хватает своей логистики, автоматически закупает излишек у частных автобаз"
                   >
-                    Узких мест: {economy.bottleneckHexes} · Без сети: {economy.disconnectedBuildings}
-                  </div>
+                    Закупка частн. логистики: {autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}
+                  </button>
                 </div>
 
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3">
@@ -940,17 +991,25 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 </div>
               </div>
 
-              {/* Inter-sector Market & Energy Tariff Settlement Bar */}
+              {/* Inter-sector Market, Energy & Logistics Tariff Settlement Bar */}
               <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <span className="text-[#8B98A8]">Межсекторные расчёты за ход:</span>
                 <span className="font-mono-tabular text-[#E6EDF3]">
-                  Госрозница: +{fmt(economy.stateRetailCredits)} Кр · Закупки у частн. (B2G): {fmt(economy.b2gTradeCredits)} Кр · Продажи частн. (B2P): {fmt(economy.b2pTradeCredits)} Кр · Энерготариф:{' '}
+                  Госрозница: +{fmt(economy.stateRetailCredits)} Кр · Закупки (B2G): {fmt(economy.b2gTradeCredits)} Кр · Продажи (B2P): {fmt(economy.b2pTradeCredits)} Кр · Энерготариф:{' '}
                   <span
                     className={
                       economy.privateEnergyTariffTotal >= 0 ? 'text-[#FACC15]' : 'text-[#22C55E]'
                     }
                   >
                     {fmtSigned(economy.privateEnergyTariffTotal)} Кр
+                  </span>{' '}
+                  · Лог. тариф:{' '}
+                  <span
+                    className={
+                      economy.privateLogisticsTariffTotal >= 0 ? 'text-[#FACC15]' : 'text-[#22C55E]'
+                    }
+                  >
+                    {fmtSigned(economy.privateLogisticsTariffTotal)} Кр
                   </span>
                 </span>
               </div>
@@ -989,7 +1048,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                       {economy.regions.map((r) => {
                         const c = cityById.get(r.cityId);
                         const pubW = c?.policy.publicWage ?? 0;
-                        const revTitle = `Розница: ${r.privateRetailRevenue.toFixed(1)} · Госзаказ B2G: ${r.privateStateSalesRevenue.toFixed(1)} · Деревни: ${r.privateVillageTradeRevenue.toFixed(1)} · Энерготариф: ${r.privateEnergyRevenue.toFixed(1)} · Руины: ${r.privateRuinsRevenue.toFixed(1)} · Дивиденды: ${r.privateDividends.toFixed(1)}${r.privatePoolPayrollDraw > 0 ? ` · Из пула на з/п: −${r.privatePoolPayrollDraw.toFixed(1)}` : ''}`;
+                        const revTitle = `Розница: ${r.privateRetailRevenue.toFixed(1)} · Госзаказ B2G: ${r.privateStateSalesRevenue.toFixed(1)} · Деревни: ${r.privateVillageTradeRevenue.toFixed(1)} · Энерготариф: ${r.privateEnergyRevenue.toFixed(1)} · Лог. тариф: ${r.privateLogisticsRevenue.toFixed(1)} · Руины: ${r.privateRuinsRevenue.toFixed(1)} · Дивиденды: ${r.privateDividends.toFixed(1)}${r.privatePoolPayrollDraw > 0 ? ` · Из пула на з/п: −${r.privatePoolPayrollDraw.toFixed(1)}` : ''}`;
                         return (
                           <tr key={r.cityId} className="hover:bg-[#1E2732]/50">
                             <td className="px-3 py-2 font-medium text-[#E6EDF3] whitespace-nowrap">
@@ -1111,6 +1170,52 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                     <div className="text-xs text-[#8B98A8] mt-0.5">
                       Лимит складов указан на каждый ресурс
                     </div>
+                  </div>
+                </div>
+
+                {/* Public vs Private Logistics & Auto-Procurement Bar */}
+                <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={!canAct}
+                      onClick={() => onDispatch({ type: 'TOGGLE_AUTO_PROCURE_LOGISTICS' })}
+                      className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 ${
+                        autoProcureLogistics
+                          ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
+                          : 'border-[#2A3441] bg-[#182028] text-[#8B98A8] hover:text-[#E6EDF3]'
+                      }`}
+                      title="При нехватке гос. логистики государство автоматически докупает пропускную способность у частных автобаз"
+                    >
+                      Автозакупка частной логистики: {autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canAct}
+                      onClick={() => onDispatch({ type: 'TOGGLE_AUTO_PROCURE_ENERGY' })}
+                      className={`px-2.5 py-1 rounded border font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 ${
+                        autoProcureEnergy
+                          ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
+                          : 'border-[#2A3441] bg-[#182028] text-[#8B98A8] hover:text-[#E6EDF3]'
+                      }`}
+                      title="При нехватке гос. энергии государство автоматически докупает излишек у частных электростанций"
+                    >
+                      Автозакупка частной энергии: {autoProcureEnergy ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+                  <div className="font-mono-tabular text-[#E6EDF3]">
+                    Гос: {economy.pubLisUsed}/{economy.pubLisGenerated} ({Math.round(economy.pubLisRatio * 100)}%) ·{' '}
+                    <span className="text-[#FACC15]">
+                      Частн: {economy.privLisUsed}/{economy.privLisGenerated} ({Math.round(economy.privLisRatio * 100)}%)
+                    </span>{' '}
+                    · Лог. тариф:{' '}
+                    <span
+                      className={
+                        economy.privateLogisticsTariffTotal >= 0 ? 'text-[#FACC15]' : 'text-[#22C55E]'
+                      }
+                    >
+                      {fmtSigned(economy.privateLogisticsTariffTotal)} Кр
+                    </span>
                   </div>
                 </div>
 

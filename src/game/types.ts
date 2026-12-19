@@ -207,6 +207,7 @@ export interface CityPrivateEconomy {
   lastRetailRevenue?: number;
   lastStateSalesRevenue?: number;
   lastEnergyRevenue?: number;
+  lastLogisticsRevenue?: number;
   lastRuinsRevenue?: number;
   lastVillageTradeRevenue?: number;
   lastMaterialSpend?: number;
@@ -564,6 +565,7 @@ export interface RegionEconomySnapshot {
   privateRetailRevenue: number;
   privateStateSalesRevenue: number;
   privateEnergyRevenue: number;
+  privateLogisticsRevenue: number;
   privateRuinsRevenue: number;
   privateVillageTradeRevenue: number;
   villageTradeVolume: number;
@@ -602,6 +604,7 @@ export interface EconomyBreakdown {
   autoB2pTradeCredits: number;
   stateRetailCredits: number;
   privateEnergyTariffTotal: number;
+  privateLogisticsTariffTotal: number;
   villageTradeVolume: number;
   villageTradeCredits: number;
   villageTradeNetCredits: number;
@@ -615,6 +618,15 @@ export interface EconomyBreakdown {
   energyProduced: number;
   energyRequired: number;
   energyRatio: number; // 0..1
+  pubEnergyProduced: number;
+  privEnergyProduced: number;
+  pubEnergyRequired: number;
+  privEnergyRequired: number;
+  pubEnergyRatio: number;
+  privEnergyRatio: number;
+  pubBoughtPrivEnergy: number;
+  privBoughtPubEnergy: number;
+  autoProcureEnergy: boolean;
   energySources: ResourceFlowDetail[];
   energySinks: ResourceFlowDetail[];
   waterRatio: number; // 0..1
@@ -641,6 +653,15 @@ export interface EconomyBreakdown {
   privateBuildingsTotal: number;
   lisGenerated: number;
   lisUsed: number;
+  pubLisGenerated: number;
+  privLisGenerated: number;
+  pubLisUsed: number;
+  privLisUsed: number;
+  pubLisRatio: number;
+  privLisRatio: number;
+  pubBoughtPrivLis: number;
+  privBoughtPubLis: number;
+  autoProcureLogistics: boolean;
   logisticsSources: ResourceFlowDetail[];
   logisticsSinks: ResourceFlowDetail[];
   bottleneckHexes: number;
@@ -716,6 +737,15 @@ export interface LogisticsSnapshot {
   cutHexes?: string[];
   totalGenerated: number;
   totalUsed: number;
+  pubGenerated?: number;
+  privGenerated?: number;
+  pubUsed?: number;
+  privUsed?: number;
+  pubBoughtPriv?: number;
+  privBoughtPub?: number;
+  pubRatio?: number;
+  privRatio?: number;
+  autoProcureLogistics?: boolean;
   bottleneckCount: number;
   disconnectedCount: number;
 }
@@ -786,6 +816,8 @@ export interface GameState {
   cargoShipments?: CargoShipment[];
   nextShipmentId?: number;
   autoProcurePrivate: boolean[];
+  autoProcureEnergy?: boolean[];
+  autoProcureLogistics?: boolean[];
   autoTradeRules?: Partial<Record<TradableResourceKey, AutoTradeRule>>[];
   research?: string[][]; // [faction] -> id изученных технологий (на будущее)
   lastRaiderSpawnTurn?: number;
@@ -862,6 +894,8 @@ export type GameAction =
   | { type: 'SET_CITY_OVERFLOW_MODE'; cityId: string; mode: CityOverflowMode }
   | { type: 'UPDATE_CITY_AUTO_ORDERS'; cityId: string; patch: Partial<CityAutoOrderConfig> }
   | { type: 'TOGGLE_AUTO_PROCURE' }
+  | { type: 'TOGGLE_AUTO_PROCURE_ENERGY' }
+  | { type: 'TOGGLE_AUTO_PROCURE_LOGISTICS' }
   | { type: 'UPDATE_AUTO_TRADE_RULE'; resource: TradableResourceKey; patch: Partial<AutoTradeRule> }
   | { type: 'APPLY_AUTO_TRADE_ALL'; rule: AutoTradeRule }
   | {

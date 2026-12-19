@@ -5,12 +5,22 @@ import {
   HEX_BUILDING_DEFS,
   HQ_MAX_ATTACHED,
   RAW_RESOURCE_META,
-  TERRAIN_COLORS,
-  UNIT_DEFS,
   getFactionColor,
   getRaiderFillColor,
   isRaiderOwner,
 } from '../game/constants';
+import {
+  drawNatoUnitCounter,
+  drawNatoUnknownCounter,
+  drawResourceIcon,
+  drawStaffCityIcon,
+} from './mapIcons';
+import {
+  buildStylizedTerrainCache,
+  drawStylizedTerrain,
+  type StylizedTerrainCache,
+} from './terrainRenderer';
+import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from './satelliteRivers';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
@@ -59,6 +69,22 @@ interface HexMapCanvasProps {
   onAttachUnit?: (unitId: number, hqId: number) => void;
 }
 
+const HEX_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 180) * (60 * i - 30)));
+const HEX_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 180) * (60 * i - 30)));
+
+function addHexSubpath(
+  target: CanvasPath,
+  cx: number,
+  cy: number,
+  size: number
+): void {
+  target.moveTo(cx + size * HEX_COS[0], cy + size * HEX_SIN[0]);
+  for (let i = 1; i < 6; i++) {
+    target.lineTo(cx + size * HEX_COS[i], cy + size * HEX_SIN[i]);
+  }
+  target.closePath();
+}
+
 function drawHexPath(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -66,14 +92,7 @@ function drawHexPath(
   size: number
 ): void {
   ctx.beginPath();
-  for (let i = 0; i < 6; i++) {
-    const angle = (Math.PI / 180) * (60 * i - 30);
-    const px = cx + size * Math.cos(angle);
-    const py = cy + size * Math.sin(angle);
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
+  addHexSubpath(ctx, cx, cy, size);
 }
 
 function drawRoadLink(
@@ -86,8 +105,6 @@ function drawRoadLink(
   bottleneck: boolean,
   logisticsMode: boolean
 ): void {
-  const mx = (x1 + x2) / 2;
-  const my = (y1 + y2) / 2;
   ctx.save();
   ctx.lineCap = 'round';
 
@@ -96,7 +113,7 @@ function drawRoadLink(
     ctx.lineWidth = tier === 3 ? 5 : tier === 2 ? 4 : 3;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
     ctx.restore();
     return;
@@ -108,35 +125,35 @@ function drawRoadLink(
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
   } else if (tier === 2) {
     ctx.strokeStyle = '#1E252D';
     ctx.lineWidth = 5;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
     ctx.strokeStyle = '#E08A3C';
     ctx.lineWidth = 1.2;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
   } else if (tier === 3) {
     ctx.strokeStyle = '#475569';
     ctx.lineWidth = 5.5;
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
     ctx.strokeStyle = '#E2E8F0';
     ctx.lineWidth = 2;
     ctx.setLineDash([2, 3]);
     ctx.beginPath();
     ctx.moveTo(x1, y1);
-    ctx.lineTo(mx, my);
+    ctx.lineTo(x2, y2);
     ctx.stroke();
   }
   ctx.restore();
@@ -226,6 +243,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const unitAnimsRef = useRef<Map<number, UnitAnim>>(new Map());
   const prevUnitPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const animRafRef = useRef<number | null>(null);
+  const terrainCacheRef = useRef<StylizedTerrainCache | null>(null);
+  const riverCacheRef = useRef<RiverNetworkCache | null>(null);
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
@@ -312,11 +331,13 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     if (!ctx) return;
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#0F1419';
+    ctx.fillStyle = '#20303E';
     ctx.fillRect(0, 0, cv.width, cv.height);
 
     const cam = camRef.current;
     ctx.setTransform(dp * cam.z, 0, 0, dp * cam.z, dp * cam.x, dp * cam.y);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     const wrapW = wrapWorldWidth(state.width);
     const margin = HEX_SIZE * 3;
@@ -329,7 +350,32 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       shifts.push(k * wrapW);
     }
 
-    // 1. Base Hex Terrain + Layer Overlays
+    // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours + tree sprites close)
+    let terrainHash = 2166136261;
+    for (let i = 0; i < state.tiles.length; i++) {
+      terrainHash = Math.imul(terrainHash ^ state.tiles[i].terrain, 16777619);
+    }
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash >>> 0}|v2`;
+    let terrainCache = terrainCacheRef.current;
+    if (!terrainCache || terrainCache.key !== cacheKey) {
+      terrainCache = buildStylizedTerrainCache(state, cacheKey);
+      terrainCacheRef.current = terrainCache;
+    }
+
+    drawStylizedTerrain(ctx, terrainCache, shifts, visMinWx, visMaxWx, cam.z * dp);
+
+    // 1.1 Batched Dynamic Overlays (fog, layer tints, reachable highlights, subtle hex grid)
+    let hasFog = false;
+    const fogPath = new Path2D();
+    const resDimPath = layer === 'resources' ? new Path2D() : null;
+    let hasResDim = false;
+    const reachPath = reachable && reachable.size > 0 ? new Path2D() : null;
+    let hasReach = false;
+    const visGridPath = new Path2D();
+    const fogGridPath = new Path2D();
+    let hasVisGrid = false;
+    let hasFogGrid = false;
+
     for (const tile of state.tiles) {
       const k = hexKey(tile.x, tile.y);
       const isVis = visible.has(k);
@@ -339,153 +385,112 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
-        drawHexPath(ctx, cx, cy, HEX_SIZE - 0.8);
-
-        ctx.fillStyle = TERRAIN_COLORS[tile.terrain];
-        ctx.fill();
-
-        if (tile.terrain === 6) {
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.12)';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(cx - 10, cy + 4);
-          ctx.lineTo(cx - 2, cy - 8);
-          ctx.lineTo(cx + 5, cy + 2);
-          ctx.lineTo(cx + 11, cy - 5);
-          ctx.stroke();
-          drawHexPath(ctx, cx, cy, HEX_SIZE - 0.8);
-        }
-
-        if (tile.terrain === 7) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.moveTo(cx - 9, cy - 1);
-          ctx.lineTo(cx - 2, cy - 7);
-          ctx.lineTo(cx + 3, cy - 1);
-          ctx.lineTo(cx + 10, cy - 5);
-          ctx.moveTo(cx - 4, cy + 6);
-          ctx.lineTo(cx + 4, cy + 1);
-          ctx.lineTo(cx + 8, cy + 6);
-          ctx.stroke();
-        }
-
         if (!isVis) {
-          ctx.fillStyle = 'rgba(10, 14, 18, 0.62)';
-          ctx.fill();
+          addHexSubpath(fogPath, cx, cy, HEX_SIZE + 0.05);
+          hasFog = true;
+          addHexSubpath(fogGridPath, cx, cy, HEX_SIZE - 0.15);
+          hasFogGrid = true;
         } else {
-          if (layer === 'resources' && !tile.deposit && tile.terrain !== 2 && ruinsTotal(tile.ruins) <= 0) {
-            ctx.fillStyle = 'rgba(10, 14, 18, 0.42)';
-            ctx.fill();
+          addHexSubpath(visGridPath, cx, cy, HEX_SIZE - 0.15);
+          hasVisGrid = true;
+
+          if (
+            resDimPath &&
+            !tile.deposit &&
+            tile.terrain !== 2 &&
+            ruinsTotal(tile.ruins) <= 0
+          ) {
+            addHexSubpath(resDimPath, cx, cy, HEX_SIZE + 0.05);
+            hasResDim = true;
           } else if (layer === 'territory') {
             if (tile.owner >= 0) {
+              drawHexPath(ctx, cx, cy, HEX_SIZE - 0.15);
               ctx.fillStyle = FACTION_COLORS[tile.owner] + '38';
               ctx.fill();
             }
             const logi = logistics.hexes[k];
             if (tile.owner === viewerFaction && logi?.inSupply) {
-              ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+              drawHexPath(ctx, cx, cy, HEX_SIZE - 0.15);
+              ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
               ctx.fill();
             }
           } else if (layer === 'logistics') {
+            drawHexPath(ctx, cx, cy, HEX_SIZE - 0.15);
             const logi = logistics.hexes[k];
             if (tile.owner === viewerFaction && logi) {
               if (logi.supplyRouteCut) {
-                ctx.fillStyle = 'rgba(239, 68, 68, 0.34)';
+                ctx.fillStyle = 'rgba(239, 68, 68, 0.36)';
               } else if (logi.availableLis > 0) {
                 ctx.fillStyle = logi.isBottleneck
-                  ? 'rgba(239, 68, 68, 0.34)'
+                  ? 'rgba(239, 68, 68, 0.36)'
                   : (logi.loadRatio ?? 0) >= 0.75 || logi.efficiency < 0.9
-                    ? 'rgba(245, 158, 11, 0.28)'
+                    ? 'rgba(245, 158, 11, 0.30)'
                     : logi.inSupply
-                      ? 'rgba(56, 189, 248, 0.20)'
-                      : 'rgba(34, 197, 94, 0.18)';
+                      ? 'rgba(56, 189, 248, 0.22)'
+                      : 'rgba(34, 197, 94, 0.20)';
               } else if (logi.inSupply) {
-                ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+                ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
               } else {
-                ctx.fillStyle = 'rgba(15, 20, 25, 0.48)';
+                ctx.fillStyle = 'rgba(10, 14, 18, 0.54)';
               }
               ctx.fill();
             } else if (logi?.inSupply) {
-              ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+              ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
               ctx.fill();
             } else {
-              ctx.fillStyle = 'rgba(10, 14, 18, 0.38)';
+              ctx.fillStyle = 'rgba(6, 9, 13, 0.46)';
               ctx.fill();
             }
           }
         }
 
-        if (reachable?.has(k)) {
-          ctx.fillStyle = 'rgba(224, 138, 60, 0.36)';
-          ctx.fill();
+        if (reachPath && reachable?.has(k)) {
+          addHexSubpath(reachPath, cx, cy, HEX_SIZE - 0.15);
+          hasReach = true;
         }
-
-        ctx.strokeStyle = 'rgba(15, 20, 25, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
       }
     }
 
-    // 1.5 Hex-Edge Rivers (drawn before borders so borders remain clearly visible!)
+    if (hasFog) {
+      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
+      ctx.fill(fogPath);
+    }
+    if (resDimPath && hasResDim) {
+      ctx.fillStyle = 'rgba(12, 18, 24, 0.46)';
+      ctx.fill(resDimPath);
+    }
+    if (reachPath && hasReach) {
+      ctx.fillStyle = 'rgba(224, 138, 60, 0.34)';
+      ctx.fill(reachPath);
+    }
+    if (hasFogGrid) {
+      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
+      ctx.lineWidth = 0.65;
+      ctx.stroke(fogGridPath);
+    }
+    if (hasVisGrid) {
+      ctx.strokeStyle =
+        layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
+      ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
+      ctx.stroke(visGridPath);
+    }
+
+    // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
     const riverEdgeSet = new Set(state.riverEdges ?? []);
     if (state.riverEdges && state.riverEdges.length > 0) {
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const ek of state.riverEdges) {
-        const [p1Str, p2Str] = ek.split('|');
-        const [x1, y1] = p1Str.split(',').map(Number);
-        const [x2, y2] = p2Str.split(',').map(Number);
-        const vis1 = visible.has(hexKey(x1, y1));
-        const vis2 = visible.has(hexKey(x2, y2));
-        if (!vis1 && !vis2) continue;
-
-        const dirs = DIRS_ODD_R[y1 & 1];
-        let edgeIdx = -1;
-        for (let e = 0; e < 6; e++) {
-          const [dx, dy] = dirs[EDGE_TO_DIR[e]];
-          if (wrapX(x1 + dx, state.width) === x2 && y1 + dy === y2) {
-            edgeIdx = e;
-            break;
-          }
-        }
-        if (edgeIdx < 0) continue;
-
-        const [baseCx, cy] = hexCenter(x1, y1);
-        const a1 = (Math.PI / 180) * (60 * edgeIdx - 30);
-        const a2 = (Math.PI / 180) * (60 * ((edgeIdx + 1) % 6) - 30);
-        const dx1 = HEX_SIZE * Math.cos(a1);
-        const dy1 = HEX_SIZE * Math.sin(a1);
-        const dx2 = HEX_SIZE * Math.cos(a2);
-        const dy2 = HEX_SIZE * Math.sin(a2);
-
-        for (const shiftX of shifts) {
-          const cx = baseCx + shiftX;
-          if (cx < visMinWx || cx > visMaxWx) continue;
-          const vx1 = cx + dx1;
-          const vy1 = cy + dy1;
-          const vx2 = cx + dx2;
-          const vy2 = cy + dy2;
-
-          ctx.strokeStyle = '#0C2D48';
-          ctx.lineWidth = 4.8;
-          ctx.beginPath();
-          ctx.moveTo(vx1, vy1);
-          ctx.lineTo(vx2, vy2);
-          ctx.stroke();
-
-          ctx.strokeStyle = '#38BDF8';
-          ctx.lineWidth = 2.6;
-          ctx.beginPath();
-          ctx.moveTo(vx1, vy1);
-          ctx.lineTo(vx2, vy2);
-          ctx.stroke();
-        }
+      const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}`;
+      let riverNet = riverCacheRef.current;
+      if (!riverNet || riverNet.key !== rKey) {
+        riverNet = buildRiverNetwork(
+          state.riverEdges,
+          state.tiles,
+          state.width,
+          state.height,
+          state.config.seed
+        );
+        riverCacheRef.current = riverNet;
       }
-      ctx.restore();
+      drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
     }
 
     // 1.6 Crisp Country Outer Borders (inset along river edges so both river & border stay crisp)
@@ -543,6 +548,79 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         }
       }
     }
+
+    // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
+    // Drawn strictly along outer edges separating impassable ridges from non-ridge hexes,
+    // never between two adjacent impassable mountain hexes.
+    ctx.save();
+    ctx.lineCap = 'butt';
+    ctx.lineJoin = 'round';
+    const impassableSegs: [number, number, number, number][] = [];
+    for (const tile of state.tiles) {
+      if (tile.terrain !== 6) continue;
+      const tileVis = visible.has(hexKey(tile.x, tile.y));
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
+      const dirs = DIRS_ODD_R[tile.y & 1];
+
+      for (let edge = 0; edge < 6; edge++) {
+        const [dx, dy] = dirs[EDGE_TO_DIR[edge]];
+        const nx = wrapX(tile.x + dx, state.width);
+        const ny = tile.y + dy;
+        const outOfBounds = ny < 0 || ny >= state.height;
+        if (outOfBounds) continue;
+        const nt = state.tiles[ny * state.width + nx];
+        if (nt.terrain === 6) continue; // Do not draw between two impassable mountain hexes
+        if (!tileVis && !visible.has(hexKey(nx, ny))) continue;
+
+        const onRiverEdge = riverEdgeSet.has(riverEdgeKey(tile.x, tile.y, nx, ny));
+        const borderR = onRiverEdge ? HEX_SIZE - 3.2 : HEX_SIZE - 1.35;
+        const next = (edge + 1) % 6;
+        const ox1 = borderR * HEX_COS[edge];
+        const oy1 = borderR * HEX_SIN[edge];
+        const ox2 = borderR * HEX_COS[next];
+        const oy2 = borderR * HEX_SIN[next];
+
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          impassableSegs.push([cx + ox1, cy + oy1, cx + ox2, cy + oy2]);
+        }
+      }
+    }
+    if (impassableSegs.length > 0) {
+      const traceImpassable = () => {
+        ctx.beginPath();
+        for (const [x1, y1, x2, y2] of impassableSegs) {
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+        }
+      };
+
+      // Subtle faint dark backing so thin translucent dashes remain legible over snow & dark terrain
+      ctx.strokeStyle = 'rgba(8, 10, 14, 0.24)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([]);
+      traceImpassable();
+      ctx.stroke();
+
+      // Thin semi-transparent alternating white dashes (offset avoids pink alpha overlap)
+      ctx.strokeStyle = 'rgba(241, 245, 249, 0.46)';
+      ctx.lineWidth = 1.0;
+      ctx.setLineDash([4.75, 4.75]);
+      ctx.lineDashOffset = 4.75;
+      traceImpassable();
+      ctx.stroke();
+
+      // Thin semi-transparent alternating red dashes (~3 red + 3 white per edge)
+      ctx.strokeStyle = 'rgba(220, 38, 38, 0.48)';
+      ctx.lineWidth = 1.0;
+      ctx.setLineDash([4.75, 4.75]);
+      ctx.lineDashOffset = 0;
+      traceImpassable();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
 
     // 1.7 Subtle Internal Region Borders in Territory Layer
     if (layer === 'territory') {
@@ -648,7 +726,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
-        if (cx < visMinWx || cx > visMaxWx) continue;
+        const minLinkX = projLinks.reduce((m, pl) => Math.min(m, cx + pl.dx), cx);
+        const maxLinkX = projLinks.reduce((m, pl) => Math.max(m, cx + pl.dx), cx);
+        if (maxLinkX < visMinWx || minLinkX > visMaxWx) continue;
 
         ctx.save();
         ctx.strokeStyle = hasDelivery ? '#F59E0B' : '#EF4444';
@@ -660,7 +740,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           for (const pl of projLinks) {
             ctx.beginPath();
             ctx.moveTo(cx, cy);
-            ctx.lineTo(cx + pl.dx / 2, (cy + pl.ncy) / 2);
+            ctx.lineTo(cx + pl.dx, pl.ncy);
             ctx.stroke();
           }
         } else {
@@ -724,7 +804,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 3. Resource Deposits (Circle markers: Fe, H₂O, C, CH, La, U)
+    // 3. Resource Deposits (compact readable vector pictograms)
     for (const tile of state.tiles) {
       if (!tile.deposit) continue;
       const k = hexKey(tile.x, tile.y);
@@ -732,39 +812,32 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const meta = RAW_RESOURCE_META[tile.deposit.type];
       const isResourcesLayer = layer === 'resources';
+      const depleted = tile.deposit.reserves <= 0;
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
         const bx = isResourcesLayer ? cx : cx - 12;
-        const by = isResourcesLayer ? cy - 2 : cy - 11;
-        const rad = isResourcesLayer ? 11.5 : 8;
+        const by = isResourcesLayer ? cy - 3 : cy - 11;
+        const rad = isResourcesLayer ? 9.4 : 6.4;
 
-        ctx.save();
-        ctx.fillStyle = '#0F1419';
-        ctx.strokeStyle = tile.deposit.reserves <= 0 ? '#475569' : meta.color;
-        ctx.lineWidth = isResourcesLayer ? 2 : 1.4;
-        ctx.beginPath();
-        ctx.arc(bx, by, rad, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : meta.color;
-        ctx.font = isResourcesLayer
-          ? '700 8.5px "JetBrains Mono", monospace'
-          : '700 7px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(meta.symbol, bx, by + 0.5);
+        drawResourceIcon(ctx, tile.deposit.type, bx, by, rad, depleted, meta.color);
 
         if (isResourcesLayer) {
-          const stars = tile.deposit.reserves <= 0 ? '0' : 'I'.repeat(tile.deposit.richness);
-          ctx.fillStyle = tile.deposit.reserves <= 0 ? '#64748B' : '#E6EDF3';
-          ctx.font = '600 8px "JetBrains Mono", monospace';
-          ctx.fillText(`${meta.symbol} ${stars}`, cx, cy + 16);
+          const stars = depleted ? '0' : 'I'.repeat(tile.deposit.richness);
+          const lbl = `${meta.symbol} ${stars}`;
+          ctx.save();
+          ctx.font = '600 7.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(lbl).width + 6;
+          ctx.fillStyle = 'rgba(10, 14, 18, 0.88)';
+          ctx.fillRect(cx - tw / 2, cy + 10.5, tw, 10.5);
+          ctx.fillStyle = depleted ? '#64748B' : '#E6EDF3';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(lbl, cx, cy + 16);
+          ctx.restore();
         }
-        ctx.restore();
       }
     }
 
@@ -1241,7 +1314,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 6. Cities
+    // 6. Cities (simple cartographic staff-map symbols)
     for (const city of state.cities) {
       const k = hexKey(city.x, city.y);
       const isVis = city.owner === viewerFaction || city.owner < 0 || visible.has(k);
@@ -1257,18 +1330,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         if (cx < visMinWx || cx > visMaxWx) continue;
 
         ctx.save();
-        ctx.fillStyle = color;
-        ctx.strokeStyle = '#0F1419';
-        ctx.lineWidth = 2.2;
-        if (city.isCapital) {
-          ctx.fillRect(cx - 11, cy - 11, 22, 22);
-          ctx.strokeRect(cx - 11, cy - 11, 22, 22);
-        } else {
-          ctx.beginPath();
-          ctx.arc(cx, cy, 10.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-        }
+        drawStaffCityIcon(ctx, cx, cy, color, city.isCapital);
 
         if (isUnreachableCity) {
           ctx.fillStyle = '#EF4444';
@@ -1285,8 +1347,11 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
         const label = city.name;
         const tw = ctx.measureText(label).width + 8;
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
+        ctx.fillStyle = 'rgba(10, 14, 18, 0.9)';
         ctx.fillRect(cx - tw / 2, cy + 12, tw, 12);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
+        ctx.lineWidth = 0.7;
+        ctx.strokeRect(cx - tw / 2, cy + 12, tw, 12);
         ctx.fillStyle = '#E6EDF3';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -1296,16 +1361,16 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         const populationLabel = city.pop.toLocaleString('ru-RU');
         ctx.font = '600 7px "JetBrains Mono", monospace';
         const popWidth = ctx.measureText(populationLabel).width + 7;
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.82)';
+        ctx.fillStyle = 'rgba(10, 14, 18, 0.86)';
         ctx.fillRect(cx - popWidth / 2, cy + 25, popWidth, 10);
-        ctx.fillStyle = '#AEBBC8';
+        ctx.fillStyle = '#9FB0C2';
         ctx.fillText(populationLabel, cx, cy + 30);
 
         ctx.restore();
       }
     }
 
-    // 6.5 Free Villages (external migration sources)
+    // 6.5 Free Villages (simple staff-map settlement marker)
     for (const v of state.villages) {
       const k = hexKey(v.x, v.y);
       const isVis = visible.has(k);
@@ -1317,30 +1382,35 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
         ctx.save();
         ctx.globalAlpha = isVis ? 1 : 0.65;
-        ctx.fillStyle = '#D4A373';
-        ctx.strokeStyle = '#0F1419';
-        ctx.lineWidth = 1.8;
+        ctx.fillStyle = '#0A0E12';
+        ctx.strokeStyle = '#C9A070';
+        ctx.lineWidth = 1.5;
 
-        // Small house/pentagon marker
+        // Clean cartographic house outline marker
         ctx.beginPath();
-        ctx.moveTo(cx, cy - 8);
-        ctx.lineTo(cx + 8, cy - 2);
-        ctx.lineTo(cx + 6, cy + 7);
-        ctx.lineTo(cx - 6, cy + 7);
-        ctx.lineTo(cx - 8, cy - 2);
+        ctx.moveTo(cx, cy - 6.5);
+        ctx.lineTo(cx + 6.5, cy - 1);
+        ctx.lineTo(cx + 4.8, cy + 5.5);
+        ctx.lineTo(cx - 4.8, cy + 5.5);
+        ctx.lineTo(cx - 6.5, cy - 1);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
 
+        ctx.fillStyle = '#C9A070';
+        ctx.beginPath();
+        ctx.arc(cx, cy + 1, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+
         const label = `${v.name} · ${v.pop.toLocaleString('ru-RU')}`;
         ctx.font = '500 8px "Plus Jakarta Sans", sans-serif';
         const tw = ctx.measureText(label).width + 6;
-        ctx.fillStyle = 'rgba(15, 20, 25, 0.8)';
-        ctx.fillRect(cx - tw / 2, cy + 9, tw, 11);
-        ctx.fillStyle = '#E2D4C0';
+        ctx.fillStyle = 'rgba(10, 14, 18, 0.85)';
+        ctx.fillRect(cx - tw / 2, cy + 8.5, tw, 11);
+        ctx.fillStyle = '#D8C7AF';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, cx, cy + 14.5);
+        ctx.fillText(label, cx, cy + 14);
         ctx.restore();
       }
     }
@@ -1512,7 +1582,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.lineWidth = 2;
           ctx.setLineDash([3, 2]);
           ctx.beginPath();
-          ctx.arc(hx0, hy0 - 1, 17, 0, Math.PI * 2);
+          ctx.arc(hx0, hy0 - 1, 13, 0, Math.PI * 2);
           ctx.stroke();
         }
       }
@@ -1568,7 +1638,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (u.owner !== viewerFaction && (!det || det.level === 0)) continue;
 
       const [baseCx, cy] = getRenderCenter(u);
-      const uDef = UNIT_DEFS[u.type];
       const model = getUnitModel(state, u);
       const isSel = selectedSet.has(u.id);
       const isTarget = targets?.has(u.id);
@@ -1578,7 +1647,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       let stackOx = 0;
       let stackOy = 0;
       if (stackInfo && stackInfo.count > 1) {
-        const radius = stackInfo.count === 2 ? 7 : 8.5;
+        const radius = stackInfo.count === 2 ? 5.6 : 6.8;
         const angle = -Math.PI / 2 + (2 * Math.PI * stackInfo.index) / stackInfo.count;
         stackOx = Math.cos(angle) * radius;
         stackOy = Math.sin(angle) * radius;
@@ -1593,34 +1662,30 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           model.step,
           model.fullSize
         );
+        const contactRaider = isRaiderOwner(u.owner);
         for (const shiftX of shifts) {
           const cx = baseCx + shiftX;
           if (cx < visMinWx || cx > visMaxWx) continue;
 
-          // Low detection contact: '?' silhouette + deterministic approximate size range
+          // Low detection contact: NATO '?' marker + approximate size range
           ctx.save();
-          ctx.globalAlpha = 0.85;
+          ctx.globalAlpha = 0.88;
           ctx.translate(stackOx, stackOy);
-          ctx.fillStyle = '#1E2732';
-          ctx.beginPath();
-          ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
-          ctx.fill();
+          drawNatoUnknownCounter(
+            ctx,
+            cx,
+            cy - 1,
+            isTarget ? '#EF4444' : getFactionColor(u.owner, state.banditGangs),
+            contactRaider
+          );
 
-          ctx.lineWidth = isTarget ? 2.5 : 2;
-          ctx.strokeStyle = isTarget ? '#EF4444' : getFactionColor(u.owner, state.banditGangs);
-          ctx.stroke();
-
-          ctx.fillStyle = '#CBD5E1';
-          ctx.font = '700 11px "JetBrains Mono", monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText('?', cx, cy - 0.5);
-
-          ctx.fillStyle = 'rgba(15, 20, 25, 0.88)';
-          ctx.fillRect(cx - 17, cy + 10.5, 34, 9);
+          ctx.fillStyle = 'rgba(10, 14, 18, 0.9)';
+          ctx.fillRect(cx - 14, cy + 7.2, 28, 7.6);
           ctx.fillStyle = '#94A3B8';
-          ctx.font = '600 6.5px "JetBrains Mono", monospace';
-          ctx.fillText(`~${lo}-${hi}`, cx, cy + 15);
+          ctx.font = '600 5.5px "JetBrains Mono", monospace';
+          ctx.fillText(`~${lo}-${hi}`, cx, cy + 11);
           ctx.restore();
         }
         continue;
@@ -1646,88 +1711,86 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               : 1;
         ctx.translate(stackOx, stackOy);
 
-        if (u.isHq) {
-          ctx.strokeStyle = '#FACC15';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(cx, cy - 1, 14.5, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-
-        ctx.fillStyle = isRaider
+        const fillColor = isRaider
           ? getRaiderFillColor(u.owner, state.banditGangs)
           : getFactionColor(u.owner, state.banditGangs);
-        ctx.beginPath();
-        ctx.arc(cx, cy - 1, 11.5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.lineWidth = isSel ? 3 : isTarget ? 2.5 : isRaider ? 2.2 : 1.8;
-        ctx.strokeStyle = isSel
+        const borderColor = isSel
           ? '#FFFFFF'
           : isTarget
             ? '#EF4444'
             : isRaider
               ? getFactionColor(u.owner, state.banditGangs)
-              : '#0F1419';
-        ctx.stroke();
+              : '#D8E0E8';
+        const borderWidth = isSel ? 2.2 : isTarget ? 2.0 : isRaider ? 1.55 : 1.25;
 
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = '700 11px "JetBrains Mono", monospace';
+        drawNatoUnitCounter(
+          ctx,
+          u.type,
+          cx,
+          cy - 1,
+          fillColor,
+          borderColor,
+          borderWidth,
+          isRaider,
+          u.isHq
+        );
+
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(isRaider && u.type === 'inf' ? 'Б' : uDef.short, cx, cy - 0.5);
 
-        // Strength bar (size / fullSize)
-        ctx.fillStyle = '#0F1419';
-        ctx.fillRect(cx - 11, cy + 11, 22, 3.5);
+        // Strength bar (scaled snugly under the 30%-smaller staff counter)
+        const barW = 16.8;
+        const barY = isRaider ? cy + 7.9 : cy + 5.9;
+        ctx.fillStyle = 'rgba(8, 10, 14, 0.92)';
+        ctx.fillRect(cx - barW / 2, barY, barW, 2.3);
         ctx.fillStyle = ratio >= 0.6 ? '#22C55E' : ratio >= 0.3 ? '#F59E0B' : '#EF4444';
-        ctx.fillRect(cx - 11, cy + 11, 22 * ratio, 3.5);
+        ctx.fillRect(cx - barW / 2, barY, barW * ratio, 2.3);
 
         // HQ attached count badge (n/6)
         if (u.isHq) {
-          ctx.fillStyle = '#0F1419';
-          ctx.fillRect(cx + 6, cy - 15, 15, 8.5);
-          ctx.strokeStyle = '#FACC15';
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(cx + 6, cy - 15, 15, 8.5);
+          ctx.fillStyle = 'rgba(8, 10, 14, 0.94)';
+          ctx.fillRect(cx + 3.2, cy - 11.4, 12.2, 6.8);
+          ctx.strokeStyle = 'rgba(234, 179, 8, 0.85)';
+          ctx.lineWidth = 0.65;
+          ctx.strokeRect(cx + 3.2, cy - 11.4, 12.2, 6.8);
           ctx.fillStyle = '#FACC15';
-          ctx.font = '700 6px "JetBrains Mono", monospace';
-          ctx.fillText(`${u.attachedIds.length}/${HQ_MAX_ATTACHED}`, cx + 13.5, cy - 10.5);
+          ctx.font = '700 5px "JetBrains Mono", monospace';
+          ctx.fillText(`${u.attachedIds.length}/${HQ_MAX_ATTACHED}`, cx + 9.3, cy - 7.9);
         }
 
         // Raider stationary resupply badge
         if (isRaider && u.raiderResupplying) {
-          ctx.fillStyle = '#0F1419';
-          ctx.fillRect(cx + 5, cy - 15, 14, 8.5);
+          ctx.fillStyle = 'rgba(8, 10, 14, 0.94)';
+          ctx.fillRect(cx + 3.4, cy - 11.2, 11.5, 6.8);
           ctx.strokeStyle = '#F59E0B';
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(cx + 5, cy - 15, 14, 8.5);
+          ctx.lineWidth = 0.65;
+          ctx.strokeRect(cx + 3.4, cy - 11.2, 11.5, 6.8);
           ctx.fillStyle = '#F59E0B';
-          ctx.font = '700 6px "JetBrains Mono", monospace';
-          ctx.fillText('+СН', cx + 12, cy - 10.5);
+          ctx.font = '700 4.8px "JetBrains Mono", monospace';
+          ctx.fillText('+СН', cx + 9.2, cy - 7.7);
         }
 
         // Mech passenger cargo badge
         if (u.cargoUnitId !== null) {
-          ctx.fillStyle = '#0F1419';
-          ctx.fillRect(cx + 6, cy + 3, 12, 8);
+          ctx.fillStyle = 'rgba(8, 10, 14, 0.94)';
+          ctx.fillRect(cx + 4.2, cy + 0.5, 10.2, 6.4);
           ctx.strokeStyle = '#38BDF8';
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(cx + 6, cy + 3, 12, 8);
+          ctx.lineWidth = 0.65;
+          ctx.strokeRect(cx + 4.2, cy + 0.5, 10.2, 6.4);
           ctx.fillStyle = '#38BDF8';
-          ctx.font = '700 6px "JetBrains Mono", monospace';
-          ctx.fillText('+Д', cx + 12, cy + 7.2);
+          ctx.font = '700 4.8px "JetBrains Mono", monospace';
+          ctx.fillText('+Д', cx + 9.3, cy + 3.8);
         }
 
         // Exposed breakthrough warning marker
         if (exposed) {
-          ctx.fillStyle = '#EF4444';
+          ctx.fillStyle = '#DC2626';
           ctx.beginPath();
-          ctx.arc(cx - 10, cy - 10, 4.5, 0, Math.PI * 2);
+          ctx.arc(cx - 8.6, cy - 6.6, 3.4, 0, Math.PI * 2);
           ctx.fill();
           ctx.fillStyle = '#FFFFFF';
-          ctx.font = 'bold 7px sans-serif';
-          ctx.fillText('!', cx - 10, cy - 9.5);
+          ctx.font = 'bold 5.5px sans-serif';
+          ctx.fillText('!', cx - 8.6, cy - 6.3);
         }
 
         ctx.restore();
@@ -1951,7 +2014,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   }, [applyZoom]);
 
   return (
-    <div className="relative flex-1 min-w-0 h-full bg-[#0F1419] overflow-hidden select-none">
+    <div className="relative flex-1 min-w-0 h-full bg-[#20303E] overflow-hidden select-none">
       <canvas
         ref={canvasRef}
         className={`w-full h-full block touch-none ${isPanning ? 'cursor-grabbing' : 'cursor-default'}`}

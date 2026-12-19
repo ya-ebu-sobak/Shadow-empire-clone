@@ -111,7 +111,7 @@ function makeInitialCity(
     },
     privateEco: {
       citizenCredits: isCapital ? 650 : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
-      regionalPool: isCapital ? 200 : owner === -1 ? Math.round((pop / 1000) * (18 + r() * 25)) : 80,
+      regionalPool: isCapital ? 200 : owner === -1 ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22))) : 80,
       lastWagesPaidPublic: 0,
       lastWagesPaidPrivate: 0,
       lastIncomeTax: 0,
@@ -156,18 +156,18 @@ function makeInitialCity(
     privateStock: owner === -1
       ? {
           raw: {
-            iron: Number((12 * neutralStockScale).toFixed(1)),
-            timber: Number((20 * neutralStockScale).toFixed(1)),
-            water: Number((20 * neutralStockScale).toFixed(1)),
-            coal: Number((10 * neutralStockScale).toFixed(1)),
-            oil: Number((8 * neutralStockScale).toFixed(1)),
+            iron: Number((16 * neutralStockScale).toFixed(1)),
+            timber: Math.max(85, Number((90 * neutralStockScale).toFixed(1))),
+            water: Number((50 * neutralStockScale).toFixed(1)),
+            coal: Number((14 * neutralStockScale).toFixed(1)),
+            oil: Number((10 * neutralStockScale).toFixed(1)),
             rare: 0,
             uranium: 0,
           },
           derived: {
-            food: Number((30 * neutralStockScale).toFixed(1)),
+            food: Number((65 * neutralStockScale).toFixed(1)),
             fuel: Number((10 * neutralStockScale).toFixed(1)),
-            steel: Number((12 * neutralStockScale).toFixed(1)),
+            steel: Math.max(115, Number((105 * neutralStockScale).toFixed(1))),
             ammo: 0,
             hitech: 0,
             credits: 0,

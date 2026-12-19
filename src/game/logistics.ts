@@ -454,11 +454,21 @@ export function computeFactionLogistics(
       cutHexes: [],
       totalGenerated: 0,
       totalUsed: 0,
+      pubGenerated: 0,
+      privGenerated: 0,
+      pubUsed: 0,
+      privUsed: 0,
+      pubBoughtPriv: 0,
+      privBoughtPub: 0,
+      pubRatio: 1,
+      privRatio: 1,
+      autoProcureLogistics: true,
       bottleneckCount: 0,
       disconnectedCount: 0,
     };
   }
   const { width, height, tiles, cities, units } = state;
+  const autoProcureLogistics = state.autoProcureLogistics?.[faction] ?? true;
   const cityAt = new Map<string, (typeof cities)[number]>();
   for (const c of cities) cityAt.set(hexKey(c.x, c.y), c);
 
@@ -467,9 +477,11 @@ export function computeFactionLogistics(
     x: number;
     y: number;
     power: number;
+    ownership: 'public' | 'private';
   }
   const hubs: Hub[] = [];
-  let totalGenerated = 0;
+  let pubGenerated = 0;
+  let privGenerated = 0;
 
   for (const c of cities) {
     if (c.owner !== faction) continue;
@@ -478,8 +490,8 @@ export function computeFactionLogistics(
       getCityBuildingRate(c, 'city_logistics');
     const power = Math.round(activeLogistics * 65);
     if (power > 0) {
-      hubs.push({ x: c.x, y: c.y, power });
-      totalGenerated += power;
+      hubs.push({ x: c.x, y: c.y, power, ownership: 'public' });
+      pubGenerated += power;
     }
   }
 
@@ -492,12 +504,14 @@ export function computeFactionLogistics(
       if (def.lisGen) {
         const power = Math.round(def.lisGen * getHexLevelOutputMult(b.level) * rate);
         if (power > 0) {
-          hubs.push({ x: t.x, y: t.y, power });
-          totalGenerated += power;
+          hubs.push({ x: t.x, y: t.y, power, ownership: b.ownership });
+          if (b.ownership === 'private') privGenerated += power;
+          else pubGenerated += power;
         }
       }
     }
   }
+  const totalGenerated = pubGenerated + privGenerated;
 
   // Propagate each hub's LIS contribution and sum onto tiles, clamped by road cap
   const rawAvailable = new Float64Array(width * height);
@@ -659,6 +673,8 @@ export function computeFactionLogistics(
 
   // 2. Calculate local LIS demand per hex (buildings + units + active cargo shipments)
   const localDemand = new Float64Array(width * height);
+  let pubLocalUsed = 0;
+  let privLocalUsed = 0;
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
     if (t.owner === faction) {
@@ -666,7 +682,10 @@ export function computeFactionLogistics(
         const rate = getHexBuildingRate(b);
         if (rate <= 0) continue;
         const def = HEX_BUILDING_DEFS[b.type];
-        localDemand[i] += def.lisDemand * b.level * rate;
+        const dem = def.lisDemand * b.level * rate;
+        localDemand[i] += dem;
+        if (b.ownership === 'private') privLocalUsed += dem;
+        else pubLocalUsed += dem;
       }
     }
   }
@@ -675,6 +694,7 @@ export function computeFactionLogistics(
     const uIdx = u.y * width + u.x;
     const unitWeight = u.type === 'inf' || u.type === 'recon' ? 6 : 10;
     localDemand[uIdx] += unitWeight;
+    pubLocalUsed += unitWeight;
   }
 
   // Edge load and active shipment load tracking
@@ -691,6 +711,8 @@ export function computeFactionLogistics(
   };
 
   const shipmentHexLoad = new Float64Array(width * height);
+  let pubShipmentUsed = 0;
+  let privShipmentUsed = 0;
   const cutHexSet = new Set<string>();
   for (const s of state.cargoShipments ?? []) {
     if (s.faction !== faction || s.route.length === 0) continue;
@@ -704,6 +726,8 @@ export function computeFactionLogistics(
         cutHexSet.add(hexKey(rx, ry));
       }
       shipmentHexLoad[ry * width + rx] += weight;
+      if (s.sector === 'private') privShipmentUsed += weight;
+      else pubShipmentUsed += weight;
       if (i + 1 < s.route.length) {
         const [nx, ny] = s.route[i + 1];
         const nTile = tiles[ny * width + nx];
@@ -917,6 +941,19 @@ export function computeFactionLogistics(
     };
   }
 
+  const pubUsed = Math.round(pubLocalUsed + pubShipmentUsed);
+  const privUsed = Math.round(privLocalUsed + privShipmentUsed);
+  const pubSurplus = Math.max(0, pubGenerated - pubUsed);
+  const pubShortfall = Math.max(0, pubUsed - pubGenerated);
+  const privSurplus = Math.max(0, privGenerated - privUsed);
+  const privShortfall = Math.max(0, privUsed - privGenerated);
+  const privBoughtPub = Math.min(privShortfall, pubSurplus);
+  const pubBoughtPriv = autoProcureLogistics ? Math.min(pubShortfall, privSurplus) : 0;
+  const pubAvailable = pubGenerated + pubBoughtPriv;
+  const privAvailable = privGenerated + privBoughtPub;
+  const pubRatio = pubUsed > 0 ? Math.min(1, Math.max(0.15, pubAvailable / pubUsed)) : 1;
+  const privRatio = privUsed > 0 ? Math.min(1, Math.max(0.15, privAvailable / privUsed)) : 1;
+
   return {
     hexes,
     edges,
@@ -926,6 +963,15 @@ export function computeFactionLogistics(
     cutHexes: Array.from(cutHexSet),
     totalGenerated,
     totalUsed: Math.round(totalUsed),
+    pubGenerated,
+    privGenerated,
+    pubUsed,
+    privUsed,
+    pubBoughtPriv,
+    privBoughtPub,
+    pubRatio: Number(pubRatio.toFixed(2)),
+    privRatio: Number(privRatio.toFixed(2)),
+    autoProcureLogistics,
     bottleneckCount,
     disconnectedCount,
   };
@@ -1343,6 +1389,41 @@ export function reclaimTerritory(state: GameState): void {
         if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
           nt.owner = t.owner;
         }
+      }
+    }
+  }
+
+  // Transfer any neutral city standing on a hex that now belongs to a faction.
+  const capturedNeutralOwners = new Map<string, number>();
+  for (const city of cities) {
+    if (city.owner !== -1) continue;
+    const cityTile = tiles[city.y * width + city.x];
+    if (!cityTile || cityTile.owner < 0) continue;
+    const newOwner = cityTile.owner;
+    city.owner = newOwner;
+    city.pendingDemolishes = {};
+    if (city.construction) {
+      city.construction.supplyCityId = city.id;
+    }
+    city.policy = {
+      ...city.policy,
+      incomeTaxRate: 0,
+      salesTaxRate: 0,
+    };
+    cityTile.road = Math.max(1, cityTile.road) as RoadTier;
+    capturedNeutralOwners.set(city.id, newOwner);
+    const ownerName = state.players[newOwner]?.name;
+    if (ownerName) {
+      state.log.push(`${ownerName} получил контроль над городом ${city.name}!`);
+    }
+  }
+  if (capturedNeutralOwners.size > 0 && state.cargoShipments?.length) {
+    for (const shipment of state.cargoShipments) {
+      if (shipment.faction !== -1) continue;
+      const targetNewOwner = capturedNeutralOwners.get(shipment.targetCityId);
+      const sourceNewOwner = capturedNeutralOwners.get(shipment.sourceCityId);
+      if (targetNewOwner !== undefined && (sourceNewOwner === undefined || sourceNewOwner === targetNewOwner)) {
+        shipment.faction = targetNewOwner;
       }
     }
   }

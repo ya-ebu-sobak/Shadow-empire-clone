@@ -34,6 +34,8 @@ import {
   getAutoTradeRules,
   getPrivateStockpile,
   isAutoProcureEnabled,
+  isAutoProcureEnergyEnabled,
+  isAutoProcureLogisticsEnabled,
 } from './game/economy';
 import { findRoadPath, getNeighbors, getRoadEdgeTier, hexKey, setRoadEdgeTier } from './game/hexMath';
 import {
@@ -92,6 +94,12 @@ function normalizeGameState(parsed: GameState): GameState {
   });
   const autoProcurePrivate = Array.from({ length: count }, (_, i) =>
     parsed.autoProcurePrivate?.[i] ?? true
+  );
+  const autoProcureEnergy = Array.from({ length: count }, (_, i) =>
+    parsed.autoProcureEnergy?.[i] ?? true
+  );
+  const autoProcureLogistics = Array.from({ length: count }, (_, i) =>
+    parsed.autoProcureLogistics?.[i] ?? true
   );
   const autoTradeRules = Array.from({ length: count }, (_, i) =>
     parsed.autoTradeRules?.[i] ?? {}
@@ -255,6 +263,8 @@ function normalizeGameState(parsed: GameState): GameState {
     cargoShipments: Array.isArray(parsed.cargoShipments) ? parsed.cargoShipments : [],
     nextShipmentId: parsed.nextShipmentId ?? 1,
     autoProcurePrivate,
+    autoProcureEnergy,
+    autoProcureLogistics,
     autoTradeRules,
   };
 
@@ -1163,6 +1173,8 @@ export default function App() {
             stockpile={state.stockpiles[viewerFaction]}
             privateStockpile={getPrivateStockpile(state, viewerFaction)}
             autoProcure={isAutoProcureEnabled(state, viewerFaction)}
+            autoProcureEnergy={isAutoProcureEnergyEnabled(state, viewerFaction)}
+            autoProcureLogistics={isAutoProcureLogisticsEnabled(state, viewerFaction)}
             autoTradeRules={getAutoTradeRules(state, viewerFaction)}
             canAct={canAct}
             onDispatch={dispatch}

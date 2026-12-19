@@ -281,14 +281,14 @@ export const TERRAIN_NAMES: Record<TerrainType, string> = {
 };
 
 export const TERRAIN_COLORS: Record<TerrainType, string> = {
-  0: '#1D415A',
-  1: '#5C7245',
-  2: '#335733',
-  3: '#746348',
-  4: '#5B5958',
-  5: '#A88E56',
-  6: '#28242E',
-  7: '#9FD4E2',
+  0: '#354F64', // Ocean — muted slate-blue
+  1: '#78815C', // Plains — calm muted sage-olive
+  2: '#46583E', // Forest — dense evergreen & olive canopy mass
+  3: '#80795E', // Hills — rolling khaki-taupe upland
+  4: '#78746A', // Mountains — weathered warm slate-granite
+  5: '#A89472', // Desert — muted sand & dusty ochre
+  6: '#6A7078', // Ridges — alpine slate massifs with matte snow
+  7: '#AAB8C2', // Glacier — muted overcast ice plateau
 };
 
 export const TERRAIN_MOVE_COST: Record<TerrainType, number> = {
@@ -509,6 +509,7 @@ export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits
 };
 
 export const ENERGY_TARIFF_PRICE = 3.2;
+export const LOGISTICS_TARIFF_PRICE = 0.6;
 
 export const VILLAGE_DEMAND_PER_1K = {
   food: 1.0,

@@ -127,39 +127,67 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       className="flex items-baseline gap-1 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80">{inner}</div>;
   };
 
-  const renderEnergy = () => (
-    <div onMouseEnter={(e) => openTip(e, {
-      title: 'Энергосеть',
-      subtitle: `КПД питания: ${Math.round(economy.energyRatio * 100)}%`,
-      summary: `Выработка: ${fmtDetail(economy.energyProduced)} · Нагрузка: ${fmtDetail(economy.energyRequired)}`,
-      sources: economy.energySources, sinks: economy.energySinks,
-    })} onMouseLeave={() => setTooltip(null)}
-      className="flex items-baseline justify-center gap-1.5 whitespace-nowrap cursor-help rounded px-2 py-1 bg-[#182028] hover:bg-[#1E2732]">
-      <span className="text-[#8B98A8]">Энергия</span>
-      <span className={`font-mono-tabular font-semibold ${energyDelta >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'}`}>
-        {economy.energyProduced}/{economy.energyRequired}
-      </span>
-    </div>
-  );
+  const renderEnergy = () => {
+    const tariffNote =
+      Math.abs(economy.privateEnergyTariffTotal) > 0.05
+        ? `Энерготариф (гос → частн.): ${fmtDelta(economy.privateEnergyTariffTotal)} Кр`
+        : undefined;
+    const autoNote = `Автозакупка частн. энергии: ${economy.autoProcureEnergy ? 'ВКЛ' : 'ВЫКЛ'}`;
+    const sectorSub = `Гос: ${economy.pubEnergyProduced}/${economy.pubEnergyRequired} (${Math.round(economy.pubEnergyRatio * 100)}%) · Частн: ${economy.privEnergyProduced}/${economy.privEnergyRequired} (${Math.round(economy.privEnergyRatio * 100)}%)`;
+    return (
+      <div onMouseEnter={(e) => openTip(e, {
+        title: 'Энергосеть',
+        subtitle: sectorSub,
+        summary: `Всего: ${fmtDetail(economy.energyProduced)} / ${fmtDetail(economy.energyRequired)} · КПД гос: ${Math.round(economy.pubEnergyRatio * 100)}%`,
+        sources: economy.energySources,
+        sinks: economy.energySinks,
+        extraNote: [autoNote, tariffNote].filter(Boolean).join(' · '),
+      })} onMouseLeave={() => setTooltip(null)}
+        className="flex items-baseline justify-center gap-1.5 whitespace-nowrap cursor-help rounded px-2 py-1 bg-[#182028] hover:bg-[#1E2732]">
+        <span className="text-[#8B98A8]">Энергия</span>
+        <span className={`font-mono-tabular font-semibold ${energyDelta >= 0 && economy.pubEnergyRatio >= 1 ? 'text-[#22C55E]' : 'text-[#EF4444]'}`}>
+          {economy.energyProduced}/{economy.energyRequired}
+        </span>
+      </div>
+    );
+  };
+
+  const logiTariffNote =
+    Math.abs(economy.privateLogisticsTariffTotal) > 0.05
+      ? `Лог. тариф (гос → частн.): ${fmtDelta(economy.privateLogisticsTariffTotal)} Кр`
+      : undefined;
+  const logiAutoNote = `Автозакупка частн. логистики: ${economy.autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}`;
+  const logiSectorSub = `Гос: ${economy.pubLisUsed}/${economy.pubLisGenerated} (${Math.round(economy.pubLisRatio * 100)}%) · Частн: ${economy.privLisUsed}/${economy.privLisGenerated} (${Math.round(economy.privLisRatio * 100)}%)`;
 
   return (
     <div className="bg-[#141A21] border-b border-[#2A3441] px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs relative">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <div className="flex items-baseline gap-1.5 whitespace-nowrap" title="Кредиты">
+        <div
+          onMouseEnter={(e) => openTip(e, {
+            title: 'Кредиты (казна государства)',
+            subtitle: `Наличные в казне: ${fmtDetail(stockpile.derived.credits)} Кр`,
+            summary: `Доходы: +${fmtDetail(economy.derivedProduced.credits)} · Расходы: −${fmtDetail(economy.derivedConsumed.credits)} (${fmtDelta(economy.derivedNet.credits)}/ход)`,
+            sources: economy.derivedSources.credits,
+            sinks: economy.derivedSinks.credits,
+            extraNote: `Жители: ${fmtDetail(economy.citizenCreditsTotal)} Кр · Инвест-пулы: ${fmtDetail(economy.regionalPoolTotal)} Кр`,
+          })}
+          onMouseLeave={() => setTooltip(null)}
+          className="flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
+        >
           <span className="text-[#8B98A8]">Кред</span>
           <span className="font-mono-tabular font-semibold text-[#FACC15]">{fmt(stockpile.derived.credits)}</span>
           <span className={`font-mono-tabular text-[11px] ${deltaClass(economy.derivedNet.credits)}`}>{fmtDelta(economy.derivedNet.credits)}</span>
         </div>
         <div onMouseEnter={(e) => openTip(e, {
           title: 'Логистика (пропускная способность)',
-          subtitle: economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0
-            ? `Узких мест: ${economy.bottleneckHexes} · Без сети: ${economy.disconnectedBuildings}`
-            : 'Перегрузок нет',
-          summary: `Нагрузка: ${economy.lisUsed} / Мощность: ${economy.lisGenerated}`,
-          sources: economy.logisticsSources, sinks: economy.logisticsSinks,
-        })} onMouseLeave={() => setTooltip(null)} className="flex items-baseline gap-1.5 whitespace-nowrap cursor-help">
+          subtitle: logiSectorSub,
+          summary: `Нагрузка: ${economy.lisUsed} / Мощность: ${economy.lisGenerated}${economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0 ? ` · Узких: ${economy.bottleneckHexes}, без сети: ${economy.disconnectedBuildings}` : ''}`,
+          sources: economy.logisticsSources,
+          sinks: economy.logisticsSinks,
+          extraNote: [logiAutoNote, logiTariffNote].filter(Boolean).join(' · '),
+        })} onMouseLeave={() => setTooltip(null)} className="flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80">
           <span className="text-[#8B98A8]">Логистика</span>
-          <span className={`font-mono-tabular font-semibold ${economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0 ? 'text-[#F59E0B]' : 'text-[#E6EDF3]'}`}>{economy.lisUsed}/{economy.lisGenerated}</span>
+          <span className={`font-mono-tabular font-semibold ${economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0 || economy.pubLisRatio < 1 ? 'text-[#F59E0B]' : 'text-[#E6EDF3]'}`}>{economy.lisUsed}/{economy.lisGenerated}</span>
         </div>
         <div className="flex items-baseline gap-1.5 whitespace-nowrap" title="Точное население империи и изменение за прошлый ход">
           <span className="text-[#8B98A8]">Нас</span>

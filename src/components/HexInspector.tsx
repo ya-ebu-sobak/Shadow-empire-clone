@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -72,6 +72,7 @@ import {
   roundToStep,
 } from '../game/design';
 import {
+  computeNeutralEconomy,
   formatPop,
   getActiveCityBuildings,
   getCityBuildingPreview,
@@ -196,6 +197,23 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
   const selectedUnitsList = state.units.filter(
     (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
+  );
+
+  const inspectedTile = selectedHex
+    ? state.tiles[selectedHex[1] * state.width + selectedHex[0]]
+    : null;
+  const inspectedRegionCity = inspectedTile?.regionCityId
+    ? state.cities.find((c) => c.id === inspectedTile.regionCityId) ?? null
+    : null;
+  const needsNeutralEco = Boolean(
+    inspectedTile &&
+      inspectedTile.owner === -1 &&
+      inspectedTile.buildings.length > 0 &&
+      inspectedRegionCity?.owner === -1
+  );
+  const neutralEco = useMemo(
+    () => (needsNeutralEco ? computeNeutralEconomy(state) : null),
+    [needsNeutralEco, state]
   );
 
   if (!selectedHex) {
@@ -1827,6 +1845,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   economy={economy}
                   waterBonus={waterFarmBonus}
                   buildMaterial={buildMaterial}
+                  neutralEco={neutralEco}
                   onDispatch={onDispatch}
                 />
               ))}
