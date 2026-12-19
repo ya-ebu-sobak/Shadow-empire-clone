@@ -125,7 +125,7 @@ function makeInitialCity(
     },
     privateEco: {
       // Preserve 650 starting credits per 15,000 residents.
-      citizenCredits: isCapital ? Math.round(650 * (pop / 15000)) : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
+      citizenCredits: isCapital ? Math.max(1, Math.round(650 * (pop / 15000))) : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
       regionalPool: isCapital ? 200 : owner === -1 ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22))) : 80,
       lastWagesPaidPublic: 0,
       lastWagesPaidPrivate: 0,
