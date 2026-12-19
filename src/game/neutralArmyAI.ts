@@ -178,6 +178,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     const foodNeed = (army.personnel / 1000) * 1.8;
     const ammoNeed = (army.personnel / 1000) * 0.025;
     const supplied =
+      unit.ammo > 0.01 &&
       (foodNeed <= 0.01 || army.lastFoodUse >= foodNeed * 0.75) &&
       (ammoNeed <= 0.01 || army.lastAmmoUse >= ammoNeed * 0.75);
     const range = getUnitModel(state, unit).range;
