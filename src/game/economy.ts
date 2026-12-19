@@ -1757,7 +1757,7 @@ export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS
   switch (building) {
     case 'housing':
       return {
-        flows: [{ label: '+8к Жилья', direction: 'in' }, ...energyOut],
+        flows: [{ label: '+50к Жилья', direction: 'in' }, ...energyOut],
         workers: 0,
       };
     case 'hospital':
