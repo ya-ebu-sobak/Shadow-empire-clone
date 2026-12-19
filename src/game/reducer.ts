@@ -1221,6 +1221,11 @@ function moveUnitStepToTile(
     if (city.construction) {
       city.construction.supplyCityId = city.id;
     }
+    // Disband the neutral city's privately funded militia on capture; survivors rejoin civilians.
+    if (city.neutralArmy) {
+      city.pop += Math.max(0, city.neutralArmy.personnel);
+      city.neutralArmy = undefined;
+    }
     city.pop = Math.max(500, Math.round(city.pop * 0.85));
     city.policy = {
       ...city.policy,
