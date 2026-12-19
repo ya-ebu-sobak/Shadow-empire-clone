@@ -617,6 +617,9 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       setRoadEdgeTier(roadEdges, cx, cy, ft.x, ft.y, 1);
     }
 
+    // Create the city first so starter infrastructure uses its actual randomized population.
+    const city = makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r);
+
     // Starter private farms scale with the larger starting population.
     const farmTiles = nbs
       .filter(([nx, ny]) => {
@@ -628,7 +631,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
           TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
           TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
       );
-    const starterFarmCount = Math.min(farmTiles.length, Math.max(2, Math.ceil(pop / 15000)));
+    const starterFarmCount = Math.min(farmTiles.length, Math.max(2, Math.ceil(city.pop / 15000)));
     for (let farmIndex = 0; farmIndex < starterFarmCount; farmIndex++) {
       const [fx, fy] = farmTiles[farmIndex];
       const fmt = tiles[fy * width + fx];
@@ -643,7 +646,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
     }
 
-    cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r));
+    cities.push(city);
   });
 
   neutralSpots.forEach(([nx, ny], idx) => {
