@@ -491,21 +491,21 @@ export const DERIVED_RESOURCE_META: Record<
 };
 
 export const RAW_MARKET_PRICES: Record<RawResourceType, number> = {
-  iron: 1.2,
-  timber: 0.9,
-  water: 0.65,
-  coal: 1.2,
-  oil: 1.6,
-  rare: 2.5,
-  uranium: 3.2,
+  iron: 3.6,
+  timber: 2.7,
+  water: 1.95,
+  coal: 3.6,
+  oil: 4.8,
+  rare: 7.5,
+  uranium: 9.6,
 };
 
 export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits'>, number> = {
-  food: 1.5,
-  steel: 2.2,
-  fuel: 2.3,
-  ammo: 2.0,
-  hitech: 3.8,
+  food: 4.5,
+  steel: 6.6,
+  fuel: 6.9,
+  ammo: 6.0,
+  hitech: 11.4,
 };
 
 export const ENERGY_TARIFF_PRICE = 3.2;
@@ -1249,13 +1249,17 @@ export function addResourceCosts(a: ResourceCost, b: ResourceCost): ResourceCost
   };
 }
 
+export const BUILDING_COST_MULT = 2;
+
 export function getMaterialBuildSpec(
   def: { buildTurns: number; cost: ResourceCost; woodCost: ResourceCost },
   material: BuildMaterial
 ): { cost: ResourceCost; buildTurns: number } {
-  return material === 'timber'
-    ? { cost: def.woodCost, buildTurns: def.buildTurns * 3 }
-    : { cost: def.cost, buildTurns: def.buildTurns };
+  const baseCost = material === 'timber' ? def.woodCost : def.cost;
+  return {
+    cost: multiplyResourceCost(baseCost, BUILDING_COST_MULT),
+    buildTurns: material === 'timber' ? def.buildTurns * 3 : def.buildTurns,
+  };
 }
 
 export function getHexUpgradeCost(
@@ -1316,7 +1320,7 @@ export function getHexBuildingInvestedCost(b: HexBuilding): ResourceCost {
   if (b.investedCost) return b.investedCost;
   return multiplyResourceCost(
     HEX_BUILDING_DEFS[b.type].cost,
-    CUMULATIVE_HEX_LEVEL_MULT[b.level]
+    BUILDING_COST_MULT * CUMULATIVE_HEX_LEVEL_MULT[b.level]
   );
 }
 
@@ -1327,7 +1331,10 @@ export function getCityBuildingDemolishRefund(
 ): ResourceCost {
   const arr = city.buildingCosts?.[type];
   const idx = arr ? arr.length - 1 - offset : -1;
-  const base = idx >= 0 && arr ? arr[idx] : CITY_BUILDING_DEFS[type].cost;
+  const base =
+    idx >= 0 && arr
+      ? arr[idx]
+      : multiplyResourceCost(CITY_BUILDING_DEFS[type].cost, BUILDING_COST_MULT);
   return getHalfResourceCost(base);
 }
 
