@@ -125,10 +125,13 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     unit.mv = model.mv;
     unit.attacked = false;
     unit.movedThisTurn = false;
-    unit.ammo = Math.min(
-      MILITIA_SUPPLY_CAP * unit.size / model.fullSize,
-      unit.ammo + Math.max(0, city.privateStock?.derived?.ammo ?? 0)
-    );
+    const ammoCapacity = MILITIA_SUPPLY_CAP * unit.size / model.fullSize;
+    const ammoAvailable = Math.max(0, city.privateStock?.derived?.ammo ?? 0);
+    const ammoReplenished = Math.min(Math.max(0, ammoCapacity - unit.ammo), ammoAvailable);
+    unit.ammo = Number((unit.ammo + ammoReplenished).toFixed(2));
+    if (ammoReplenished > 0 && city.privateStock?.derived) {
+      city.privateStock.derived.ammo = Number((ammoAvailable - ammoReplenished).toFixed(2));
+    }
 
     const regionTiles = new Set(
       state.tiles.filter((t) => t.regionCityId === city.id).map((t) => hexKey(t.x, t.y))
