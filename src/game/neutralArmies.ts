@@ -56,6 +56,14 @@ export function advanceNeutralCityArmies(cities: City[]): void {
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
     let pool = Math.max(0, city.privateEco?.regionalPool ?? 0);
 
+    // Wealth and available labour determine the sustainable garrison size.
+    const wealthFactor = Math.min(1, pool / 1200);
+    const labourCap = workers * 0.25;
+    const populationCap = pop * 0.035;
+    army.targetPersonnel = Math.floor(
+      Math.max(0, Math.min(populationCap, labourCap, pop * (0.006 + wealthFactor * 0.024)))
+    );
+
     // Use the same recipe as the player-facing artisanal ammo action, but
     // operate strictly on this city's private stock and private money.
     // Existing industrial ammo stock takes priority; craft at most one batch
@@ -86,14 +94,6 @@ export function advanceNeutralCityArmies(cities: City[]): void {
         (Math.max(0, city.privateEco.citizenCredits ?? 0) + ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
       );
     }
-
-    // Wealth and available labour determine the sustainable garrison size.
-    const wealthFactor = Math.min(1, pool / 1200);
-    const labourCap = workers * 0.25;
-    const populationCap = pop * 0.035;
-    army.targetPersonnel = Math.floor(
-      Math.max(0, Math.min(populationCap, labourCap, pop * (0.006 + wealthFactor * 0.024)))
-    );
 
     const foodNeed = (army.personnel / 1000) * FOOD_PER_1000;
     const ammoNeed = (army.personnel / 1000) * AMMO_PER_1000;
