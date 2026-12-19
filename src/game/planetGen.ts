@@ -57,7 +57,7 @@ function makeInitialCity(
     ? Math.round(40000 + r() * 10000)
     : Math.round(30000 + r() * 90000);
   // Starting cities receive population-scaled civic infrastructure.
-  const housing = Math.max(0, Math.ceil((pop - 8000) / 8000));
+  const housing = Math.max(0, Math.ceil((pop - 50000) / 50000));
   const cityBuildings = {
     housing,
     hospital: Math.max(1, Math.ceil(pop / 40000)),
