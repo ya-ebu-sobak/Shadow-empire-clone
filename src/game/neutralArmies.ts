@@ -95,7 +95,7 @@ export function advanceNeutralCityArmies(cities: City[]): void {
     }
 
     // Persistent insolvency/starvation causes gradual desertion, not instant deletion.
-    if (army.personnel > 0 && army.unpaidTurns >= DESERTION_DELAY && army.shortageTurns >= DESERTION_DELAY) {
+    if (army.personnel > 0 && (army.unpaidTurns >= DESERTION_DELAY || army.shortageTurns >= DESERTION_DELAY)) {
       const desertions = Math.max(1, Math.ceil(army.personnel * 0.02));
       const returned = Math.min(desertions, army.personnel);
       army.personnel -= returned;
