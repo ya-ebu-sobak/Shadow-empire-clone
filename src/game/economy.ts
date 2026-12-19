@@ -3598,6 +3598,16 @@ export function computeFactionEconomy(
     const st = Math.min(availPubTimber, remHeat - pt);
     remHeat = Math.max(0, remHeat - (pt + st));
 
+    // Tier 1+ cities may burn coal as a fallback when timber is insufficient.
+    if (tier >= 1 && remHeat > 0.01) {
+      const extraCoalWanted = remHeat / 1.4;
+      const pc2 = Math.min(availPrivCoal, extraCoalWanted);
+      const sc2 = Math.min(availPubCoal, extraCoalWanted - pc2);
+      privCoalUsed += pc2;
+      pubCoalUsed += sc2;
+      remHeat = Math.max(0, remHeat - (pc2 + sc2) * 1.4);
+    }
+
     addCityCons(c.id, 'private', 'coal', privCoalUsed);
     addCityCons(c.id, 'public', 'coal', pubCoalUsed, 'Отопление городов');
     addCityCons(c.id, 'private', 'timber', pt);
