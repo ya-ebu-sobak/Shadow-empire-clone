@@ -187,7 +187,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       continue;
     }
     if (!urgent && !favorable) continue;
-    const retreat = urgent && ownStrength < threat.strength * 0.75;
+    const retreat = urgent && ownStrength < threat.strength * 0.85;
 
     // Move only to reachable, unoccupied hexes within this exact region.
     const reach = computeUnitReach(state, unit, detection);
@@ -202,7 +202,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       const enemyDistance = hexDistance(x, y, threat.unit.x, threat.unit.y, state.width);
       const cityDistance = hexDistance(city.x, city.y, x, y, state.width);
       const score = retreat
-        ? -cityDistance + remaining * 0.01
+        ? cityDistance - remaining * 0.01
         : enemyDistance + cityDistance * 0.08 + remaining * 0.01;
       if (!best || score < best.score) best = { x, y, score, remaining };
     }
