@@ -6114,7 +6114,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       (s, t) => s + t.buildings.filter((b) => b.type === 'farm').length,
       0
     );
-    while (estFoodProd < foodNeed * 1.05 && farmCount < 3) {
+    while (estFoodProd < foodNeed * 1.05 && farmCount < Math.ceil(city.pop / 10000) * 3) {
       const farmTile = getFreeTiles()
         .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0 && !t.deposit)
         .sort((a, b) => {
@@ -6153,7 +6153,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
           ).length,
         0
       );
-      while (estWaterProd < waterNeed * 1.05 && waterCount < 2) {
+      while (estWaterProd < waterNeed * 1.05 && waterCount < Math.ceil(city.pop / 25000) * 2) {
         const free = getFreeTiles().sort((a, b) => distToCity(a) - distToCity(b));
         const glacierTile = free.find((t) => t.terrain === 7);
         const pumpTile = free.find((t) => getWaterPumpSource(state, t, riverSet) !== null);
