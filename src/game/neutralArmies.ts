@@ -54,7 +54,7 @@ export function advanceNeutralCityArmies(cities: City[]): void {
     const army = ensureArmy(city);
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
-    const pool = Math.max(0, city.privateEco?.regionalPool ?? 0);
+    let pool = Math.max(0, city.privateEco?.regionalPool ?? 0);
 
     // Use the same recipe as the player-facing artisanal ammo action, but
     // operate strictly on this city's private stock and private money.
@@ -81,6 +81,7 @@ export function advanceNeutralCityArmies(cities: City[]): void {
       city.privateEco.regionalPool = Number(
         (city.privateEco.regionalPool - ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
       );
+      pool = city.privateEco.regionalPool;
       city.privateEco.citizenCredits = Number(
         (Math.max(0, city.privateEco.citizenCredits ?? 0) + ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
       );
