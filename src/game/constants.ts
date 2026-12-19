@@ -43,7 +43,7 @@ export const DEEP_EXTRACTOR_YIELD: Partial<Record<RawResourceType, number>> = {
 };
 
 export const MAX_HEX_LEVEL: HexBuildingLevel = 7;
-export const BASE_HEX_BUILDING_WORKERS = 500;
+export const BASE_HEX_BUILDING_WORKERS = 1000;
 export const RAW_RESOURCE_BUILDING_WORKER_MULT = 2;
 export const UPGRADE_WORKFORCE_EFFICIENCY = 1.15;
 export const HEX_LEVEL_WORKERS: Record<HexBuildingLevel, number> = {
@@ -151,7 +151,7 @@ export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
   'deep_extractor',
 ];
 
-export const WORKERS_PER_CITY_BUILDING = 450;
+export const WORKERS_PER_CITY_BUILDING = 900;
 export const WORKFORCE_PARTICIPATION = 0.72;
 export const BASE_PRIVATE_WAGE = 22; // Credits per 1,000 private workers per turn
 export const PUBLIC_WAGE_STEPS = [0, 5, 10, 15, 20, 25, 30, 40, 50] as const;
