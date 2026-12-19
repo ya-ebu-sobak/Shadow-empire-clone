@@ -58,7 +58,6 @@ function createMilitiaUnit(state: GameState, city: City, model: UnitModel): Unit
   if (!spawn) return null;
 
   const size = Math.max(1, Math.floor(city.neutralArmy?.personnel ?? 0));
-  const cap = Number((model.supplyCapacity * size / model.fullSize).toFixed(2));
   const unit: Unit = {
     id: state.nextUnitId++,
     modelId: model.id,
@@ -238,6 +237,12 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
         : enemyDistance + cityDistance * 0.08 - remaining * 0.01;
       if (!best || score < best.score) best = { x, y, score, remaining };
     }
-    if (best) helpers.moveUnit(state, unit, best.x, best.y, best.remaining);
+    if (best) {
+      const previousKey = hexKey(unit.x, unit.y);
+      if (helpers.moveUnit(state, unit, best.x, best.y, best.remaining)) {
+        occupied.delete(previousKey);
+        occupied.add(hexKey(unit.x, unit.y));
+      }
+    }
   }
 }
