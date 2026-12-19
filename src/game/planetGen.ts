@@ -345,17 +345,37 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   const polarRows = Math.max(1, Math.round(height * 0.14));
   const northY = Math.max(3, polarRows + 1);
   const southY = Math.min(height - 4, height - polarRows - 2);
-  const xQuarter = Math.floor(width * 0.25);
-  const xThreeQuarter = Math.floor(width * 0.75);
-  const capitals: [number, number][] = [
-    [xQuarter, northY],
-    [xThreeQuarter, southY],
-    [xThreeQuarter, northY],
-    [xQuarter, southY],
-  ];
-  const activeCaps = capitals.slice(0, config.players);
   const r = createRng(config.seed);
   const scale = (width * height) / 330;
+
+  // Pick seeded-random capital positions, keeping factions reasonably far apart.
+  const capitalCandidates: [number, number][] = [];
+  for (let y = northY; y <= southY; y++) {
+    for (let x = 0; x < width; x++) capitalCandidates.push([x, y]);
+  }
+  for (let i = capitalCandidates.length - 1; i > 0; i--) {
+    const j = Math.floor(r() * (i + 1));
+    [capitalCandidates[i], capitalCandidates[j]] = [capitalCandidates[j], capitalCandidates[i]];
+  }
+  const capitals: [number, number][] = [];
+  const minCapitalDistance = Math.max(4, Math.floor(Math.min(width, height) * 0.3));
+  for (const candidate of capitalCandidates) {
+    if (capitals.every(([x, y]) =>
+      hexDistance(x, y, candidate[0], candidate[1], width) >= minCapitalDistance
+    )) {
+      capitals.push(candidate);
+      if (capitals.length >= config.players) break;
+    }
+  }
+  // Small maps may not fit all factions at the preferred distance.
+  while (capitals.length < config.players) {
+    const candidate = capitalCandidates.find(([x, y]) =>
+      !capitals.some(([cx, cy]) => cx === x && cy === y)
+    );
+    if (!candidate) break;
+    capitals.push(candidate);
+  }
+  const activeCaps = capitals;
 
   const smooth = (arr: number[]) =>
     arr.map((v, idx) => {
