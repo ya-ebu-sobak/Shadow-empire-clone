@@ -629,8 +629,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       return !!tile &&
         TERRAIN_MOVE_COST[tile.terrain] < 9 &&
         tile.terrain !== 7 &&
-        tile.buildings.length === 0 &&
-        !tile.regionCityId;
+        tile.buildings.length === 0;
     };
     const getValidFarmConnector = (fx: number, fy: number): [number, number] | undefined =>
       getCommonNeighbors(cx, cy, fx, fy, width, height)
