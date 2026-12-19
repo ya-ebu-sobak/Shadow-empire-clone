@@ -13,6 +13,15 @@ const RECRUIT_STEEL_PER_PERSON = 0.002;
 const MAX_GROWTH_PER_TURN = 100;
 const DESERTION_DELAY = 4;
 
+// Emergency artisanal ammunition: 20 steel + 5 private credits -> 10 ammo.
+// Keep a steel reserve so this fallback does not consume the city's last
+// materials needed by ordinary private production and construction.
+const ARTISANAL_AMMO_OUTPUT = 10;
+const ARTISANAL_AMMO_STEEL_COST = 20;
+const ARTISANAL_AMMO_CREDIT_COST = 5;
+const ARTISANAL_AMMO_STEEL_RESERVE = 20;
+
+
 function ensureArmy(city: City): NeutralCityArmy {
   if (!city.neutralArmy) {
     city.neutralArmy = {
@@ -46,6 +55,36 @@ export function advanceNeutralCityArmies(cities: City[]): void {
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
     const pool = Math.max(0, city.privateEco?.regionalPool ?? 0);
+
+    // Use the same recipe as the player-facing artisanal ammo action, but
+    // operate strictly on this city's private stock and private money.
+    // Existing industrial ammo stock takes priority; craft at most one batch
+    // per turn and only from steel above a conservative reserve.
+    const ammoStock = Math.max(0, city.privateStock.derived.ammo ?? 0);
+    const steelStock = Math.max(0, city.privateStock.derived.steel ?? 0);
+    const expectedRecruit = Math.floor(
+      Math.min(MAX_GROWTH_PER_TURN, Math.max(0, army.targetPersonnel - army.personnel), pop, workers * 0.08)
+    );
+    const ammoReserve = (army.personnel / 1000) * AMMO_PER_1000 +
+      expectedRecruit * RECRUIT_AMMO_PER_PERSON;
+    if (
+      ammoStock + 1e-6 < ammoReserve &&
+      steelStock >= ARTISANAL_AMMO_STEEL_COST + ARTISANAL_AMMO_STEEL_RESERVE &&
+      city.privateEco.regionalPool + 1e-6 >= ARTISANAL_AMMO_CREDIT_COST
+    ) {
+      city.privateStock.derived.steel = Number(
+        (steelStock - ARTISANAL_AMMO_STEEL_COST).toFixed(2)
+      );
+      city.privateStock.derived.ammo = Number(
+        (ammoStock + ARTISANAL_AMMO_OUTPUT).toFixed(2)
+      );
+      city.privateEco.regionalPool = Number(
+        (city.privateEco.regionalPool - ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
+      );
+      city.privateEco.citizenCredits = Number(
+        (Math.max(0, city.privateEco.citizenCredits ?? 0) + ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
+      );
+    }
 
     // Wealth and available labour determine the sustainable garrison size.
     const wealthFactor = Math.min(1, pool / 1200);
