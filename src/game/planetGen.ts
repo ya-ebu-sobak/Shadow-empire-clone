@@ -628,6 +628,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       const tile = tiles[my * width + mx];
       return !!tile &&
         TERRAIN_MOVE_COST[tile.terrain] < 9 &&
+        tile.terrain !== 4 &&
+        tile.terrain !== 6 &&
         tile.terrain !== 7 &&
         tile.buildings.length === 0;
     };
