@@ -1924,6 +1924,32 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     </div>
                   </div>
 
+                  {city.owner === -1 && city.neutralArmy && (
+                    <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-[#E6EDF3]">Частная городская милиция</span>
+                        <span className="font-mono-tabular text-[#E6EDF3]">
+                          {formatPop(city.neutralArmy.personnel)} чел.
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-[10px] text-[#8B98A8] font-mono-tabular">
+                        <span>Целевая численность</span>
+                        <span>{formatPop(city.neutralArmy.targetPersonnel)}</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 text-[10px] font-mono-tabular">
+                        <div><span className="text-[#8B98A8]">Еда </span>{city.neutralArmy.lastFoodUse.toFixed(1)}</div>
+                        <div><span className="text-[#8B98A8]">БК </span>{city.neutralArmy.lastAmmoUse.toFixed(1)}</div>
+                        <div><span className="text-[#8B98A8]">ЗП </span>{city.neutralArmy.lastWages.toFixed(1)}</div>
+                      </div>
+                      {(city.neutralArmy.unpaidTurns >= 2 || city.neutralArmy.shortageTurns >= 2) && (
+                        <div className="text-[10px] text-[#F59E0B]">
+                          {city.neutralArmy.unpaidTurns >= 2 ? `Задержка выплат: ${city.neutralArmy.unpaidTurns} хода. ` : ''}
+                          {city.neutralArmy.shortageTurns >= 2 ? `Нехватка снабжения: ${city.neutralArmy.shortageTurns} хода.` : ''}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Regional Social Stats: Health, Safety, Entertainment */}
                   <div className="grid grid-cols-3 gap-1.5 text-[11px]">
                     <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5 space-y-1">
