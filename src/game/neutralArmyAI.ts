@@ -107,7 +107,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
   for (const city of state.cities) {
     if (city.owner !== -1 || !city.neutralArmy) continue;
     const army = city.neutralArmy;
-    let unit = army.unitId === undefined
+    let unit: Unit | undefined = army.unitId === undefined
       ? undefined
       : state.units.find((u) => u.id === army.unitId && u.owner === -1);
 
@@ -116,7 +116,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       army.unitId = undefined;
       unit = undefined;
     }
-    if (!unit && army.personnel > 0) unit = createMilitiaUnit(state, city, model);
+    if (!unit && army.personnel > 0) unit = createMilitiaUnit(state, city, model) ?? undefined;
     if (!unit) continue;
 
     // The economic militia headcount remains authoritative; combat losses are
