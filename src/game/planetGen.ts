@@ -624,10 +624,22 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         }
       }
     }
+    const isValidRoadConnector = (mx: number, my: number): boolean => {
+      const tile = tiles[my * width + mx];
+      return !!tile &&
+        TERRAIN_MOVE_COST[tile.terrain] < 9 &&
+        tile.terrain !== 7 &&
+        tile.buildings.length === 0 &&
+        !tile.regionCityId;
+    };
+    const getValidFarmConnector = (fx: number, fy: number): [number, number] | undefined =>
+      getCommonNeighbors(cx, cy, fx, fy, width, height)
+        .find(([mx, my]) => isValidRoadConnector(mx, my));
     const farmTiles = [...farmCandidateMap.values()]
       .filter(([fx, fy]) => {
         const tile = tiles[fy * width + fx];
-        return tile && tile.buildings.length === 0 && TERRAIN_FERTILITY[tile.terrain] > 0;
+        if (!tile || tile.buildings.length > 0 || TERRAIN_FERTILITY[tile.terrain] <= 0) return false;
+        return hexDistance(cx, cy, fx, fy, width) === 1 || !!getValidFarmConnector(fx, fy);
       })
       .sort((a, b) => {
         const dist = hexDistance(cx, cy, a[0], a[1], width) - hexDistance(cx, cy, b[0], b[1], width);
@@ -646,17 +658,18 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         builtTurn: 1,
         ownership: 'private',
       });
-      fmt.road = 1;
       if (hexDistance(cx, cy, fx, fy, width) === 1) {
+        fmt.road = 1;
         setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
       } else {
-        const connector = getCommonNeighbors(cx, cy, fx, fy, width, height)[0];
-        if (connector) {
-          const [mx, my] = connector;
-          tiles[my * width + mx].road = Math.max(tiles[my * width + mx].road, 1) as RoadTier;
-          setRoadEdgeTier(roadEdges, cx, cy, mx, my, 1);
-          setRoadEdgeTier(roadEdges, mx, my, fx, fy, 1);
-        }
+        const connector = getValidFarmConnector(fx, fy);
+        // Farm candidates without a valid connector are filtered out above.
+        if (!connector) continue;
+        const [mx, my] = connector;
+        tiles[my * width + mx].road = Math.max(tiles[my * width + mx].road, 1) as RoadTier;
+        fmt.road = 1;
+        setRoadEdgeTier(roadEdges, cx, cy, mx, my, 1);
+        setRoadEdgeTier(roadEdges, mx, my, fx, fy, 1);
       }
     }
 
