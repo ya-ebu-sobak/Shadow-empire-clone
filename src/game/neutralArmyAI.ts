@@ -90,10 +90,18 @@ function createMilitiaUnit(state: GameState, city: City, model: UnitModel): Unit
 
 function unitStrength(state: GameState, unit: Unit): number {
   const model = getUnitModel(state, unit);
+  const tile = state.tiles[unit.y * state.width + unit.x];
+  const terrainDefense =
+    tile?.terrain === 4 ? 1.35 :
+    tile?.terrain === 6 ? 1.25 :
+    tile?.terrain === 3 ? 1.18 :
+    tile?.terrain === 2 ? 1.12 : 1;
+  const entrenchment = 1 + Math.max(0, unit.entrenchment) * 0.06;
   return Math.max(0.01, unit.size) *
     (model.softAtk + model.hardAtk + model.softDef + model.hardDef) *
     Math.max(0.1, unit.morale / 100) *
-    Math.max(0.1, unit.readiness / 100);
+    Math.max(0.1, unit.readiness / 100) *
+    terrainDefense * entrenchment;
 }
 
 /**
@@ -137,12 +145,14 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       state.tiles.filter((t) => t.regionCityId === city.id).map((t) => hexKey(t.x, t.y))
     );
     if (!regionTiles.has(hexKey(unit.x, unit.y))) {
-      const safe = [ [city.x, city.y] as [number, number],
-        ...getNeighbors(city.x, city.y, state.width, state.height)
-      ].find(([x, y]) => regionTiles.has(hexKey(x, y)) &&
-        !state.units.some((u) => u.id !== unit!.id && u.carriedBy === null && u.x === x && u.y === y));
-      if (safe) { unit.x = safe[0]; unit.y = safe[1]; }
-      else continue;
+      // A changed border can leave a militia unit outside its new area of
+      // responsibility. Disband and reform it inside the current region;
+      // never let it operate beyond the live border.
+      state.units = state.units.filter((u) => u.id !== unit!.id);
+      army.unitId = undefined;
+      unit = createMilitiaUnit(state, city, model) ?? undefined;
+      if (!unit) continue;
+      unit.mv = model.mv;
     }
 
     const enemies = state.units.filter((enemy) => {
@@ -167,15 +177,17 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     const favorable = ownStrength >= threat.strength * MIN_ATTACK_RATIO;
     const range = getUnitModel(state, unit).range;
 
+    const attackThreshold = urgent ? 0.85 : 1.15;
     if (
       threat.distance <= range &&
       unit.ammo > 0.01 &&
-      (urgent || ownStrength >= threat.strength * 1.15)
+      ownStrength >= threat.strength * attackThreshold
     ) {
       helpers.resolveAttack(state, unit.id, threat.unit.id);
       continue;
     }
     if (!urgent && !favorable) continue;
+    const retreat = urgent && ownStrength < threat.strength * 0.75;
 
     // Move only to reachable, unoccupied hexes within this exact region.
     const reach = computeUnitReach(state, unit, detection);
@@ -189,7 +201,9 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       if (!path || path.some(([px, py]) => !regionTiles.has(hexKey(px, py)))) continue;
       const enemyDistance = hexDistance(x, y, threat.unit.x, threat.unit.y, state.width);
       const cityDistance = hexDistance(city.x, city.y, x, y, state.width);
-      const score = enemyDistance + cityDistance * 0.08 + remaining * 0.01;
+      const score = retreat
+        ? -cityDistance + remaining * 0.01
+        : enemyDistance + cityDistance * 0.08 + remaining * 0.01;
       if (!best || score < best.score) best = { x, y, score, remaining };
     }
     if (best) helpers.moveUnit(state, unit, best.x, best.y, best.remaining);
