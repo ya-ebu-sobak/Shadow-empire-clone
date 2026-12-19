@@ -793,7 +793,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   };
 
   // Keep guaranteed starter water deposits; mineral deposits are placed uniformly at random.
-  const starterResources: RawResourceType[] = ['water'];
+  const starterWaterIndex = 1;
   for (const [cx, cy] of activeCaps) {
     const ring: [number, number][] = [];
     for (let y = 0; y < height; y++) {
@@ -806,12 +806,11 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       const j = Math.floor(r() * (i + 1));
       [ring[i], ring[j]] = [ring[j], ring[i]];
     }
-    starterResources.forEach((resType, idx) => {
-      const spot = ring[idx];
-      if (!spot) return;
-      const tile = tiles[spot[1] * width + spot[0]];
-      tile.deposit = makeDeposit(resType, tile.terrain, r, 2);
-    });
+    const waterSpot = ring[starterWaterIndex];
+    if (waterSpot) {
+      const tile = tiles[waterSpot[1] * width + waterSpot[0]];
+      tile.deposit = makeDeposit('water', tile.terrain, r, 2);
+    }
   }
 
   const spawnCount = (base: number) => Math.max(1, Math.round(base * scale));
