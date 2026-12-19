@@ -1400,6 +1400,13 @@ export function reclaimTerritory(state: GameState): void {
     const cityTile = tiles[city.y * width + city.x];
     if (!cityTile || cityTile.owner < 0) continue;
     const newOwner = cityTile.owner;
+    const disbandedMilitia = Math.max(0, city.neutralArmy?.personnel ?? 0);
+    const militiaUnitId = city.neutralArmy?.unitId;
+    if (militiaUnitId !== undefined) {
+      state.units = state.units.filter((u) => u.id !== militiaUnitId);
+    }
+    city.neutralArmy = undefined;
+    city.pop = Math.max(500, Math.round(city.pop * 0.85)) + disbandedMilitia;
     city.owner = newOwner;
     city.pendingDemolishes = {};
     if (city.construction) {

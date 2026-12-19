@@ -286,6 +286,18 @@ export interface CargoShipment {
   unitPriceCredits?: number;
 }
 
+export interface NeutralCityArmy {
+  personnel: number;
+  targetPersonnel: number;
+  unpaidTurns: number;
+  shortageTurns: number;
+  lastFoodUse: number;
+  lastAmmoUse: number;
+  lastWages: number;
+  /** Tactical Unit representing this city's militia in the shared combat system. */
+  unitId?: number;
+}
+
 export interface City {
   id: string;
   name: string;
@@ -321,6 +333,7 @@ export interface City {
   buildingRates?: Partial<Record<CityBuildingType, number>>;
   buildingCosts?: Partial<Record<CityBuildingType, ResourceCost[]>>;
   pendingDemolishes?: Partial<Record<CityBuildingType, number>>;
+  neutralArmy?: NeutralCityArmy;
   construction: CityConstructionProject | null;
 }
 

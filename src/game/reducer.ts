@@ -90,10 +90,12 @@ import {
   getCityPrivateCapacity,
   getCityPublicCapacity,
   getUnitHeadcount,
+  assignRegions,
   reclaimTerritory,
   syncFactionStockpilesFromCities,
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
+import { advanceNeutralCityArmyAI } from './neutralArmyAI';
 import {
   ensureLootRegionsAndGangs,
   maybeSpawnWildRaider,
@@ -1079,6 +1081,17 @@ function applyResolvedBattle(
   if (res.defenderDisbanded) removed.add(def.id);
   handleRemovedUnits(next, removed);
 
+  // Keep the neutral city's economic headcount synchronized with tactical losses,
+  // regardless of which side initiated the battle.
+  for (const id of [atkId, defId]) {
+    const city = next.cities.find((c) => c.neutralArmy?.unitId === id);
+    if (city?.neutralArmy) {
+      const survivor = next.units.find((u) => u.id === id && u.owner === -1);
+      city.neutralArmy.personnel = survivor ? Math.max(0, Math.floor(survivor.size)) : 0;
+      if (!survivor) city.neutralArmy.unitId = undefined;
+    }
+  }
+
   next.lastBattleReport = res.report;
   next.nextReportId = (next.nextReportId ?? 1) + 1;
 
@@ -1221,7 +1234,14 @@ function moveUnitStepToTile(
     if (city.construction) {
       city.construction.supplyCityId = city.id;
     }
-    city.pop = Math.max(500, Math.round(city.pop * 0.85));
+    // Disband the neutral city's privately funded militia on capture; survivors rejoin civilians.
+    const disbandedMilitia = Math.max(0, city.neutralArmy?.personnel ?? 0);
+    const militiaUnitId = city.neutralArmy?.unitId;
+    if (militiaUnitId !== undefined) {
+      next.units = next.units.filter((u) => u.id !== militiaUnitId);
+    }
+    city.neutralArmy = undefined;
+    city.pop = Math.max(500, Math.round(city.pop * 0.85)) + disbandedMilitia;
     city.policy = {
       ...city.policy,
       incomeTaxRate: 0,
@@ -3522,6 +3542,14 @@ export function gameReducer(
 
         if (next.turn > turnBefore && next.winner === null) {
           advanceNeutralWorldTurn(next);
+          // Recompute live city regions before neutral forces make decisions.
+          assignRegions(next);
+          advanceNeutralCityArmyAI(next, {
+            moveUnit: moveUnitStepToTile,
+            resolveAttack: (s, atkId, defId) => {
+              applyResolvedBattle(s, atkId, defId, false);
+            },
+          });
           runRaidersTurn(next, {
             computeReach: computeUnitReach,
             moveUnit: moveUnitStepToTile,

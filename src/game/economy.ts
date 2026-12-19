@@ -104,6 +104,7 @@ import type {
 
 import { getUnitModel } from './design';
 import { applyReserveFoodStarvation, getReservesFoodUpkeep } from './reserves';
+import { advanceNeutralCityArmies } from './neutralArmies';
 
 function emptyRaw(): Record<RawResourceType, number> {
   return {
@@ -5948,6 +5949,8 @@ function runNeutralCityEconomy(state: GameState): void {
   }));
   state.cargoShipments = [...otherShipments, ...neutralShipments];
   state.nextShipmentId = Math.max(state.nextShipmentId ?? 1, sim.nextShipmentId ?? 1);
+  // Neutral militias use the resulting private warehouses and pool, never the virtual faction stockpile.
+  advanceNeutralCityArmies(neutralCities);
   // Keep virtual-faction diagnostics out of the player's event log.
 }
 
