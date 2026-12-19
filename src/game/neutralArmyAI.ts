@@ -175,6 +175,11 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     const ownStrength = unitStrength(state, unit);
     const urgent = threat.cityDistance <= 2;
     const favorable = ownStrength >= threat.strength * MIN_ATTACK_RATIO;
+    const foodNeed = (army.personnel / 1000) * 1.8;
+    const ammoNeed = (army.personnel / 1000) * 0.025;
+    const supplied =
+      (foodNeed <= 0.01 || army.lastFoodUse >= foodNeed * 0.75) &&
+      (ammoNeed <= 0.01 || army.lastAmmoUse >= ammoNeed * 0.75);
     const range = getUnitModel(state, unit).range;
 
     const attackThreshold = urgent ? 0.85 : 1.15;
@@ -186,8 +191,8 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       helpers.resolveAttack(state, unit.id, threat.unit.id);
       continue;
     }
-    if (!urgent && !favorable) continue;
-    const retreat = urgent && ownStrength < threat.strength * 0.85;
+    if (!urgent && (!favorable || !supplied)) continue;
+    const retreat = urgent && (ownStrength < threat.strength * 0.85 || !supplied);
 
     // Move only to reachable, unoccupied hexes within this exact region.
     const reach = computeUnitReach(state, unit, detection);
