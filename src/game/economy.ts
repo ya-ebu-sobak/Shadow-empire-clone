@@ -5129,7 +5129,7 @@ function runPrivateInvestmentAI(
     let chosenType: HexBuildingType | null = null;
 
     // Build urgent survival infrastructure (farm, water extractor) before optional upgrades/scavenging.
-    const hasAffordableFarmUpgrade = getUpgradeCandidates(['farm']).some(({ tile, building }) => {
+    const hasAffordableFarmUpgrade = getUpgradeCandidates(['farm']).some(({ building }) => {
       const nextLevel = (building.level + 1) as HexUpgradeLevel;
       const additionalWorkers =
         getHexBuildingWorkers('farm', nextLevel) - getHexBuildingWorkers('farm', building.level);
