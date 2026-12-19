@@ -2079,11 +2079,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   const pubPct = pubCap > 0 ? Math.min(100, Math.round((pubPeak.amount / pubCap) * 100)) : 0;
                   const privPct = privCap > 0 ? Math.min(100, Math.round((privPeak.amount / privCap) * 100)) : 0;
                   const overflowMode = city.overflowMode ?? 'block';
-                  const autoCfg = city.autoOrderConfig ?? {
-                    enabled: true,
-                    criticalTurns: 3,
-                    normalTurns: 2,
-                  };
                   const stats = city.logisticsStats;
                   const flows = economy.cityLogisticsFlows?.[city.id];
                   const inTransitMap = getCityInboundInTransit(state, city.id);
@@ -2222,103 +2217,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           <div className="flex items-center justify-between text-[10px] text-[#64748B]">
                             <span>Пик: {getPhysicalResourceShort(privPeak.resource)}</span>
                             <span className="font-mono-tabular">Всего: {Math.round(privUsed)} ед.</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Auto-Order Policy Controls */}
-                      <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5 text-[11px]">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[#E6EDF3] font-medium">Автоматические заказы</span>
-                          <button
-                            type="button"
-                            disabled={!canEditCity}
-                            onClick={() =>
-                              onDispatch({
-                                type: 'UPDATE_CITY_AUTO_ORDERS',
-                                cityId: city.id,
-                                patch: { enabled: !autoCfg.enabled },
-                              })
-                            }
-                            className={`px-2 py-0.5 rounded border font-mono-tabular text-[10.5px] disabled:opacity-45 ${
-                              autoCfg.enabled
-                                ? 'border-[#22C55E]/60 bg-[#22C55E]/15 text-[#22C55E]'
-                                : 'border-[#2A3441] text-[#8B98A8]'
-                            }`}
-                          >
-                            {autoCfg.enabled ? 'ВКЛ' : 'ВЫКЛ'}
-                          </button>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2 text-[10.5px]">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[#8B98A8]" title="Еда, вода, топливо, боеприпасы">
-                              Крит. (ходов):
-                            </span>
-                            <div className="flex items-center gap-1 font-mono-tabular">
-                              <button
-                                type="button"
-                                disabled={!canEditCity || autoCfg.criticalTurns <= 1}
-                                onClick={() =>
-                                  onDispatch({
-                                    type: 'UPDATE_CITY_AUTO_ORDERS',
-                                    cityId: city.id,
-                                    patch: { criticalTurns: Math.max(1, autoCfg.criticalTurns - 1) },
-                                  })
-                                }
-                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
-                              >
-                                −
-                              </button>
-                              <span className="w-4 text-center text-[#E6EDF3]">{autoCfg.criticalTurns}</span>
-                              <button
-                                type="button"
-                                disabled={!canEditCity || autoCfg.criticalTurns >= 8}
-                                onClick={() =>
-                                  onDispatch({
-                                    type: 'UPDATE_CITY_AUTO_ORDERS',
-                                    cityId: city.id,
-                                    patch: { criticalTurns: Math.min(8, autoCfg.criticalTurns + 1) },
-                                  })
-                                }
-                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
-                              >
-                                +
-                              </button>
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="text-[#8B98A8]">Обычн. (ходов):</span>
-                            <div className="flex items-center gap-1 font-mono-tabular">
-                              <button
-                                type="button"
-                                disabled={!canEditCity || autoCfg.normalTurns <= 1}
-                                onClick={() =>
-                                  onDispatch({
-                                    type: 'UPDATE_CITY_AUTO_ORDERS',
-                                    cityId: city.id,
-                                    patch: { normalTurns: Math.max(1, autoCfg.normalTurns - 1) },
-                                  })
-                                }
-                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
-                              >
-                                −
-                              </button>
-                              <span className="w-4 text-center text-[#E6EDF3]">{autoCfg.normalTurns}</span>
-                              <button
-                                type="button"
-                                disabled={!canEditCity || autoCfg.normalTurns >= 8}
-                                onClick={() =>
-                                  onDispatch({
-                                    type: 'UPDATE_CITY_AUTO_ORDERS',
-                                    cityId: city.id,
-                                    patch: { normalTurns: Math.min(8, autoCfg.normalTurns + 1) },
-                                  })
-                                }
-                                className="w-5 h-5 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35"
-                              >
-                                +
-                              </button>
-                            </div>
                           </div>
                         </div>
                       </div>

@@ -551,6 +551,7 @@ export interface RegionEconomySnapshot {
   birthsEst: number;
   deathsEst: number;
   overcrowdingDeathsEst: number;
+  starvationDeathsEst?: number;
   availableWorkers: number;
   publicJobsNeeded: number;
   privateJobsNeeded: number;
@@ -589,9 +590,20 @@ export interface RegionEconomySnapshot {
   stateRetailCredits: number;
 }
 
+export interface ResourceFlowSubDetail {
+  label: string;
+  amount?: number;
+  valueText?: string;
+  detail?: string;
+  tone?: 'pos' | 'neg' | 'neutral' | 'warn';
+}
+
 export interface ResourceFlowDetail {
   label: string;
   amount: number;
+  subTitle?: string;
+  subDetails?: ResourceFlowSubDetail[];
+  note?: string;
 }
 
 export interface EconomyBreakdown {

@@ -57,3 +57,29 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #3B495B;
 }
+
+@keyframes sticky-ring-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.sticky-ring-rect {
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  transition: stroke 160ms ease, filter 160ms ease;
+}
+
+.sticky-ring-charging {
+  stroke: rgba(230, 237, 243, 0.34);
+  animation: sticky-ring-draw 500ms linear forwards;
+}
+
+.sticky-ring-ready {
+  stroke-dashoffset: 0;
+  stroke: rgba(230, 237, 243, 0.76);
+  filter: drop-shadow(0 0 3px rgba(230, 237, 243, 0.28));
+}

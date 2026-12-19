@@ -39,6 +39,7 @@ import {
   getHexUpgradeTurns,
   getMaterialBuildSpec,
   getPhysicalResourceCategory,
+  getPhysicalResourceName,
   getResourceMarketPrice,
   getRoadBuildSpec,
   getStockpilePhysicalValue,
@@ -96,6 +97,7 @@ import type {
   RegionEconomySnapshot,
   ResourceCost,
   ResourceFlowDetail,
+  ResourceFlowSubDetail,
   RoadTier,
   RuinsDeposit,
   TradableResourceKey,
@@ -2084,14 +2086,68 @@ function createDerivedDetailMap(): Record<DerivedResourceType, Map<string, numbe
   };
 }
 
+interface FlowDetailMeta {
+  subTitle?: string;
+  subDetails?: ResourceFlowSubDetail[];
+  note?: string;
+}
+
 function addFlowDetail(map: Map<string, number>, label: string, amount: number): void {
   if (amount <= 0.01) return;
   map.set(label, (map.get(label) ?? 0) + amount);
 }
 
-function toFlowDetails(map: Map<string, number>): ResourceFlowDetail[] {
+function addFlowSub(
+  subMap: Map<string, Map<string, number>>,
+  label: string,
+  subLabel: string,
+  amount: number
+): void {
+  if (amount <= 0.01 || !label || !subLabel) return;
+  let inner = subMap.get(label);
+  if (!inner) {
+    inner = new Map();
+    subMap.set(label, inner);
+  }
+  inner.set(subLabel, (inner.get(subLabel) ?? 0) + amount);
+}
+
+function toFlowDetails(
+  map: Map<string, number>,
+  metaMap?: Map<string, FlowDetailMeta>,
+  autoSubMap?: Map<string, Map<string, number>>,
+  autoSubTitle?: string
+): ResourceFlowDetail[] {
   return [...map.entries()]
-    .map(([label, amount]) => ({ label, amount: Number(amount.toFixed(1)) }))
+    .map(([label, amount]) => {
+      const rounded = Number(amount.toFixed(1));
+      const meta = metaMap?.get(label);
+      if (meta) {
+        return {
+          label,
+          amount: rounded,
+          ...(meta.subTitle ? { subTitle: meta.subTitle } : {}),
+          ...(meta.subDetails && meta.subDetails.length > 0 ? { subDetails: meta.subDetails } : {}),
+          ...(meta.note ? { note: meta.note } : {}),
+        };
+      }
+      const autoInner = autoSubMap?.get(label);
+      if (autoInner && autoInner.size > 0) {
+        const subDetails: ResourceFlowSubDetail[] = [...autoInner.entries()]
+          .map(([sl, sa]) => ({ label: sl, amount: Number(sa.toFixed(1)) }))
+          .filter((d) => (d.amount ?? 0) > 0)
+          .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+        if (subDetails.length > 0) {
+          return {
+            label,
+            amount: rounded,
+            subTitle: autoSubTitle ?? 'По городам',
+            subDetails,
+          };
+        }
+      }
+      return { label, amount: rounded };
+    })
     .filter((d) => d.amount > 0)
     .sort((a, b) => b.amount - a.amount);
 }
@@ -2264,10 +2320,41 @@ export function computeFactionEconomy(
   const rawSinkMaps = createRawDetailMap();
   const derivedSourceMaps = createDerivedDetailMap();
   const derivedSinkMaps = createDerivedDetailMap();
+  const rawSourceSubMaps: Record<RawResourceType, Map<string, Map<string, number>>> = {
+    iron: new Map(), coal: new Map(), oil: new Map(), rare: new Map(),
+    timber: new Map(), water: new Map(), uranium: new Map(),
+  };
+  const rawSinkSubMaps: Record<RawResourceType, Map<string, Map<string, number>>> = {
+    iron: new Map(), coal: new Map(), oil: new Map(), rare: new Map(),
+    timber: new Map(), water: new Map(), uranium: new Map(),
+  };
+  const derivedSourceSubMaps: Record<DerivedResourceType, Map<string, Map<string, number>>> = {
+    food: new Map(), fuel: new Map(), steel: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
+  };
+  const derivedSinkSubMaps: Record<DerivedResourceType, Map<string, Map<string, number>>> = {
+    food: new Map(), fuel: new Map(), steel: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
+  };
+  const creditsSourceMeta = new Map<string, FlowDetailMeta>();
+  const creditsSinkMeta = new Map<string, FlowDetailMeta>();
   const energySourceMap = new Map<string, number>();
   const energySinkMap = new Map<string, number>();
   const logisticsSourceMap = new Map<string, number>();
   const logisticsSinkMap = new Map<string, number>();
+  const cityNameById = new Map<string, string>(ownedCities.map((c) => [c.id, c.name]));
+
+  interface TradeLineItem {
+    cityId: string;
+    key: PhysicalResourceKey;
+    qty: number;
+    unitPrice: number;
+    gross: number;
+    tag: string;
+  }
+  const b2pTradeLines: TradeLineItem[] = [];
+  const b2gTradeLines: TradeLineItem[] = [];
+  const autoB2pTradeLines: TradeLineItem[] = [];
+  const ruinsCreditsByLabel = new Map<string, { label: string; amount: number; tiles: { label: string; amount: number }[] }>();
+  const villageTaxByGoodByCity = new Map<string, Map<PhysicalResourceKey, { qty: number; gross: number; tax: number }>>();
 
   const fallbackCityId = ownedCities[0]?.id ?? '';
   const tilesByRegion = new Map<string, HexTile[]>();
@@ -2717,19 +2804,26 @@ export function computeFactionEconomy(
     const fl = getCityFlow(cid);
     const map = ownership === 'private' ? fl.privProd : fl.pubProd;
     map[key] = (map[key] ?? 0) + amt;
+    const cityName = cityNameById.get(cid) ?? cityNameById.get(fallbackCityId) ?? '';
     if (getPhysicalResourceCategory(key) === 'raw') {
       const rk = key as RawResourceType;
       if (ownership === 'private') privateRawProduced[rk] += amt;
       else {
         rawProduced[rk] += amt;
-        if (detailLabel) addFlowDetail(rawSourceMaps[rk], detailLabel, amt);
+        if (detailLabel) {
+          addFlowDetail(rawSourceMaps[rk], detailLabel, amt);
+          if (cityName) addFlowSub(rawSourceSubMaps[rk], detailLabel, cityName, amt);
+        }
       }
     } else {
       const dk = key as Exclude<DerivedResourceType, 'credits'>;
       if (ownership === 'private') privateDerivedProduced[dk] += amt;
       else {
         derivedProduced[dk] += amt;
-        if (detailLabel) addFlowDetail(derivedSourceMaps[dk], detailLabel, amt);
+        if (detailLabel) {
+          addFlowDetail(derivedSourceMaps[dk], detailLabel, amt);
+          if (cityName) addFlowSub(derivedSourceSubMaps[dk], detailLabel, cityName, amt);
+        }
       }
     }
   };
@@ -2745,19 +2839,26 @@ export function computeFactionEconomy(
     const fl = getCityFlow(cid);
     const map = ownership === 'private' ? fl.privCons : fl.pubCons;
     map[key] = (map[key] ?? 0) + amt;
+    const cityName = cityNameById.get(cid) ?? cityNameById.get(fallbackCityId) ?? '';
     if (getPhysicalResourceCategory(key) === 'raw') {
       const rk = key as RawResourceType;
       if (ownership === 'private') privateRawConsumed[rk] += amt;
       else {
         rawConsumed[rk] += amt;
-        if (detailLabel) addFlowDetail(rawSinkMaps[rk], detailLabel, amt);
+        if (detailLabel) {
+          addFlowDetail(rawSinkMaps[rk], detailLabel, amt);
+          if (cityName) addFlowSub(rawSinkSubMaps[rk], detailLabel, cityName, amt);
+        }
       }
     } else {
       const dk = key as Exclude<DerivedResourceType, 'credits'>;
       if (ownership === 'private') privateDerivedConsumed[dk] += amt;
       else {
         derivedConsumed[dk] += amt;
-        if (detailLabel) addFlowDetail(derivedSinkMaps[dk], detailLabel, amt);
+        if (detailLabel) {
+          addFlowDetail(derivedSinkMaps[dk], detailLabel, amt);
+          if (cityName) addFlowSub(derivedSinkSubMaps[dk], detailLabel, cityName, amt);
+        }
       }
     }
   };
@@ -2960,6 +3061,16 @@ export function computeFactionEconomy(
         } else {
           derivedProduced.credits += rec.credits;
           addFlowDetail(derivedSourceMaps.credits, def.name, rec.credits);
+          if (rec.credits > 0.01) {
+            const cName = cityNameById.get(rid) ?? 'Регион';
+            let entry = ruinsCreditsByLabel.get(def.name);
+            if (!entry) {
+              entry = { label: def.name, amount: 0, tiles: [] };
+              ruinsCreditsByLabel.set(def.name, entry);
+            }
+            entry.amount += rec.credits;
+            entry.tiles.push({ label: `${cName} [${t.x},${t.y}]`, amount: Number(rec.credits.toFixed(1)) });
+          }
         }
       }
     } else if (b.type === 'sawmill' && t.terrain === 2) {
@@ -3073,9 +3184,27 @@ export function computeFactionEconomy(
       if (alloc.b2gPurchased[r] > 0.01) {
         addCityProd(c.id, 'public', r, alloc.b2gPurchased[r], 'Закупка у частн. рынка (B2G)');
         addCityCons(c.id, 'public', r, alloc.b2gPurchased[r]);
+        const unitPrice = getResourceMarketPrice('raw', r);
+        b2gTradeLines.push({
+          cityId: c.id,
+          key: r,
+          qty: alloc.b2gPurchased[r],
+          unitPrice,
+          gross: alloc.b2gPurchased[r] * unitPrice,
+          tag: 'ТЭС',
+        });
       }
       if (alloc.b2pPurchased[r] > 0.01) {
         addFlowDetail(rawSinkMaps[r], 'Продано частным ТЭС (B2P)', alloc.b2pPurchased[r]);
+        const unitPrice = getResourceMarketPrice('raw', r);
+        b2pTradeLines.push({
+          cityId: c.id,
+          key: r,
+          qty: alloc.b2pPurchased[r],
+          unitPrice,
+          gross: alloc.b2pPurchased[r] * unitPrice,
+          tag: 'ТЭС',
+        });
       }
     }
     for (const pc of cityPubPwr) {
@@ -3220,9 +3349,27 @@ export function computeFactionEconomy(
       if (industryAlloc.b2gPurchased[r] > 0.01) {
         addCityProd(c.id, 'public', r, industryAlloc.b2gPurchased[r], 'Закупка у частн. рынка (B2G)');
         addCityCons(c.id, 'public', r, industryAlloc.b2gPurchased[r]);
+        const unitPrice = getResourceMarketPrice('raw', r);
+        b2gTradeLines.push({
+          cityId: c.id,
+          key: r,
+          qty: industryAlloc.b2gPurchased[r],
+          unitPrice,
+          gross: industryAlloc.b2gPurchased[r] * unitPrice,
+          tag: 'заводы',
+        });
       }
       if (industryAlloc.b2pPurchased[r] > 0.01) {
         addFlowDetail(rawSinkMaps[r], 'Продано частным заводам (B2P)', industryAlloc.b2pPurchased[r]);
+        const unitPrice = getResourceMarketPrice('raw', r);
+        b2pTradeLines.push({
+          cityId: c.id,
+          key: r,
+          qty: industryAlloc.b2pPurchased[r],
+          unitPrice,
+          gross: industryAlloc.b2pPurchased[r] * unitPrice,
+          tag: 'заводы',
+        });
       }
     }
 
@@ -3459,6 +3606,14 @@ export function computeFactionEconomy(
       b2gRemainingBudget = Math.max(0, b2gRemainingBudget - cost);
       b2gTradeCredits += cost;
       b2gCreditsByCity.set(c.id, (b2gCreditsByCity.get(c.id) ?? 0) + cost);
+      b2gTradeLines.push({
+        cityId: c.id,
+        key: 'food',
+        qty,
+        unitPrice: foodPrice,
+        gross: cost,
+        tag: 'резервы',
+      });
       addCityCons(c.id, 'private', 'food', qty);
       addCityProd(c.id, 'public', 'food', qty, 'Закупка у частн. рынка для резервов (B2G)');
       addCityCons(c.id, 'public', 'food', qty, 'Питание резервов');
@@ -3678,6 +3833,14 @@ export function computeFactionEconomy(
         totalB2GStateSales += cost;
         b2gTradeCredits += cost;
         b2gCreditsByCity.set(c.id, (b2gCreditsByCity.get(c.id) ?? 0) + cost);
+        b2gTradeLines.push({
+          cityId: c.id,
+          key,
+          qty,
+          unitPrice: price,
+          gross: cost,
+          tag: 'дефицит',
+        });
 
         addCityCons(c.id, 'private', key, qty);
         addCityProd(c.id, 'public', key, qty, 'Автозакупка у частников (B2G)');
@@ -3782,6 +3945,16 @@ export function computeFactionEconomy(
         villageVolByCity.set(item.city.id, (villageVolByCity.get(item.city.id) ?? 0) + sold);
         villageTradeBreakdown[key] = Number((villageTradeBreakdown[key] + sold).toFixed(1));
         villageTradeVolume += sold;
+        let vGoods = villageTaxByGoodByCity.get(item.city.id);
+        if (!vGoods) {
+          vGoods = new Map();
+          villageTaxByGoodByCity.set(item.city.id, vGoods);
+        }
+        const prevG = vGoods.get(key) ?? { qty: 0, gross: 0, tax: 0 };
+        prevG.qty += sold;
+        prevG.gross += gross;
+        prevG.tax += gross * (item.city.policy.salesTaxRate / 100);
+        vGoods.set(key, prevG);
       }
     }
     for (const c of ownedCities) {
@@ -3941,6 +4114,12 @@ export function computeFactionEconomy(
     privatePoolPayrollDraw: number;
     privatePoolSaveEst: number;
     incomeTaxCollected: number;
+    spendScale: number;
+    collectScale: number;
+    actualCityEBill: number;
+    actualCityLBill: number;
+    cityEnergyShare: number;
+    cityLogisticsShare: number;
   }
 
   const settleMonetaryPass = (payRatio: number) => {
@@ -3953,6 +4132,7 @@ export function computeFactionEconomy(
         citizenSpending: number;
         salesTaxCollected: number;
         stateRetailCredits: number;
+        spendScale: number;
       }
     >();
 
@@ -3995,6 +4175,7 @@ export function computeFactionEconomy(
         citizenSpending,
         salesTaxCollected,
         stateRetailCredits,
+        spendScale,
       });
     }
 
@@ -4104,6 +4285,12 @@ export function computeFactionEconomy(
         privatePoolPayrollDraw,
         privatePoolSaveEst,
         incomeTaxCollected,
+        spendScale: draft.spendScale,
+        collectScale,
+        actualCityEBill,
+        actualCityLBill,
+        cityEnergyShare: energyShare,
+        cityLogisticsShare: logisticsShare,
       });
     }
 
@@ -4189,6 +4376,411 @@ export function computeFactionEconomy(
   addFlowDetail(derivedSinkMaps.credits, 'Закупка частной электроэнергии', monetary.energyPayoutActual);
   addFlowDetail(derivedSinkMaps.credits, 'Закупка частной логистики', monetary.logisticsPayoutActual);
 
+  // Build granular tooltip metadata for all credit income/expense entries
+  const fmtUnit = (n: number) => n.toFixed(n >= 10 ? 1 : 2);
+  const fmtInt = (n: number) => Math.round(n).toLocaleString('ru-RU');
+
+  // 1) Государственная розница населению (by good)
+  {
+    const retailAgg = new Map<PhysicalResourceKey, { qty: number; gross: number; net: number }>();
+    let totalGross = 0;
+    const goodsSpec: Array<{ key: PhysicalResourceKey; qtyOf: (c: City) => number; price: number }> = [
+      { key: 'food', qtyOf: (c) => foodPubDelivByCity.get(c.id) ?? 0, price: getResourceMarketPrice('derived', 'food') },
+      { key: 'water', qtyOf: (c) => waterPubDeliveredByCity.get(c.id) ?? 0, price: getResourceMarketPrice('raw', 'water') },
+      { key: 'coal', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubCoal ?? 0, price: getResourceMarketPrice('raw', 'coal') },
+      { key: 'timber', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubTimber ?? 0, price: getResourceMarketPrice('raw', 'timber') },
+      { key: 'fuel', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubFuel ?? 0, price: getResourceMarketPrice('derived', 'fuel') },
+    ];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m || m.spendScale <= 0) continue;
+      const taxFactor = 1 - c.policy.salesTaxRate / 100;
+      for (const g of goodsSpec) {
+        const rawQty = g.qtyOf(c);
+        const qty = rawQty * m.spendScale;
+        if (qty <= 0.01) continue;
+        const gross = qty * g.price;
+        const net = gross * taxFactor;
+        totalGross += gross;
+        const cur = retailAgg.get(g.key) ?? { qty: 0, gross: 0, net: 0 };
+        cur.qty += qty;
+        cur.gross += gross;
+        cur.net += net;
+        retailAgg.set(g.key, cur);
+      }
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...retailAgg.entries()]
+      .map(([key, v]) => {
+        const unitNet = v.qty > 0 ? v.net / v.qty : 0;
+        return {
+          label: getPhysicalResourceName(key),
+          amount: Number(v.net.toFixed(1)),
+          detail: `${v.qty.toFixed(1)} ед · ${fmtUnit(unitNet)} Кр/ед`,
+          tone: 'pos' as const,
+        };
+      })
+      .filter((d) => (d.amount ?? 0) > 0)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      const taxDiff = Math.max(0, totalGross - monetary.totalStateRetailPool);
+      creditsSourceMeta.set('Госрозница населению', {
+        subTitle: 'Проданные товары (чист. выручка)',
+        subDetails,
+        note: taxDiff > 0.05
+          ? `Брутто: ${totalGross.toFixed(1)} Кр · торговый налог учтён отдельно (−${taxDiff.toFixed(1)} Кр)`
+          : 'Доход за единицу указан после вычета торгового налога',
+      });
+    }
+  }
+
+  // 2) Подоходный налог (by source + city rates)
+  {
+    let taxFromPubWages = 0;
+    let basePubWages = 0;
+    let taxFromPrivWages = 0;
+    let basePrivWages = 0;
+    let taxFromDivs = 0;
+    let baseDivs = 0;
+    const rateParts: string[] = [];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m) continue;
+      const r = c.policy.incomeTaxRate / 100;
+      taxFromPubWages += m.publicWagesCost * r;
+      basePubWages += m.publicWagesCost;
+      taxFromPrivWages += m.privateWagesPaid * r;
+      basePrivWages += m.privateWagesPaid;
+      taxFromDivs += m.privateDividends * r;
+      baseDivs += m.privateDividends;
+      rateParts.push(`${c.name}: ${c.policy.incomeTaxRate}%`);
+    }
+    const subDetails: ResourceFlowSubDetail[] = [
+      { label: 'С зарплат госсектора', amount: Number(taxFromPubWages.toFixed(1)), detail: `база ${basePubWages.toFixed(1)} Кр`, tone: 'pos' as const },
+      { label: 'С зарплат частного сектора', amount: Number(taxFromPrivWages.toFixed(1)), detail: `база ${basePrivWages.toFixed(1)} Кр`, tone: 'pos' as const },
+      { label: 'С дивидендов бизнеса', amount: Number(taxFromDivs.toFixed(1)), detail: `база ${baseDivs.toFixed(1)} Кр`, tone: 'pos' as const },
+    ].filter((d) => (d.amount ?? 0) > 0).sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSourceMeta.set('Подоходный налог', {
+        subTitle: 'По источникам дохода граждан',
+        subDetails,
+        note: `Ставки: ${rateParts.join(', ')}`,
+      });
+    }
+  }
+
+  // 3) Торговый налог (by good for retail & village trade)
+  {
+    const salesAgg = new Map<string, { label: string; qty: number; gross: number; tax: number }>();
+    const pushSales = (id: string, label: string, qty: number, gross: number, tax: number) => {
+      if (tax <= 0.01) return;
+      const cur = salesAgg.get(id) ?? { label, qty: 0, gross: 0, tax: 0 };
+      cur.qty += qty;
+      cur.gross += gross;
+      cur.tax += tax;
+      salesAgg.set(id, cur);
+    };
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m) continue;
+      const rate = c.policy.salesTaxRate / 100;
+      const hd = cityHeatingDeliv.get(c.id)!;
+      const retailItems: Array<[PhysicalResourceKey, number]> = [
+        ['food', ((foodPrivSoldByCity.get(c.id) ?? 0) + (foodPubDelivByCity.get(c.id) ?? 0)) * m.spendScale],
+        ['water', ((waterPrivSoldByCity.get(c.id) ?? 0) + (waterPubDeliveredByCity.get(c.id) ?? 0)) * m.spendScale],
+        ['coal', (hd.privCoal + hd.pubCoal) * m.spendScale],
+        ['timber', (hd.privTimber + hd.pubTimber) * m.spendScale],
+        ['fuel', (hd.privFuel + hd.pubFuel) * m.spendScale],
+      ];
+      for (const [k, qty] of retailItems) {
+        if (qty <= 0.01) continue;
+        const price = getResourceMarketPrice(getPhysicalResourceCategory(k), k);
+        const gross = qty * price;
+        pushSales(`r_${k}`, `Розница: ${getPhysicalResourceName(k)}`, qty, gross, gross * rate);
+      }
+      const vGoods = villageTaxByGoodByCity.get(c.id);
+      if (vGoods) {
+        for (const [k, v] of vGoods.entries()) {
+          pushSales(`v_${k}`, `Деревни: ${getPhysicalResourceName(k)}`, v.qty, v.gross, v.tax);
+        }
+      }
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...salesAgg.values()]
+      .map((v) => ({
+        label: v.label,
+        amount: Number(v.tax.toFixed(1)),
+        detail: `${v.qty.toFixed(1)} ед · ${fmtUnit(v.qty > 0 ? v.tax / v.qty : 0)} Кр/ед`,
+        tone: 'pos' as const,
+      }))
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      const rateParts = ownedCities.map((c) => `${c.name}: ${c.policy.salesTaxRate}%`);
+      creditsSourceMeta.set('Торговый налог', {
+        subTitle: 'По товарным группам',
+        subDetails,
+        note: `Ставки: ${rateParts.join(', ')}`,
+      });
+    }
+  }
+
+  // 4) Продажа сырья/топлива частникам (B2P)
+  if (b2pTradeLines.length > 0) {
+    const agg = new Map<PhysicalResourceKey, { qty: number; credits: number; tags: Set<string> }>();
+    for (const ln of b2pTradeLines) {
+      const scale = monetary.settled.get(ln.cityId)?.collectScale ?? 1;
+      const credits = ln.gross * scale;
+      if (credits <= 0.01) continue;
+      const cur = agg.get(ln.key) ?? { qty: 0, credits: 0, tags: new Set() };
+      cur.qty += ln.qty;
+      cur.credits += credits;
+      cur.tags.add(ln.tag);
+      agg.set(ln.key, cur);
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...agg.entries()]
+      .map(([k, v]) => ({
+        label: getPhysicalResourceName(k),
+        amount: Number(v.credits.toFixed(1)),
+        detail: `${v.qty.toFixed(1)} ед · ${fmtUnit(v.qty > 0 ? v.credits / v.qty : 0)} Кр/ед (${[...v.tags].join(', ')})`,
+        tone: 'pos' as const,
+      }))
+      .filter((d) => (d.amount ?? 0) > 0)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSourceMeta.set('Продажа сырья/топлива частникам (B2P)', {
+        subTitle: 'Продано частным предприятиям',
+        subDetails,
+      });
+    }
+  }
+
+  // 5) Оплата госэнергии частниками
+  if (actualGridBillCredits > 0.01) {
+    const totalPrivNeed = Math.max(
+      1e-6,
+      Array.from(privEnergyNeedByCity.values()).reduce((s, v) => s + v, 0)
+    );
+    const subDetails: ResourceFlowSubDetail[] = [];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m || m.actualCityEBill <= 0.01) continue;
+      const share = (privEnergyNeedByCity.get(c.id) ?? 0) / totalPrivNeed;
+      const units = privBoughtPubEnergy * share;
+      const effRate = units > 0.01 ? m.actualCityEBill / units : ENERGY_TARIFF_PRICE;
+      subDetails.push({
+        label: c.name,
+        amount: Number(m.actualCityEBill.toFixed(1)),
+        detail: `${units.toFixed(1)} ед · ${fmtUnit(effRate)} Кр/ед`,
+        tone: 'pos' as const,
+      });
+    }
+    subDetails.sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSourceMeta.set('Оплата госэнергии частниками', {
+        subTitle: 'По городам',
+        subDetails,
+        note: `Базовый энерготариф: ${fmtUnit(ENERGY_TARIFF_PRICE)} Кр/ед`,
+      });
+    }
+  }
+
+  // 6) Оплата гослуг логистики частниками
+  if (actualLogisticsBillCredits > 0.01) {
+    const totalPrivLisNeed = Math.max(
+      1e-6,
+      Array.from(privLisNeedByCity.values()).reduce((s, v) => s + v, 0)
+    );
+    const subDetails: ResourceFlowSubDetail[] = [];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m || m.actualCityLBill <= 0.01) continue;
+      const share = (privLisNeedByCity.get(c.id) ?? 0) / totalPrivLisNeed;
+      const units = privBoughtPubLis * share;
+      const effRate = units > 0.01 ? m.actualCityLBill / units : LOGISTICS_TARIFF_PRICE;
+      subDetails.push({
+        label: c.name,
+        amount: Number(m.actualCityLBill.toFixed(1)),
+        detail: `${units.toFixed(1)} ед · ${fmtUnit(effRate)} Кр/ед`,
+        tone: 'pos' as const,
+      });
+    }
+    subDetails.sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSourceMeta.set('Оплата гослуг логистики частниками', {
+        subTitle: 'По городам',
+        subDetails,
+        note: `Базовый тариф логистики: ${fmtUnit(LOGISTICS_TARIFF_PRICE)} Кр/ед`,
+      });
+    }
+  }
+
+  // 7) Переработка руин (утилизатор)
+  for (const entry of ruinsCreditsByLabel.values()) {
+    if (entry.tiles.length > 0) {
+      creditsSourceMeta.set(entry.label, {
+        subTitle: 'По точкам утилизации',
+        subDetails: entry.tiles
+          .sort((a, b) => b.amount - a.amount)
+          .map((t) => ({ label: t.label, amount: t.amount, tone: 'pos' as const })),
+      });
+    }
+  }
+
+  // 8) Зарплаты госсектора (by building type)
+  if (monetary.totalPublicWages > 0.01) {
+    const wageByBld = new Map<string, { wages: number; workers: number; count: number }>();
+    for (const c of ownedCities) {
+      const labor = laborByCity.get(c.id)!;
+      const m = monetary.settled.get(c.id);
+      if (!m || m.publicWagesCost <= 0.01 || labor.publicJobsNeeded <= 0) continue;
+      const regTiles = tilesByRegion.get(c.id) ?? [];
+      for (const t of regTiles) {
+        for (const b of t.buildings) {
+          if (b.ownership !== 'public') continue;
+          const rate = getHexBuildingRate(b);
+          if (rate <= 0) continue;
+          const jobs = Math.round(getHexBuildingWorkers(b.type, b.level) * rate);
+          if (jobs <= 0) continue;
+          const share = jobs / labor.publicJobsNeeded;
+          const wage = m.publicWagesCost * share;
+          const workers = jobs * labor.publicWorkforceRatio;
+          const name = HEX_BUILDING_DEFS[b.type].name;
+          const cur = wageByBld.get(name) ?? { wages: 0, workers: 0, count: 0 };
+          cur.wages += wage;
+          cur.workers += workers;
+          cur.count += 1;
+          wageByBld.set(name, cur);
+        }
+      }
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...wageByBld.entries()]
+      .map(([name, v]) => {
+        const per1k = v.workers > 0 ? (v.wages / v.workers) * 1000 : 0;
+        return {
+          label: v.count > 1 ? `${name} ×${v.count}` : name,
+          amount: Number(v.wages.toFixed(1)),
+          detail: `${fmtInt(v.workers)} раб. · ${per1k.toFixed(1)} Кр/1к`,
+          tone: 'neg' as const,
+        };
+      })
+      .filter((d) => (d.amount ?? 0) > 0)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSinkMeta.set('Зарплаты госсектора', {
+        subTitle: 'По типам предприятий',
+        subDetails,
+        note: treasuryPayRatio < 0.999
+          ? `Выплачено ${Math.round(treasuryPayRatio * 100)}% из-за нехватки средств в казне`
+          : undefined,
+      });
+    }
+  }
+
+  // 9) Региональные субсидии (by city)
+  if (monetary.totalSubsidies > 0.01) {
+    const subDetails: ResourceFlowSubDetail[] = ownedCities
+      .map((c) => {
+        const m = monetary.settled.get(c.id);
+        if (!m || m.subsidyCost <= 0.01) return null;
+        return {
+          label: c.name,
+          amount: Number(m.subsidyCost.toFixed(1)),
+          detail: m.subsidyCost + 0.05 < c.policy.subsidyPerTurn ? `из ${c.policy.subsidyPerTurn} Кр` : undefined,
+          tone: 'neg' as const,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSinkMeta.set('Региональные субсидии', {
+        subTitle: 'По городам',
+        subDetails,
+        note: treasuryPayRatio < 0.999
+          ? `Выплачено ${Math.round(treasuryPayRatio * 100)}% из-за нехватки средств в казне`
+          : undefined,
+      });
+    }
+  }
+
+  // 10) Госзакупки у частного сектора (B2G)
+  if (b2gTradeLines.length > 0) {
+    const agg = new Map<PhysicalResourceKey, { qty: number; credits: number; tags: Set<string> }>();
+    for (const ln of b2gTradeLines) {
+      const cur = agg.get(ln.key) ?? { qty: 0, credits: 0, tags: new Set() };
+      cur.qty += ln.qty;
+      cur.credits += ln.gross;
+      cur.tags.add(ln.tag);
+      agg.set(ln.key, cur);
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...agg.entries()]
+      .map(([k, v]) => ({
+        label: getPhysicalResourceName(k),
+        amount: Number(v.credits.toFixed(1)),
+        detail: `${v.qty.toFixed(1)} ед · ${fmtUnit(v.qty > 0 ? v.credits / v.qty : 0)} Кр/ед (${[...v.tags].join(', ')})`,
+        tone: 'neg' as const,
+      }))
+      .filter((d) => (d.amount ?? 0) > 0)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSinkMeta.set('Госзакупки у частн. сектора (B2G)', {
+        subTitle: 'Закупленные товары',
+        subDetails,
+      });
+    }
+  }
+
+  // 11) Закупка частной электроэнергии (by city)
+  if (monetary.energyPayoutActual > 0.01) {
+    const subDetails: ResourceFlowSubDetail[] = [];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m || m.privateEnergyRevenue <= 0.01) continue;
+      const units = pubBoughtPrivEnergy * m.cityEnergyShare;
+      const effRate = units > 0.01 ? m.privateEnergyRevenue / units : ENERGY_TARIFF_PRICE;
+      subDetails.push({
+        label: c.name,
+        amount: Number(m.privateEnergyRevenue.toFixed(1)),
+        detail: `${units.toFixed(1)} ед · ${fmtUnit(effRate)} Кр/ед`,
+        tone: 'neg' as const,
+      });
+    }
+    subDetails.sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSinkMeta.set('Закупка частной электроэнергии', {
+        subTitle: 'Выплаты по городам',
+        subDetails,
+        note: treasuryPayRatio < 0.999
+          ? `Выплачено ${Math.round(treasuryPayRatio * 100)}% (базовый тариф ${fmtUnit(ENERGY_TARIFF_PRICE)} Кр/ед)`
+          : `Тариф: ${fmtUnit(ENERGY_TARIFF_PRICE)} Кр/ед`,
+      });
+    }
+  }
+
+  // 12) Закупка частной логистики (by city)
+  if (monetary.logisticsPayoutActual > 0.01) {
+    const subDetails: ResourceFlowSubDetail[] = [];
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m || m.privateLogisticsRevenue <= 0.01) continue;
+      const units = pubBoughtPrivLis * m.cityLogisticsShare;
+      const effRate = units > 0.01 ? m.privateLogisticsRevenue / units : LOGISTICS_TARIFF_PRICE;
+      subDetails.push({
+        label: c.name,
+        amount: Number(m.privateLogisticsRevenue.toFixed(1)),
+        detail: `${units.toFixed(1)} ед · ${fmtUnit(effRate)} Кр/ед`,
+        tone: 'neg' as const,
+      });
+    }
+    subDetails.sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSinkMeta.set('Закупка частной логистики', {
+        subTitle: 'Выплаты по городам',
+        subDetails,
+        note: treasuryPayRatio < 0.999
+          ? `Выплачено ${Math.round(treasuryPayRatio * 100)}% (базовый тариф ${fmtUnit(LOGISTICS_TARIFF_PRICE)} Кр/ед)`
+          : `Тариф: ${fmtUnit(LOGISTICS_TARIFF_PRICE)} Кр/ед`,
+      });
+    }
+  }
+
   let privateWagesTotal = 0;
   let citizenSpendingTotal = 0;
   let citizenCreditsTotal = 0;
@@ -4225,6 +4817,7 @@ export function computeFactionEconomy(
       birthsEst: soc.demo.births,
       deathsEst: soc.demo.deaths,
       overcrowdingDeathsEst: soc.demo.overcrowdingDeaths,
+      starvationDeathsEst: soc.demo.starvationDeaths,
       availableWorkers: labor.availableWorkers,
       publicJobsNeeded: labor.publicJobsNeeded,
       privateJobsNeeded: labor.privateJobsNeeded,
@@ -4288,6 +4881,17 @@ export function computeFactionEconomy(
   );
   derivedProduced.credits += emissionCreditsTotal;
   addFlowDetail(derivedSourceMaps.credits, 'Денежная эмиссия', emissionCreditsTotal);
+  if (emissionCreditsTotal > 0.01) {
+    creditsSourceMeta.set('Денежная эмиссия', {
+      subTitle: 'Параметры денежной массы',
+      subDetails: [
+        { label: 'Реальный выпуск', valueText: `${realOutputValue.toFixed(1)} Кр`, tone: 'neutral' },
+        { label: 'Целевая ден. масса', valueText: `${targetMoneySupply.toFixed(1)} Кр`, tone: 'neutral' },
+        { label: 'Текущая ден. масса', valueText: `${currentMoneySupply.toFixed(1)} Кр`, tone: 'neutral' },
+        { label: 'Дефицит массы', valueText: `${Math.max(0, targetMoneySupply - currentMoneySupply).toFixed(1)} Кр`, tone: 'warn' },
+      ],
+    });
+  }
 
   // 13. Per-City Automatic State -> Private Sector Sales by Balance % & Stockpile Threshold
   let autoB2pTradeCredits = 0;
@@ -4345,6 +4949,14 @@ export function computeFactionEconomy(
         addCityProd(city.id, 'private', item.key, qty);
         derivedProduced.credits += cost;
         addFlowDetail(derivedSourceMaps.credits, 'Автопродажа ресурсов частникам (B2P)', cost);
+        autoB2pTradeLines.push({
+          cityId: city.id,
+          key: item.key,
+          qty,
+          unitPrice: item.price,
+          gross: cost,
+          tag: city.name,
+        });
         autoB2pTradeCredits += cost;
         cityAutoCost += cost;
       }
@@ -4373,8 +4985,33 @@ export function computeFactionEconomy(
     privateRawProduced[r] = Number(privateRawProduced[r].toFixed(1));
     privateRawConsumed[r] = Number(privateRawConsumed[r].toFixed(1));
     privateRawNet[r] = Number((privateRawProduced[r] - privateRawConsumed[r]).toFixed(1));
-    rawSources[r] = toFlowDetails(rawSourceMaps[r]);
-    rawSinks[r] = toFlowDetails(rawSinkMaps[r]);
+    rawSources[r] = toFlowDetails(rawSourceMaps[r], undefined, rawSourceSubMaps[r], 'По городам');
+    rawSinks[r] = toFlowDetails(rawSinkMaps[r], undefined, rawSinkSubMaps[r], 'По городам');
+  }
+
+  if (autoB2pTradeLines.length > 0) {
+    const agg = new Map<PhysicalResourceKey, { qty: number; credits: number }>();
+    for (const ln of autoB2pTradeLines) {
+      const cur = agg.get(ln.key) ?? { qty: 0, credits: 0 };
+      cur.qty += ln.qty;
+      cur.credits += ln.gross;
+      agg.set(ln.key, cur);
+    }
+    const subDetails: ResourceFlowSubDetail[] = [...agg.entries()]
+      .map(([k, v]) => ({
+        label: getPhysicalResourceName(k),
+        amount: Number(v.credits.toFixed(1)),
+        detail: `${v.qty.toFixed(1)} ед · ${fmtUnit(v.qty > 0 ? v.credits / v.qty : 0)} Кр/ед`,
+        tone: 'pos' as const,
+      }))
+      .filter((d) => (d.amount ?? 0) > 0)
+      .sort((a, b) => (b.amount ?? 0) - (a.amount ?? 0));
+    if (subDetails.length > 0) {
+      creditsSourceMeta.set('Автопродажа ресурсов частникам (B2P)', {
+        subTitle: 'Проданные излишки',
+        subDetails,
+      });
+    }
   }
 
   const derivedNet = emptyDerived();
@@ -4388,8 +5025,18 @@ export function computeFactionEconomy(
     privateDerivedProduced[d] = Number(privateDerivedProduced[d].toFixed(1));
     privateDerivedConsumed[d] = Number(privateDerivedConsumed[d].toFixed(1));
     privateDerivedNet[d] = Number((privateDerivedProduced[d] - privateDerivedConsumed[d]).toFixed(1));
-    derivedSources[d] = toFlowDetails(derivedSourceMaps[d]);
-    derivedSinks[d] = toFlowDetails(derivedSinkMaps[d]);
+    derivedSources[d] = toFlowDetails(
+      derivedSourceMaps[d],
+      d === 'credits' ? creditsSourceMeta : undefined,
+      derivedSourceSubMaps[d],
+      'По городам'
+    );
+    derivedSinks[d] = toFlowDetails(
+      derivedSinkMaps[d],
+      d === 'credits' ? creditsSinkMeta : undefined,
+      derivedSinkSubMaps[d],
+      'По городам'
+    );
   }
 
   return {
