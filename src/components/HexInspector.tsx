@@ -168,6 +168,13 @@ function stepValue<T extends number>(arr: readonly T[], current: number, dir: -1
   return arr[nextIdx];
 }
 
+function formatTurnCount(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  const word = mod10 === 1 && mod100 !== 11 ? 'ход' : mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) ? 'хода' : 'ходов';
+  return `${count} ${word}`;
+}
+
 function statBarColor(val: number): string {
   if (val >= 65) return 'bg-[#22C55E]';
   if (val >= 40) return 'bg-[#F59E0B]';
@@ -1943,8 +1950,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       </div>
                       {(city.neutralArmy.unpaidTurns >= 2 || city.neutralArmy.shortageTurns >= 2) && (
                         <div className="text-[10px] text-[#F59E0B]">
-                          {city.neutralArmy.unpaidTurns >= 2 ? `Задержка выплат: ${city.neutralArmy.unpaidTurns} хода. ` : ''}
-                          {city.neutralArmy.shortageTurns >= 2 ? `Нехватка снабжения: ${city.neutralArmy.shortageTurns} хода.` : ''}
+                          {city.neutralArmy.unpaidTurns >= 2 ? `Задержка выплат: ${formatTurnCount(city.neutralArmy.unpaidTurns)}. ` : ''}
+                          {city.neutralArmy.shortageTurns >= 2 ? `Нехватка снабжения: ${formatTurnCount(city.neutralArmy.shortageTurns)}.` : ''}
                         </div>
                       )}
                     </div>
