@@ -90,6 +90,7 @@ import {
   getCityPrivateCapacity,
   getCityPublicCapacity,
   getUnitHeadcount,
+  assignRegions,
   reclaimTerritory,
   syncFactionStockpilesFromCities,
 } from './logistics';
@@ -3541,6 +3542,8 @@ export function gameReducer(
 
         if (next.turn > turnBefore && next.winner === null) {
           advanceNeutralWorldTurn(next);
+          // Recompute live city regions before neutral forces make decisions.
+          assignRegions(next);
           advanceNeutralCityArmyAI(next, {
             moveUnit: moveUnitStepToTile,
             resolveAttack: (s, atkId, defId) => {
