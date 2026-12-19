@@ -53,16 +53,19 @@ function makeInitialCity(
   isCapital: boolean,
   r: () => number
 ): City {
-  const pop = isCapital ? 14000 : owner === -1 ? Math.round(4500 + r() * 10500) : 6000;
-  // Neutral cities start with infrastructure sized to their population, not random buildings.
+  const pop = isCapital
+    ? Math.round(40000 + r() * 10000)
+    : Math.round(30000 + r() * 90000);
+  // Starting cities receive population-scaled civic infrastructure.
+  const housing = Math.max(0, Math.ceil((pop - 8000) / 8000));
   const neutralBuildings = owner === -1
     ? {
-        housing: pop >= 8500 ? 1 : 0,
-        hospital: pop >= 11000 ? 1 : 0,
-        security_hq: pop >= 9000 ? 1 : 0,
-        entertainment_hub: pop >= 12500 ? 1 : 0,
+        housing,
+        hospital: Math.max(1, Math.ceil(pop / 40000)),
+        security_hq: Math.max(1, Math.ceil(pop / 50000)),
+        entertainment_hub: Math.max(1, Math.ceil(pop / 50000)),
         city_logistics: 1,
-        warehouse: pop >= 10000 ? 1 : 0,
+        warehouse: Math.max(1, Math.ceil(pop / 35000)),
         hitech_fab: 0,
         power_grid: 1,
       }
@@ -133,12 +136,12 @@ function makeInitialCity(
     builtBuildingTurn: 0,
     buildings: isCapital
       ? {
-          housing: 1,
-          hospital: 0,
-          security_hq: 0,
-          entertainment_hub: 0,
+          housing,
+          hospital: 1,
+          security_hq: 1,
+          entertainment_hub: 1,
           city_logistics: 1,
-          warehouse: 0,
+          warehouse: Math.max(1, Math.ceil(pop / 35000)),
           hitech_fab: 0,
           power_grid: 1,
         }
@@ -616,8 +619,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       setRoadEdgeTier(roadEdges, cx, cy, ft.x, ft.y, 1);
     }
 
-    // Starter Private Farm on best adjacent open tile + explicit dirt road to capital only
-    const farmNb = nbs
+    // Starter private farms scale with the larger starting population.
+    const farmTiles = nbs
       .filter(([nx, ny]) => {
         const nt = tiles[ny * width + nx];
         return nt.buildings.length === 0 && TERRAIN_FERTILITY[nt.terrain] > 0;
@@ -626,18 +629,20 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         (a, b) =>
           TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
           TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
-      )[0];
-    if (farmNb) {
-      const fmt = tiles[farmNb[1] * width + farmNb[0]];
+      );
+    const starterFarmCount = Math.min(farmTiles.length, Math.max(2, Math.ceil(pop / 15000)));
+    for (let farmIndex = 0; farmIndex < starterFarmCount; farmIndex++) {
+      const [fx, fy] = farmTiles[farmIndex];
+      const fmt = tiles[fy * width + fx];
       fmt.buildings.push({
-        id: `init-farm-${idx}`,
+        id: `init-farm-${idx}-${farmIndex}`,
         type: 'farm',
         level: 1,
         builtTurn: 1,
         ownership: 'private',
       });
       fmt.road = 1;
-      setRoadEdgeTier(roadEdges, cx, cy, fmt.x, fmt.y, 1);
+      setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
     }
 
     cities.push(makeInitialCity(capId, generateCityName(r, idx, true), cx, cy, idx, true, r));
