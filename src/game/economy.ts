@@ -795,6 +795,8 @@ export function formatPop(n: number): string {
 
 export function computeCityCivTier(city: City): CivTier {
   const b = city.buildings;
+  // Civilization tier reflects built infrastructure, not a moving
+  // population denominator: demographic growth alone must never demote a city.
   const total =
     b.housing +
     b.hospital +
@@ -809,10 +811,25 @@ export function computeCityCivTier(city: City): CivTier {
     (b.security_hq > 0 ? 1 : 0) +
     (b.entertainment_hub > 0 ? 1 : 0);
 
-  if (total >= 9 && b.hitech_fab >= 1 && socialDistinct === 3) return 3;
-  if (total >= 6 && socialDistinct >= 2) return 2;
-  if (total >= 4 && socialDistinct >= 1) return 1;
-  return 0;
+  const meetsTier = (tier: CivTier, thresholdScale: number): boolean => {
+    if (tier === 3) return total >= 9 * thresholdScale && b.hitech_fab >= 1 && socialDistinct === 3;
+    if (tier === 2) return total >= 6 * thresholdScale && socialDistinct >= 2;
+    if (tier === 1) return total >= 4 * thresholdScale && socialDistinct >= 1;
+    return true;
+  };
+
+  let calculatedTier: CivTier = 0;
+  if (meetsTier(3, 1)) calculatedTier = 3;
+  else if (meetsTier(2, 1)) calculatedTier = 2;
+  else if (meetsTier(1, 1)) calculatedTier = 1;
+
+  // Descend one tier at a time. This preserves the highest intermediate
+  // tier whose requirements still hold with the 15% demotion buffer.
+  const previousTier = city.civTier ?? 0;
+  for (let tier = previousTier; tier > calculatedTier; tier = (tier - 1) as CivTier) {
+    if (meetsTier(tier, 0.85)) return tier;
+  }
+  return calculatedTier;
 }
 
 export function isBuildingUnlocked(
@@ -1827,7 +1844,7 @@ function computeRegionSocialStats(
       Math.min(
         100,
         6 +
-          ((activeHosp * 7000) / popScale) * 62 +
+          ((activeHosp * 7000) / popScale) * 46.5 +
           Math.min(1, localWaterRatio) * 4 +
           foodAdequacy * 3 -
           Math.max(0, crowding - 1) * 26
@@ -1847,7 +1864,7 @@ function computeRegionSocialStats(
       Math.min(
         100,
         6 +
-          ((activeSec * 7000) / popScale) * 62 +
+          ((activeSec * 7000) / popScale) * 46.5 +
           Math.min(16, outposts * 6 + unitsInRegion * 3)
       )
     )
@@ -1859,7 +1876,7 @@ function computeRegionSocialStats(
       Math.min(
         100,
         4 +
-          ((activeEnt * 7500) / popScale) * 66 +
+          ((activeEnt * 7500) / popScale) * 49.5 +
           Math.min(8, city.privateEco.citizenCredits * 0.008)
       )
     )
@@ -3544,7 +3561,10 @@ export function computeFactionEconomy(
     civTierByCity.set(c.id, tier);
     const tMeta = CIV_TIER_META[tier];
 
-    const heatNeed = Number(((c.pop / 1000) * tMeta.heatPer1k).toFixed(1));
+    const latitude =
+      state.height > 1 ? Math.abs((c.y / (state.height - 1)) * 2 - 1) : 0;
+    const climateHeatMult = 0.85 + latitude * 0.6;
+    const heatNeed = Number(((c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1));
     heatingNeedByCity.set(c.id, heatNeed);
     const fNeed = Number(((c.pop / 1000) * tMeta.fuelPer1k).toFixed(1));
     fuelNeedByCity.set(c.id, fNeed);
@@ -3575,7 +3595,8 @@ export function computeFactionEconomy(
     const st = Math.min(availPubTimber, remHeat - pt);
     remHeat = Math.max(0, remHeat - (pt + st));
 
-    if (remHeat > 0.01) {
+    // Tier 1+ cities may burn coal as a fallback when timber is insufficient.
+    if (tier >= 1 && remHeat > 0.01) {
       const extraCoalWanted = remHeat / 1.4;
       const pc2 = Math.min(availPrivCoal, extraCoalWanted);
       const sc2 = Math.min(availPubCoal, extraCoalWanted - pc2);
@@ -4263,7 +4284,7 @@ export function computeFactionEconomy(
   const targetMoneySupply = (populationTotal / 1000) * 65 + realOutputValue * 1.1;
   const currentMoneySupply = stockpile.derived.credits + citizenCreditsTotal + regionalPoolTotal;
   const emissionCreditsTotal = Number(
-    Math.max(0, Math.min(realOutputValue * 0.4, (targetMoneySupply - currentMoneySupply) * 0.22)).toFixed(1)
+    Math.max(0, Math.min(realOutputValue * (0.4 / 3), (targetMoneySupply - currentMoneySupply) * (0.22 / 3))).toFixed(1)
   );
   derivedProduced.credits += emissionCreditsTotal;
   addFlowDetail(derivedSourceMaps.credits, 'Денежная эмиссия', emissionCreditsTotal);
@@ -4843,9 +4864,13 @@ function runPrivateInvestmentAI(
           list.push({ tile: t, building: b });
         }
       }
-      // Prefer lower-level buildings first, and those already connected to a road
+      // Prefer cheaper, lower-level upgrades first. For equal levels, better farmland wins.
       list.sort((a, b) => {
         if (a.building.level !== b.building.level) return a.building.level - b.building.level;
+        if (a.building.type === 'farm' && b.building.type === 'farm') {
+          const fertilityDiff = TERRAIN_FERTILITY[b.tile.terrain] - TERRAIN_FERTILITY[a.tile.terrain];
+          if (fertilityDiff !== 0) return fertilityDiff;
+        }
         const aConn = hasAnyRoadEdge(state.roadEdges, a.tile.x, a.tile.y, state.width, state.height) ? 0 : 1;
         const bConn = hasAnyRoadEdge(state.roadEdges, b.tile.x, b.tile.y, state.width, state.height) ? 0 : 1;
         return aConn - bConn;
@@ -5101,10 +5126,25 @@ function runPrivateInvestmentAI(
     let chosenType: HexBuildingType | null = null;
 
     // Build urgent survival infrastructure (farm, water extractor) before optional upgrades/scavenging.
+    const hasAffordableFarmUpgrade = getUpgradeCandidates(['farm']).some(({ building }) => {
+      const nextLevel = (building.level + 1) as HexUpgradeLevel;
+      const additionalWorkers =
+        getHexBuildingWorkers('farm', nextLevel) - getHexBuildingWorkers('farm', building.level);
+      if (regSnap.unemployed < additionalWorkers) return false;
+      const baseDef = HEX_BUILDING_DEFS[building.type];
+      const mult = HEX_UPGRADE_COST_MULT[nextLevel];
+      const scaledDef = {
+        buildTurns: HEX_UPGRADE_TURNS[nextLevel],
+        cost: multiplyResourceCost(baseDef.cost, mult),
+        woodCost: multiplyResourceCost(baseDef.woodCost, mult),
+      };
+      return resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef).affordable;
+    });
     const canBuildMoreFarm =
       foodDeficitNow &&
       !hasRegionPrivateProjectType(['farm']) &&
-      (!hasRegionPrivateType(['farm']) || (c.privateSectorOnly && localFoodProd < localFoodNeed));
+      (!hasRegionPrivateType(['farm']) ||
+        (c.privateSectorOnly && localFoodProd < localFoodNeed && !hasAffordableFarmUpgrade));
     const canBuildMoreWater =
       waterDeficitNow &&
       !hasRegionPrivateProjectType(waterTypes) &&
@@ -5114,12 +5154,13 @@ function runPrivateInvestmentAI(
       const farmTiles = freeRegionTiles
         .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0 && canPrivateAffordWithRoad(t, 'farm') !== null)
         .sort((a, b) => {
-          if (c.privateSectorOnly) {
-            const da = distToRoad(a);
-            const db = distToRoad(b);
-            if (da !== db) return da - db;
-          }
-          return TERRAIN_FERTILITY[b.terrain] - TERRAIN_FERTILITY[a.terrain];
+          const roadDiff = distToRoad(a) - distToRoad(b);
+          const fertilityDiff = TERRAIN_FERTILITY[b.terrain] - TERRAIN_FERTILITY[a.terrain];
+          // Private-only cities pay to extend roads themselves; in that case
+          // prefer nearby plots first, then use fertility as the tie-breaker.
+          if (c.privateSectorOnly && roadDiff !== 0) return roadDiff;
+          if (fertilityDiff !== 0) return fertilityDiff;
+          return roadDiff;
         });
       if (farmTiles[0]) {
         chosenTile = farmTiles[0];
