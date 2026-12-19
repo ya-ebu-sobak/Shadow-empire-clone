@@ -817,11 +817,11 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   const spawnCount = (base: number) => Math.max(1, Math.round(base * scale));
   const specs: { type: RawResourceType; target: number }[] = [
     { type: 'water', target: Math.max(2, Math.round(8 * scale)) },
-    { type: 'iron', target: spawnCount(4 * scale) },
-    { type: 'coal', target: spawnCount(3.5 * scale) },
-    { type: 'oil', target: spawnCount(3 * scale) },
-    { type: 'rare', target: spawnCount(2 * scale) },
-    { type: 'uranium', target: spawnCount(1.5 * scale) },
+    { type: 'iron', target: spawnCount(4) },
+    { type: 'coal', target: spawnCount(3.5) },
+    { type: 'oil', target: spawnCount(3) },
+    { type: 'rare', target: spawnCount(2) },
+    { type: 'uranium', target: spawnCount(1.5) },
   ];
 
   for (const spec of specs) {
