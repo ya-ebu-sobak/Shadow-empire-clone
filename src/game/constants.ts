@@ -47,13 +47,13 @@ export const BASE_HEX_BUILDING_WORKERS = 1000;
 export const RAW_RESOURCE_BUILDING_WORKER_MULT = 2;
 export const UPGRADE_WORKFORCE_EFFICIENCY = 1.15;
 export const HEX_LEVEL_WORKERS: Record<HexBuildingLevel, number> = {
-  1: 500,
-  2: 870,
-  3: 1512,
-  4: 1973,
-  5: 2287,
-  6: 2486,
-  7: 3242,
+  1: 1000,
+  2: 1740,
+  3: 3024,
+  4: 3946,
+  5: 4574,
+  6: 4972,
+  7: 6484,
 };
 export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   1: 1,
