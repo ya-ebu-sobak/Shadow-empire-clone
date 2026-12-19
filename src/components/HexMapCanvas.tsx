@@ -627,7 +627,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       for (const tile of state.tiles) {
         if (!tile.regionCityId) continue;
         const k = hexKey(tile.x, tile.y);
-        if (!visible.has(k) && tile.owner !== viewerFaction) continue;
+        // Neutral city regions are public geography: keep their borders visible even through fog.
+        if (tile.owner !== -1 && !visible.has(k) && tile.owner !== viewerFaction) continue;
         const [baseCx, cy] = hexCenter(tile.x, tile.y);
         const dirs = DIRS_ODD_R[tile.y & 1];
 
