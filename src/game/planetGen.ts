@@ -58,18 +58,16 @@ function makeInitialCity(
     : Math.round(30000 + r() * 90000);
   // Starting cities receive population-scaled civic infrastructure.
   const housing = Math.max(0, Math.ceil((pop - 8000) / 8000));
-  const neutralBuildings = owner === -1
-    ? {
-        housing,
-        hospital: Math.max(1, Math.ceil(pop / 40000)),
-        security_hq: Math.max(1, Math.ceil(pop / 50000)),
-        entertainment_hub: Math.max(1, Math.ceil(pop / 50000)),
-        city_logistics: 1,
-        warehouse: Math.max(1, Math.ceil(pop / 35000)),
-        hitech_fab: 0,
-        power_grid: 1,
-      }
-    : null;
+  const cityBuildings = {
+    housing,
+    hospital: Math.max(1, Math.ceil(pop / 40000)),
+    security_hq: Math.max(1, Math.ceil(pop / 50000)),
+    entertainment_hub: Math.max(1, Math.ceil(pop / 50000)),
+    city_logistics: 1,
+    warehouse: Math.max(1, Math.ceil(pop / 35000)),
+    hitech_fab: 0,
+    power_grid: 1,
+  };
   const neutralJobs = 0;
   const neutralStockScale = (pop / 10000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
@@ -145,7 +143,7 @@ function makeInitialCity(
           hitech_fab: 0,
           power_grid: 1,
         }
-      : neutralBuildings ?? {
+      : cityBuildings ?? {
           housing: 0,
           hospital: 0,
           security_hq: 0,
