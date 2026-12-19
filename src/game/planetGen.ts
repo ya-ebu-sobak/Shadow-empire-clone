@@ -132,27 +132,7 @@ function makeInitialCity(
     },
     builtUnitTurn: 0,
     builtBuildingTurn: 0,
-    buildings: isCapital
-      ? {
-          housing,
-          hospital: 1,
-          security_hq: 1,
-          entertainment_hub: 1,
-          city_logistics: 1,
-          warehouse: Math.max(1, Math.ceil(pop / 35000)),
-          hitech_fab: 0,
-          power_grid: 1,
-        }
-      : cityBuildings ?? {
-          housing: 0,
-          hospital: 0,
-          security_hq: 0,
-          entertainment_hub: 0,
-          city_logistics: 0,
-          warehouse: 0,
-          hitech_fab: 0,
-          power_grid: 0,
-        },
+    buildings: cityBuildings,
     publicStock: makeEmptyStockpile(),
     privateStock: owner === -1
       ? {
