@@ -792,16 +792,14 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     );
   };
 
-  // Guarantee core starter deposits near each capital (radius 1..3)
-  const starterResources: RawResourceType[] = ['iron', 'water', 'coal'];
+  // Keep guaranteed starter water deposits; mineral deposits are placed uniformly at random.
+  const starterResources: RawResourceType[] = ['water'];
   for (const [cx, cy] of activeCaps) {
     const ring: [number, number][] = [];
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const d = hexDistance(cx, cy, x, y, width);
-        if (d >= 1 && d <= 3 && canPlaceDeposit(x, y)) {
-          ring.push([x, y]);
-        }
+        if (d >= 1 && d <= 3 && canPlaceDeposit(x, y)) ring.push([x, y]);
       }
     }
     for (let i = ring.length - 1; i > 0; i--) {
@@ -810,61 +808,20 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     }
     starterResources.forEach((resType, idx) => {
       const spot = ring[idx];
-      if (spot) {
-        const tile = tiles[spot[1] * width + spot[0]];
-        tile.deposit = makeDeposit(resType, tile.terrain, r, 2);
-      }
+      if (!spot) return;
+      const tile = tiles[spot[1] * width + spot[0]];
+      tile.deposit = makeDeposit(resType, tile.terrain, r, 2);
     });
   }
 
-  const spawnCount = (base: number) => Math.max(2, Math.round(base * scale));
-  const specs: { type: RawResourceType; target: number; score: (t: HexTile) => number }[] = [
-    {
-      type: 'water',
-      target: spawnCount(8),
-      score: (t) => {
-        const nearWater = getNeighbors(t.x, t.y, width, height).some(
-          ([nx, ny]) => tiles[ny * width + nx].terrain === 0
-        );
-        if (nearWater) return 6;
-        return t.terrain === 1 ? 2.2 : t.terrain === 2 ? 2.5 : t.terrain === 5 ? 0.8 : 0.4;
-      },
-    },
-    {
-      type: 'iron',
-      target: spawnCount(8),
-      score: (t) => (t.terrain === 3 ? 5 : t.terrain === 4 ? 6 : t.terrain === 1 ? 1 : 0.4),
-    },
-    {
-      type: 'coal',
-      target: spawnCount(7),
-      score: (t) => (t.terrain === 3 ? 4.5 : t.terrain === 1 ? 2.2 : t.terrain === 2 ? 1.5 : 0.4),
-    },
-    {
-      type: 'oil',
-      target: spawnCount(6),
-      score: (t) => (t.terrain === 5 ? 6 : t.terrain === 1 ? 2 : t.terrain === 3 ? 1 : 0.3),
-    },
-    {
-      type: 'rare',
-      target: spawnCount(4),
-      score: (t) => {
-        const nearCrater = getNeighbors(t.x, t.y, width, height).some(
-          ([nx, ny]) => tiles[ny * width + nx].terrain === 6
-        );
-        return (t.terrain === 4 ? 5 : t.terrain === 3 ? 3 : 0.5) + (nearCrater ? 4 : 0);
-      },
-    },
-    {
-      type: 'uranium',
-      target: spawnCount(3),
-      score: (t) => {
-        const nearCrater = getNeighbors(t.x, t.y, width, height).some(
-          ([nx, ny]) => tiles[ny * width + nx].terrain === 6
-        );
-        return (t.terrain === 4 ? 4 : t.terrain === 5 ? 3 : 0.3) + (nearCrater ? 4 : 0);
-      },
-    },
+  const spawnCount = (base: number) => Math.max(1, Math.round(base * scale));
+  const specs: { type: RawResourceType; target: number }[] = [
+    { type: 'water', target: Math.max(2, Math.round(8 * scale)) },
+    { type: 'iron', target: spawnCount(4 * scale) },
+    { type: 'coal', target: spawnCount(3.5 * scale) },
+    { type: 'oil', target: spawnCount(3 * scale) },
+    { type: 'rare', target: spawnCount(2 * scale) },
+    { type: 'uranium', target: spawnCount(1.5 * scale) },
   ];
 
   for (const spec of specs) {
@@ -875,12 +832,22 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       const y = Math.floor(r() * height);
       if (!canPlaceDeposit(x, y)) continue;
       const tile = tiles[y * width + x];
-      const w = spec.score(tile);
-      if (w <= 0) continue;
-      if (r() < w / 7) {
-        tile.deposit = makeDeposit(spec.type, tile.terrain, r);
-        placed++;
+
+      // Water keeps its existing terrain preference; all other deposits are terrain-agnostic.
+      if (spec.type === 'water') {
+        const nearWater = getNeighbors(x, y, width, height).some(
+          ([nx, ny]) => tiles[ny * width + nx].terrain === 0
+        );
+        const weight = nearWater
+          ? 6
+          : tile.terrain === 1 ? 2.2
+          : tile.terrain === 2 ? 2.5
+          : tile.terrain === 5 ? 0.8 : 0.4;
+        if (r() >= weight / 7) continue;
       }
+
+      tile.deposit = makeDeposit(spec.type, tile.terrain, r);
+      placed++;
     }
   }
 
