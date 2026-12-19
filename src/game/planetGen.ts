@@ -647,7 +647,17 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         ownership: 'private',
       });
       fmt.road = 1;
-      setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
+      if (hexDistance(cx, cy, fx, fy, width) === 1) {
+        setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
+      } else {
+        const connector = getCommonNeighbors(cx, cy, fx, fy, width, height)[0];
+        if (connector) {
+          const [mx, my] = connector;
+          tiles[my * width + mx].road = Math.max(tiles[my * width + mx].road, 1) as RoadTier;
+          setRoadEdgeTier(roadEdges, cx, cy, mx, my, 1);
+          setRoadEdgeTier(roadEdges, mx, my, fx, fy, 1);
+        }
+      }
     }
 
     cities.push(makeInitialCity(capId, cityName, cx, cy, idx, true, cityPop, r));
