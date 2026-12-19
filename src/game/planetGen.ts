@@ -45,8 +45,8 @@ export interface GeneratedWorld {
 }
 
 function rollInitialCityPopulation(owner: number, isCapital: boolean, r: () => number): number {
-  if (isCapital) return Math.round(40000 + r() * 10000);
-  if (owner === -1) return Math.round(15000 + r() * 15000);
+  if (isCapital) return Math.round(30000 + r() * 30000);
+  if (owner === -1) return Math.round(30000 + r() * 60000);
   return Math.round(30000 + r() * 15000);
 }
 
