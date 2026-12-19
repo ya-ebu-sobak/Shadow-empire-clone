@@ -1,0 +1,194 @@
+import { computeDetection } from './combat';
+import { buildModelStats, getUnitModel } from './design';
+import { getNeighbors, hexDistance, hexKey } from './hexMath';
+import { computeUnitReach, findUnitPath } from './movement';
+import type { City, GameState, Unit, UnitModel } from './types';
+
+const MILITIA_MODEL_ID = 'm-neutral-city-militia';
+const MILITIA_SUPPLY_CAP = 8;
+const MIN_ATTACK_RATIO = 1.3;
+
+export interface NeutralArmyAIHelpers {
+  moveUnit: (state: GameState, unit: Unit, x: number, y: number, remainingMv: number) => boolean;
+  resolveAttack: (state: GameState, attackerId: number, defenderId: number) => void;
+}
+
+function ensureMilitiaModel(state: GameState): UnitModel {
+  let model = state.models.find((m) => m.id === MILITIA_MODEL_ID);
+  if (!model) {
+    model = buildModelStats({
+      id: MILITIA_MODEL_ID,
+      lineageId: 'lin-neutral-city-militia',
+      faction: -1,
+      chassis: 'inf',
+      name: 'Городская милиция',
+      weaponTier: 1,
+      armorTier: 1,
+      mobilityTier: 1,
+      designRoll: 0.9,
+      fieldXp: 0,
+      designVersion: 1,
+    });
+    // The militia is represented as one flexible headcount unit per city.
+    model.fullSize = 1000;
+    model.step = 1;
+    model.minFormSize = 1;
+    model.supplyCapacity = MILITIA_SUPPLY_CAP;
+    state.models.push(model);
+  }
+  return model;
+}
+
+function createMilitiaUnit(state: GameState, city: City, model: UnitModel): Unit | null {
+  const occupied = new Set(
+    state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
+  );
+  const candidates: [number, number][] = [
+    [city.x, city.y],
+    ...getNeighbors(city.x, city.y, state.width, state.height),
+  ];
+  const spawn = candidates.find(([x, y]) => {
+    const tile = state.tiles[y * state.width + x];
+    return Boolean(tile && tile.regionCityId === city.id && !occupied.has(hexKey(x, y)));
+  });
+  if (!spawn) return null;
+
+  const size = Math.max(1, Math.floor(city.neutralArmy?.personnel ?? 0));
+  const cap = Number((model.supplyCapacity * size / model.fullSize).toFixed(2));
+  const unit: Unit = {
+    id: state.nextUnitId++,
+    modelId: model.id,
+    type: 'inf',
+    x: spawn[0],
+    y: spawn[1],
+    owner: -1,
+    size,
+    mv: 0,
+    attacked: false,
+    morale: 75,
+    readiness: 70,
+    experience: 0,
+    entrenchment: 0,
+    fuel: 0,
+    ammo: cap,
+    food: cap,
+    breakthrough: 0,
+    suppression: 0,
+    recentLossFrac: 0,
+    carriedBy: null,
+    cargoUnitId: null,
+    isHq: false,
+    hqId: null,
+    attachedIds: [],
+    movedThisTurn: false,
+    disembarkedThisTurn: false,
+  };
+  state.units.push(unit);
+  if (city.neutralArmy) city.neutralArmy.unitId = unit.id;
+  return unit;
+}
+
+function unitStrength(state: GameState, unit: Unit): number {
+  const model = getUnitModel(state, unit);
+  return Math.max(0.01, unit.size) *
+    (model.softAtk + model.hardAtk + model.softDef + model.hardDef) *
+    Math.max(0.1, unit.morale / 100) *
+    Math.max(0.1, unit.readiness / 100);
+}
+
+/**
+ * One conservative tactical decision pass per neutral-world turn.
+ * A city's army may only enter hexes currently assigned to that city's region.
+ */
+export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyAIHelpers): void {
+  const model = ensureMilitiaModel(state);
+  const detection = computeDetection(state, -1);
+
+  for (const city of state.cities) {
+    if (city.owner !== -1 || !city.neutralArmy) continue;
+    const army = city.neutralArmy;
+    let unit = army.unitId === undefined
+      ? undefined
+      : state.units.find((u) => u.id === army.unitId && u.owner === -1);
+
+    if (unit && army.personnel <= 0) {
+      state.units = state.units.filter((u) => u.id !== unit!.id);
+      army.unitId = undefined;
+      unit = undefined;
+    }
+    if (!unit && army.personnel > 0) unit = createMilitiaUnit(state, city, model);
+    if (!unit) continue;
+
+    // The economic militia headcount remains authoritative; combat losses are
+    // copied back immediately by the shared battle resolver.
+    unit.size = Math.max(1, Math.floor(army.personnel));
+    unit.mv = model.mv;
+    unit.attacked = false;
+    unit.movedThisTurn = false;
+    unit.ammo = Math.min(
+      MILITIA_SUPPLY_CAP * unit.size / model.fullSize,
+      unit.ammo + Math.max(0, city.privateStock?.derived?.ammo ?? 0)
+    );
+
+    const regionTiles = new Set(
+      state.tiles.filter((t) => t.regionCityId === city.id).map((t) => hexKey(t.x, t.y))
+    );
+    if (!regionTiles.has(hexKey(unit.x, unit.y))) {
+      const safe = [ [city.x, city.y] as [number, number],
+        ...getNeighbors(city.x, city.y, state.width, state.height)
+      ].find(([x, y]) => regionTiles.has(hexKey(x, y)) &&
+        !state.units.some((u) => u.id !== unit!.id && u.carriedBy === null && u.x === x && u.y === y));
+      if (safe) { unit.x = safe[0]; unit.y = safe[1]; }
+      else continue;
+    }
+
+    const enemies = state.units.filter((enemy) => {
+      if (enemy.owner < 0 || enemy.carriedBy !== null) return false;
+      if (!regionTiles.has(hexKey(enemy.x, enemy.y))) return false;
+      return (detection.get(enemy.id)?.level ?? 0) >= 1;
+    });
+    if (enemies.length === 0) continue;
+
+    const threat = enemies
+      .map((enemy) => ({
+        unit: enemy,
+        distance: hexDistance(unit!.x, unit!.y, enemy.x, enemy.y, state.width),
+        cityDistance: hexDistance(city.x, city.y, enemy.x, enemy.y, state.width),
+        strength: unitStrength(state, enemy),
+      }))
+      .sort((a, b) => a.cityDistance - b.cityDistance || a.distance - b.distance)[0];
+    if (!threat) continue;
+
+    const ownStrength = unitStrength(state, unit);
+    const urgent = threat.cityDistance <= 2;
+    const favorable = ownStrength >= threat.strength * MIN_ATTACK_RATIO;
+    const range = getUnitModel(state, unit).range;
+
+    if (
+      threat.distance <= range &&
+      unit.ammo > 0.01 &&
+      (urgent || ownStrength >= threat.strength * 1.15)
+    ) {
+      helpers.resolveAttack(state, unit.id, threat.unit.id);
+      continue;
+    }
+    if (!urgent && !favorable) continue;
+
+    // Move only to reachable, unoccupied hexes within this exact region.
+    const reach = computeUnitReach(state, unit, detection);
+    let best: { x: number; y: number; score: number; remaining: number } | null = null;
+    for (const [key, remaining] of reach) {
+      if (remaining >= unit.mv - 0.001) continue;
+      const [x, y] = key.split(',').map(Number);
+      if (!regionTiles.has(key)) continue;
+      if (state.units.some((u) => u.id !== unit!.id && u.carriedBy === null && u.x === x && u.y === y)) continue;
+      const path = findUnitPath(state, unit, x, y, detection);
+      if (!path || path.some(([px, py]) => !regionTiles.has(hexKey(px, py)))) continue;
+      const enemyDistance = hexDistance(x, y, threat.unit.x, threat.unit.y, state.width);
+      const cityDistance = hexDistance(city.x, city.y, x, y, state.width);
+      const score = enemyDistance + cityDistance * 0.08 + remaining * 0.01;
+      if (!best || score < best.score) best = { x, y, score, remaining };
+    }
+    if (best) helpers.moveUnit(state, unit, best.x, best.y, best.remaining);
+  }
+}
