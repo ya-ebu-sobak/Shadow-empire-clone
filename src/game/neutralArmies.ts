@@ -142,9 +142,15 @@ export function advanceNeutralCityArmies(
         (city.privateStock.derived.ammo ?? 0) >= ammo &&
         (city.privateStock.derived.steel ?? 0) >= steel;
       if (hasInputs) {
-        city.privateEco.regionalPool = Number(Math.max(0, city.privateEco.regionalPool - credits).toFixed(2));
+        const transferredCredits = Math.min(
+          credits,
+          Math.max(0, city.privateEco.regionalPool)
+        );
+        city.privateEco.regionalPool = Number(
+          (city.privateEco.regionalPool - transferredCredits).toFixed(2)
+        );
         city.privateEco.citizenCredits = Number(
-          (Math.max(0, city.privateEco.citizenCredits ?? 0) + credits).toFixed(2)
+          (Math.max(0, city.privateEco.citizenCredits ?? 0) + transferredCredits).toFixed(2)
         );
         city.privateStock.derived.ammo = Number((city.privateStock.derived.ammo - ammo).toFixed(2));
         city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
