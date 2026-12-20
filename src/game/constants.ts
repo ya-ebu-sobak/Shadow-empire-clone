@@ -622,7 +622,7 @@ export function computeNextCityResourcePrice(params: {
     const coverTurns = (localStock + incomingStock * 0.5) / demandScale;
     const stockPressure =
       coverTurns < targetBuffer
-        ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55;
+        ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
         : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
 
     pressureScore = flowPressure + stockPressure;
