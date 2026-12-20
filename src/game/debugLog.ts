@@ -933,6 +933,8 @@ export function finalizeNeutralCityTurnAudit(
           existing.stage === ln.stage &&
           existing.from === ln.from &&
           existing.to === ln.to &&
+          existing.label === ln.label &&
+          existing.note === ln.note &&
           Math.abs(existing.amount - ln.amount) < 0.005
         );
         if (!duplicate) cityLines.push(ln);
