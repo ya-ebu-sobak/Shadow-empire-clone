@@ -2470,7 +2470,7 @@ export function computeFactionEconomy(
           estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
         } else if (b.type === 'refinery') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
+          estPrivateOutputValue += 30 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
         } else if (b.type === 'biofuel_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
           estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
@@ -4028,7 +4028,7 @@ export function computeFactionEconomy(
         const allocatedRevenue = potentialGross > 0
           ? Math.min(revenueCap, potentialGross) * (requestedGross / potentialGross)
           : 0;
-        const sold = Number(Math.min(avail, item[key], unitPrice > 0 ? allocatedRevenue / unitPrice : 0).toFixed(1));
+        const sold = Number((Math.floor(Math.min(avail, item[key], unitPrice > 0 ? allocatedRevenue / unitPrice : 0) * 10) / 10).toFixed(1));
         if (sold <= 0.05) continue;
         addCityCons(item.city.id, 'private', key, sold);
         const gross = sold * unitPrice;
