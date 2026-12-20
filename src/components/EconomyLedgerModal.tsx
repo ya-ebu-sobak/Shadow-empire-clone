@@ -8,6 +8,7 @@ import {
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
   WAREHOUSE_BASE_PUBLIC_CAP,
+  getCityResourceMarketPrice,
   getPhysicalResourceName,
   getPhysicalResourceShort,
   getResourceMarketPrice,
@@ -20,8 +21,13 @@ import {
   getCityInboundInTransit,
   getCityOutboundInTransit,
   getCityPrivateCapacity,
-  getCityPublicCapacity,
 } from '../game/logistics';
+import {
+  PriceSparkline,
+  formatMarketTooltip,
+  getMarketPressureInfo,
+  getPriceDeltaInfo,
+} from './PriceSparkline';
 import type {
   AutoTradeRule,
   CargoShipment,
@@ -87,6 +93,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   const [allBalPct, setAllBalPct] = useState<number>(0);
   const [allStockLimit, setAllStockLimit] = useState<string>('');
   const [selectedLogiCityId, setSelectedLogiCityId] = useState<string | null>(null);
+  const [selectedMarketCityId, setSelectedMarketCityId] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -94,6 +101,19 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   const totalPoolCredits = cities.reduce((s, c) => s + Math.max(0, c.privateEco.regionalPool), 0);
   const activeLogiCity =
     cities.find((c) => c.id === selectedLogiCityId) ?? cities[0] ?? null;
+  const activeMarketCity =
+    cities.find((c) => c.id === selectedMarketCityId) ??
+    cities.find((c) => c.isCapital) ??
+    cities[0] ??
+    null;
+  const activeMarketPubCap = activeMarketCity
+    ? activeMarketCity.logisticsStats?.publicCap ??
+      activeMarketCity.publicCapacity ??
+      WAREHOUSE_BASE_PUBLIC_CAP
+    : WAREHOUSE_BASE_PUBLIC_CAP;
+  const activeMarketPrivCap = activeMarketCity
+    ? activeMarketCity.logisticsStats?.privateCap ?? getCityPrivateCapacity(activeMarketCity)
+    : WAREHOUSE_BASE_PUBLIC_CAP;
 
   return (
     <div
@@ -389,6 +409,33 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 </div>
               </div>
 
+              {/* Market City Selector */}
+              {activeMarketCity && (
+                <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <label htmlFor="market-city-select" className="text-[#8B98A8] whitespace-nowrap">
+                      Локальный рынок города:
+                    </label>
+                    <select
+                      id="market-city-select"
+                      value={activeMarketCity.id}
+                      onChange={(e) => setSelectedMarketCityId(e.target.value)}
+                      className="px-2.5 py-1 rounded border border-[#2A3441] bg-[#182028] text-[#E6EDF3] text-xs focus:outline-none focus:border-[#E08A3C]"
+                    >
+                      {cities.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                          {c.isCapital ? ' (столица)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="text-[11px] text-[#8B98A8] font-mono-tabular">
+                    Инвест-пул: <span className="text-[#FACC15]">{activeMarketCity.privateEco.regionalPool.toFixed(1)} Кр</span> · Пересчёт раз в ход (шаг до ±10% / ±0.5 Кр) · пределы 25%–1000%
+                  </div>
+                </div>
+              )}
+
               {/* 7 Raw Map Resources Table */}
               <div>
                 <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
@@ -399,25 +446,31 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                     <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
                       <tr>
                         <th className="text-left font-medium px-3 py-2">Ресурс</th>
-                        <th className="text-right font-medium px-2.5 py-2">Гос. склад</th>
-                        <th className="text-right font-medium px-2.5 py-2">Добыто</th>
-                        <th className="text-right font-medium px-2.5 py-2">Потери лог.</th>
-                        <th className="text-right font-medium px-2.5 py-2">Расход</th>
-                        <th className="text-right font-medium px-2.5 py-2">Баланс</th>
-                        <th className="text-right font-medium px-2.5 py-2 text-[#FACC15]">Частн. рынок</th>
+                        <th className="text-right font-medium px-2 py-2">Гос. склад</th>
+                        <th className="text-right font-medium px-2 py-2">Добыто</th>
+                        <th className="text-right font-medium px-2 py-2">Потери лог.</th>
+                        <th className="text-right font-medium px-2 py-2">Расход</th>
+                        <th className="text-right font-medium px-2 py-2">Баланс</th>
+                        <th className="text-right font-medium px-2 py-2 text-[#FACC15]">Частн. рынок</th>
                         <th
-                          className="text-center font-medium px-2.5 py-2"
+                          className="text-center font-medium px-2 py-2"
                           title="Процент от положительного баланса за ход, автоматически продаваемый частникам"
                         >
-                          Авто: % дох.
+                          Авто: %
+                        </th>
+                        <th
+                          className="text-right font-medium px-2 py-2"
+                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                        >
+                          Авто: &gt;
                         </th>
                         <th
                           className="text-right font-medium px-2.5 py-2"
-                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                          title="Локальная рыночная цена выбранного города и тренд по ходам (пунктир — базовая цена)"
                         >
-                          Авто: склад &gt;
+                          Цена / тренд
                         </th>
-                        <th className="text-right font-medium px-3 py-2">Биржа (ручн.)</th>
+                        <th className="text-right font-medium px-2.5 py-2">Сделка</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#2A3441]">
@@ -427,9 +480,40 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         const lost = economy.rawLostToLogistics[key];
                         const privStock = privateStockpile.raw[key];
                         const privNet = economy.privateRawNet?.[key] ?? 0;
-                        const price = getResourceMarketPrice('raw', key);
-                        const canBuy10 = canAct && privStock >= 0.5 && stockpile.derived.credits >= price;
-                        const canSell10 = canAct && stockpile.raw[key] >= 0.5 && totalPoolCredits >= price;
+                        const basePrice = getResourceMarketPrice('raw', key);
+                        const price = getCityResourceMarketPrice(activeMarketCity, 'raw', key);
+                        const marketStat = activeMarketCity?.marketStats?.[key];
+                        const history = activeMarketCity?.marketPriceHistory?.[key] ?? [price];
+                        const prevPrice =
+                          marketStat?.prevPrice ??
+                          (history.length > 1 ? history[history.length - 2] : basePrice);
+                        const deltaInfo = getPriceDeltaInfo(price, prevPrice);
+                        const pressureInfo = getMarketPressureInfo(marketStat?.pressure ?? 'balanced');
+                        const priceTooltip = formatMarketTooltip(
+                          `${meta.name}${activeMarketCity ? ` (${activeMarketCity.name})` : ''}`,
+                          price,
+                          basePrice,
+                          marketStat
+                        );
+                        const cityPubVal = activeMarketCity
+                          ? getStockpilePhysicalValue(activeMarketCity.publicStock, key)
+                          : stockpile.raw[key];
+                        const cityPrivVal = activeMarketCity
+                          ? getStockpilePhysicalValue(activeMarketCity.privateStock, key)
+                          : privStock;
+                        const cityPool = activeMarketCity
+                          ? Math.max(0, activeMarketCity.privateEco.regionalPool)
+                          : totalPoolCredits;
+                        const canBuy10 =
+                          canAct &&
+                          cityPrivVal > 0.05 &&
+                          activeMarketPubCap - cityPubVal > 0.05 &&
+                          stockpile.derived.credits >= price * 0.1;
+                        const canSell10 =
+                          canAct &&
+                          cityPubVal > 0.05 &&
+                          activeMarketPrivCap - cityPrivVal > 0.05 &&
+                          cityPool >= price * 0.1;
                         const rule = autoTradeRules[key];
                         const balPct = rule?.sellBalancePct ?? 0;
                         const stockThresh = rule?.sellAboveStock;
@@ -537,15 +621,30 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                 title="Продавать частникам всё, что на госскладе выше этого порога"
                               />
                             </td>
-                            <td className="px-3 py-2 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5 font-mono-tabular">
-                                <span className="text-[11px] text-[#8B98A8] mr-1">
-                                  {price.toFixed(1)} Кр
-                                </span>
+                            <td
+                              className="px-2.5 py-2 text-right whitespace-nowrap cursor-help"
+                              title={priceTooltip}
+                            >
+                              <div className="inline-flex items-center gap-2 font-mono-tabular">
+                                <PriceSparkline history={history} basePrice={basePrice} width={52} height={18} />
+                                <div className="text-right leading-tight min-w-[68px]">
+                                  <div className="text-[11.5px] font-semibold text-[#E6EDF3]">
+                                    {price.toFixed(2)} <span className="text-[10px] font-normal text-[#8B98A8]">Кр</span>
+                                  </div>
+                                  <div className="text-[10px] flex items-center justify-end gap-1">
+                                    <span className={deltaInfo.colorClass}>{deltaInfo.text}</span>
+                                    <span className="text-[#64748B]">·</span>
+                                    <span className={pressureInfo.colorClass}>{pressureInfo.label}</span>
+                                  </div>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1 font-mono-tabular">
                                 <button
                                   type="button"
                                   disabled={!canBuy10}
-                                  title={`Купить до 10 ед. у частного сектора в госсклад (~${(price * 10).toFixed(0)} Кред)`}
+                                  title={`Купить до 10 ед. у частного сектора в городе ${activeMarketCity?.name ?? ''} по ${price.toFixed(2)} Кр/ед (~${(price * 10).toFixed(1)} Кр)`}
                                   onClick={() =>
                                     onDispatch({
                                       type: 'MARKET_TRADE_RESOURCE',
@@ -553,6 +652,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                       resource: key,
                                       direction: 'buy',
                                       amount: 10,
+                                      cityId: activeMarketCity?.id,
                                     })
                                   }
                                   className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#22C55E] text-[#22C55E] disabled:opacity-35 whitespace-nowrap shrink-0"
@@ -562,7 +662,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                 <button
                                   type="button"
                                   disabled={!canSell10}
-                                  title={`Продать до 10 ед. с госсклада частному рынку (~${(price * 10).toFixed(0)} Кред)`}
+                                  title={`Продать до 10 ед. с госсклада в городе ${activeMarketCity?.name ?? ''} по ${price.toFixed(2)} Кр/ед (~${(price * 10).toFixed(1)} Кр)`}
                                   onClick={() =>
                                     onDispatch({
                                       type: 'MARKET_TRADE_RESOURCE',
@@ -570,6 +670,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                       resource: key,
                                       direction: 'sell',
                                       amount: 10,
+                                      cityId: activeMarketCity?.id,
                                     })
                                   }
                                   className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] text-[#E08A3C] disabled:opacity-35 whitespace-nowrap shrink-0"
@@ -602,18 +703,24 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         <th className="text-right font-medium px-2.5 py-2">Баланс/ход</th>
                         <th className="text-right font-medium px-2.5 py-2 text-[#FACC15]">Частн. рынок</th>
                         <th
-                          className="text-center font-medium px-2.5 py-2"
+                          className="text-center font-medium px-2 py-2"
                           title="Процент от положительного баланса за ход, автоматически продаваемый частникам"
                         >
-                          Авто: % дох.
+                          Авто: %
+                        </th>
+                        <th
+                          className="text-right font-medium px-2 py-2"
+                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                        >
+                          Авто: &gt;
                         </th>
                         <th
                           className="text-right font-medium px-2.5 py-2"
-                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                          title="Локальная рыночная цена выбранного города и тренд по ходам (пунктир — базовая цена)"
                         >
-                          Авто: склад &gt;
+                          Цена / тренд
                         </th>
-                        <th className="text-right font-medium px-3 py-2">Биржа (ручн.)</th>
+                        <th className="text-right font-medium px-2.5 py-2">Сделка</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#2A3441]">
@@ -622,13 +729,57 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         const net = economy.derivedNet[key];
                         const isTradable = key !== 'credits';
                         const tradableKey = key as Exclude<DerivedResourceType, 'credits'>;
+                        const physKey = isTradable ? (tradableKey as PhysicalResourceKey) : null;
                         const privStock = isTradable ? privateStockpile.derived[tradableKey] : 0;
                         const privNet = isTradable ? economy.privateDerivedNet?.[tradableKey] ?? 0 : 0;
-                        const price = isTradable ? getResourceMarketPrice('derived', tradableKey) : 0;
+                        const basePrice = isTradable ? getResourceMarketPrice('derived', tradableKey) : 0;
+                        const price = isTradable
+                          ? getCityResourceMarketPrice(activeMarketCity, 'derived', tradableKey)
+                          : 0;
+                        const marketStat =
+                          physKey && activeMarketCity ? activeMarketCity.marketStats?.[physKey] : undefined;
+                        const history =
+                          physKey && activeMarketCity
+                            ? activeMarketCity.marketPriceHistory?.[physKey] ?? [price]
+                            : [price];
+                        const prevPrice =
+                          marketStat?.prevPrice ??
+                          (history.length > 1 ? history[history.length - 2] : basePrice);
+                        const deltaInfo = getPriceDeltaInfo(price, prevPrice);
+                        const pressureInfo = getMarketPressureInfo(marketStat?.pressure ?? 'balanced');
+                        const priceTooltip = isTradable
+                          ? formatMarketTooltip(
+                              `${meta.name}${activeMarketCity ? ` (${activeMarketCity.name})` : ''}`,
+                              price,
+                              basePrice,
+                              marketStat
+                            )
+                          : '';
+                        const cityPubVal =
+                          physKey && activeMarketCity
+                            ? getStockpilePhysicalValue(activeMarketCity.publicStock, physKey)
+                            : isTradable
+                            ? stockpile.derived[tradableKey]
+                            : 0;
+                        const cityPrivVal =
+                          physKey && activeMarketCity
+                            ? getStockpilePhysicalValue(activeMarketCity.privateStock, physKey)
+                            : privStock;
+                        const cityPool = activeMarketCity
+                          ? Math.max(0, activeMarketCity.privateEco.regionalPool)
+                          : totalPoolCredits;
                         const canBuy10 =
-                          isTradable && canAct && privStock >= 0.5 && stockpile.derived.credits >= price;
+                          isTradable &&
+                          canAct &&
+                          cityPrivVal > 0.05 &&
+                          activeMarketPubCap - cityPubVal > 0.05 &&
+                          stockpile.derived.credits >= price * 0.1;
                         const canSell10 =
-                          isTradable && canAct && stockpile.derived[tradableKey] >= 0.5 && totalPoolCredits >= price;
+                          isTradable &&
+                          canAct &&
+                          cityPubVal > 0.05 &&
+                          activeMarketPrivCap - cityPrivVal > 0.05 &&
+                          cityPool >= price * 0.1;
                         const rule = isTradable ? autoTradeRules[tradableKey] : undefined;
                         const balPct = rule?.sellBalancePct ?? 0;
                         const stockThresh = rule?.sellAboveStock;
@@ -733,16 +884,35 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                 <span className="text-[#64748B]">—</span>
                               )}
                             </td>
-                            <td className="px-3 py-2 text-right whitespace-nowrap">
+                            <td
+                              className={`px-2.5 py-2 text-right whitespace-nowrap ${isTradable ? 'cursor-help' : ''}`}
+                              title={priceTooltip || undefined}
+                            >
                               {isTradable ? (
-                                <div className="inline-flex items-center gap-1.5 font-mono-tabular">
-                                  <span className="text-[11px] text-[#8B98A8] mr-1">
-                                    {price.toFixed(1)} Кр
-                                  </span>
+                                <div className="inline-flex items-center gap-2 font-mono-tabular">
+                                  <PriceSparkline history={history} basePrice={basePrice} width={52} height={18} />
+                                  <div className="text-right leading-tight min-w-[68px]">
+                                    <div className="text-[11.5px] font-semibold text-[#E6EDF3]">
+                                      {price.toFixed(2)} <span className="text-[10px] font-normal text-[#8B98A8]">Кр</span>
+                                    </div>
+                                    <div className="text-[10px] flex items-center justify-end gap-1">
+                                      <span className={deltaInfo.colorClass}>{deltaInfo.text}</span>
+                                      <span className="text-[#64748B]">·</span>
+                                      <span className={pressureInfo.colorClass}>{pressureInfo.label}</span>
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="text-[#64748B]">—</span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                              {isTradable ? (
+                                <div className="inline-flex items-center gap-1 font-mono-tabular">
                                   <button
                                     type="button"
                                     disabled={!canBuy10}
-                                    title={`Купить до 10 ед. у частного сектора в госсклад (~${(price * 10).toFixed(0)} Кред)`}
+                                    title={`Купить до 10 ед. у частного сектора в городе ${activeMarketCity?.name ?? ''} по ${price.toFixed(2)} Кр/ед (~${(price * 10).toFixed(1)} Кр)`}
                                     onClick={() =>
                                       onDispatch({
                                         type: 'MARKET_TRADE_RESOURCE',
@@ -750,6 +920,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                         resource: tradableKey,
                                         direction: 'buy',
                                         amount: 10,
+                                        cityId: activeMarketCity?.id,
                                       })
                                     }
                                     className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#22C55E] text-[#22C55E] disabled:opacity-35 whitespace-nowrap shrink-0"
@@ -759,7 +930,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                   <button
                                     type="button"
                                     disabled={!canSell10}
-                                    title={`Продать до 10 ед. с госсклада частному рынку (~${(price * 10).toFixed(0)} Кред)`}
+                                    title={`Продать до 10 ед. с госсклада в городе ${activeMarketCity?.name ?? ''} по ${price.toFixed(2)} Кр/ед (~${(price * 10).toFixed(1)} Кр)`}
                                     onClick={() =>
                                       onDispatch({
                                         type: 'MARKET_TRADE_RESOURCE',
@@ -767,6 +938,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                         resource: tradableKey,
                                         direction: 'sell',
                                         amount: 10,
+                                        cityId: activeMarketCity?.id,
                                       })
                                     }
                                     className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] text-[#E08A3C] disabled:opacity-35 whitespace-nowrap shrink-0"
@@ -1386,10 +1558,22 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         <h3 className="text-sm font-semibold text-[#E6EDF3]">
                           Детализация склада: {activeLogiCity.name}
                         </h3>
-                        <span className="text-xs text-[#8B98A8] font-mono-tabular">
-                          Гос (пик/рес) {pubPeak.amount}/{pubCap} (всего {Math.round(pubTotal)}) · Частн{' '}
-                          {privPeak.amount}/{privCap} (всего {Math.round(privTotal)})
-                        </span>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMarketCityId(activeLogiCity.id);
+                              setTab('resources');
+                            }}
+                            className="text-[11px] text-[#E08A3C] hover:underline whitespace-nowrap shrink-0"
+                          >
+                            Цены города в рынке →
+                          </button>
+                          <span className="text-xs text-[#8B98A8] font-mono-tabular">
+                            Гос (пик/рес) {pubPeak.amount}/{pubCap} (всего {Math.round(pubTotal)}) · Частн{' '}
+                            {privPeak.amount}/{privCap} (всего {Math.round(privTotal)})
+                          </span>
+                        </div>
                       </div>
                       <div className="border border-[#2A3441] rounded overflow-x-auto">
                         <table className="w-full text-xs">
@@ -1483,25 +1667,27 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 })()}
 
                 {/* Active Cargo Shipments & Unfulfilled Orders */}
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  <div>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                  <div className="lg:col-span-7">
                     <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
                       Активные рейсы грузов ({cargoShipments.length})
                     </h3>
-                    <div className="border border-[#2A3441] rounded overflow-hidden">
+                    <div className="border border-[#2A3441] rounded overflow-x-auto">
                       <table className="w-full text-xs">
                         <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
                           <tr>
                             <th className="text-left font-medium px-2.5 py-1.5">Маршрут</th>
                             <th className="text-left font-medium px-2.5 py-1.5">Груз</th>
-                            <th className="text-right font-medium px-2.5 py-1.5">Срок</th>
-                            <th className="text-right font-medium px-2.5 py-1.5">Статус</th>
+                            <th className="text-right font-medium px-2 py-1.5">Цена / аванс</th>
+                            <th className="text-right font-medium px-2 py-1.5">Срок</th>
+                            <th className="text-right font-medium px-2 py-1.5">Статус</th>
+                            <th className="text-right font-medium px-2 py-1.5">Действ.</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#2A3441]">
                           {cargoShipments.length === 0 ? (
                             <tr>
-                              <td colSpan={4} className="px-3 py-4 text-center text-[#64748B]">
+                              <td colSpan={6} className="px-3 py-4 text-center text-[#64748B]">
                                 Нет грузов в пути
                               </td>
                             </tr>
@@ -1512,21 +1698,43 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                 s.purpose === 'construction'
                                   ? `Стройка [${s.targetX},${s.targetY}]`
                                   : cityById.get(s.targetCityId)?.name ?? s.targetCityId;
+                              const hasPrepaid = (s.prepaidCredits ?? 0) > 0.01;
                               return (
                                 <tr key={s.id} className="hover:bg-[#1E2732]/50">
-                                  <td className="px-2.5 py-1.5 text-[#CBD5E1]">
+                                  <td className="px-2.5 py-1.5 text-[#CBD5E1] whitespace-nowrap">
                                     {fromName} → {toName}
                                   </td>
-                                  <td className="px-2.5 py-1.5 font-mono-tabular text-[#E6EDF3]">
+                                  <td className="px-2.5 py-1.5 font-mono-tabular text-[#E6EDF3] whitespace-nowrap">
                                     {getPhysicalResourceShort(s.resource)} ×{fmt(s.amount)}
                                     <span className="ml-1 text-[10px] text-[#8B98A8]">
                                       ({s.sector === 'private' ? 'част' : 'гос'})
                                     </span>
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#38BDF8]">
+                                  <td className="px-2 py-1.5 text-right font-mono-tabular whitespace-nowrap">
+                                    {s.unitPriceCredits !== undefined ? (
+                                      <span
+                                        className="text-[#E6EDF3]"
+                                        title={
+                                          hasPrepaid
+                                            ? `Зафиксирована цена отправления: ${s.unitPriceCredits.toFixed(2)} Кр/ед · предоплата ${s.prepaidCredits?.toFixed(1)} Кр (вернётся при отмене)`
+                                            : `Внутренний рейс без предоплаты (${s.unitPriceCredits.toFixed(2)} Кр/ед справочно)`
+                                        }
+                                      >
+                                        {s.unitPriceCredits.toFixed(2)}
+                                        {hasPrepaid && (
+                                          <span className="text-[#FACC15] ml-1 text-[10.5px]">
+                                            ({s.prepaidCredits?.toFixed(1)} Кр)
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[#64748B]">—</span>
+                                    )}
+                                  </td>
+                                  <td className="px-2 py-1.5 text-right font-mono-tabular text-[#38BDF8] whitespace-nowrap">
                                     {s.turnsRemaining}/{s.totalTurns} х.
                                   </td>
-                                  <td className="px-2.5 py-1.5 text-right">
+                                  <td className="px-2 py-1.5 text-right whitespace-nowrap">
                                     {s.stalled ? (
                                       <span className="text-[#EF4444]" title={s.stallReason}>
                                         Задержан
@@ -1534,6 +1742,26 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                                     ) : (
                                       <span className="text-[#22C55E]">В пути</span>
                                     )}
+                                  </td>
+                                  <td className="px-2 py-1.5 text-right whitespace-nowrap">
+                                    <button
+                                      type="button"
+                                      disabled={!canAct}
+                                      title={
+                                        hasPrepaid
+                                          ? `Отменить рейс и вернуть ${fmt(s.amount)} ед. + ${s.prepaidCredits?.toFixed(1)} Кр`
+                                          : `Отменить рейс и вернуть ${fmt(s.amount)} ед. на склад отправителя`
+                                      }
+                                      onClick={() =>
+                                        onDispatch({
+                                          type: 'CANCEL_CARGO_SHIPMENT',
+                                          shipmentId: s.id,
+                                        })
+                                      }
+                                      className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#EF4444] text-[#EF4444] text-[10.5px] disabled:opacity-35 whitespace-nowrap shrink-0"
+                                    >
+                                      Отменить
+                                    </button>
                                   </td>
                                 </tr>
                               );
@@ -1544,7 +1772,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                     </div>
                   </div>
 
-                  <div>
+                  <div className="lg:col-span-5">
                     <h3 className="text-sm font-semibold text-[#E6EDF3] mb-2">
                       Неудовлетворённые заказы ({allUnfulfilled.length})
                     </h3>

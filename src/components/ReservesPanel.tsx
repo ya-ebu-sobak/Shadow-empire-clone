@@ -179,11 +179,17 @@ export const ReservesPanel: React.FC<ReservesPanelProps> = ({
                 const chosenAmount = chosenSteps * m.step;
                 const popNeeded = getPopulationForSize(m, chosenAmount);
                 const cost = getModelStepsCost(m, chosenSteps);
+                const anchorCity =
+                  state.cities
+                    .filter((c) => c.owner === viewerFaction)
+                    .sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop)[0] ??
+                  undefined;
                 const proc = resolveCostWithProcurement(
                   stockpile,
                   privStock,
                   cost,
-                  autoProcure
+                  autoProcure,
+                  anchorCity
                 );
                 const trainTurns = getTrainingTurns(m);
 

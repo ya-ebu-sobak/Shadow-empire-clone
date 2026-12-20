@@ -1,4 +1,5 @@
 import type { City, NeutralCityArmy } from './types';
+import type { NeutralArmyAuditEvent } from './debugLog';
 
 /**
  * Abstract, city-bound private militia. It deliberately is not a player/raider
@@ -48,13 +49,22 @@ function takePrivateDerived(city: City, resource: 'food' | 'ammo', amount: numbe
  * One upkeep/recruitment pass per neutral-world turn. The militia is paid from
  * the city's private pool and consumes only that city's private warehouse.
  */
-export function advanceNeutralCityArmies(cities: City[]): void {
+export function advanceNeutralCityArmies(
+  cities: City[],
+  onAudit?: (audit: NeutralArmyAuditEvent) => void
+): void {
   for (const city of cities) {
     if (city.owner !== -1 || !city.privateEco || !city.privateStock?.derived) continue;
     const army = ensureArmy(city);
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
     let pool = Math.max(0, city.privateEco?.regionalPool ?? 0);
+
+    let artisanalAmmoCredits = 0;
+    let recruitCredits = 0;
+    let steelUsed = 0;
+    let recruited = 0;
+    let deserted = 0;
 
     // Wealth and available labour determine the sustainable garrison size.
     const wealthFactor = Math.min(1, pool / 1200);
@@ -93,6 +103,8 @@ export function advanceNeutralCityArmies(cities: City[]): void {
       city.privateEco.citizenCredits = Number(
         (Math.max(0, city.privateEco.citizenCredits ?? 0) + ARTISANAL_AMMO_CREDIT_COST).toFixed(2)
       );
+      artisanalAmmoCredits = ARTISANAL_AMMO_CREDIT_COST;
+      steelUsed += ARTISANAL_AMMO_STEEL_COST;
     }
 
     const foodNeed = (army.personnel / 1000) * FOOD_PER_1000;
@@ -117,6 +129,7 @@ export function advanceNeutralCityArmies(cities: City[]): void {
     // Grow slowly, only when the private pool and physical inputs can pay for it.
     const room = Math.max(0, army.targetPersonnel - army.personnel);
     const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, pop, workers * 0.08));
+    let totalAmmoUsed = ammoTaken;
     if (fullyPaid && fullySupplied && recruit >= 1) {
       const credits = recruit * RECRUIT_CREDITS_PER_PERSON;
       const ammo = recruit * RECRUIT_AMMO_PER_PERSON;
@@ -131,6 +144,10 @@ export function advanceNeutralCityArmies(cities: City[]): void {
         city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
         city.pop = Math.max(0, city.pop - Math.floor(recruit));
         army.personnel += Math.floor(recruit);
+        recruitCredits = Number(credits.toFixed(2));
+        steelUsed += steel;
+        totalAmmoUsed += ammo;
+        recruited = Math.floor(recruit);
       }
     }
 
@@ -140,6 +157,21 @@ export function advanceNeutralCityArmies(cities: City[]): void {
       const returned = Math.min(desertions, army.personnel);
       army.personnel -= returned;
       city.pop += returned;
+      deserted = returned;
+    }
+
+    if (onAudit) {
+      onAudit({
+        cityId: city.id,
+        artisanalAmmoCredits,
+        wagesPaid: Number(wagePaid.toFixed(2)),
+        recruitCredits,
+        foodUsed: Number(foodTaken.toFixed(2)),
+        ammoUsed: Number(totalAmmoUsed.toFixed(2)),
+        steelUsed: Number(steelUsed.toFixed(2)),
+        recruited,
+        deserted,
+      });
     }
   }
 }

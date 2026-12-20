@@ -14,7 +14,9 @@ import {
   WAREHOUSE_BUILDING_CAP,
   WAREHOUSE_CAPITAL_BONUS,
   addStockpilePhysicalValue,
+  ensureCityMarketPrices,
   getCityBuildingRate,
+  getCityPhysicalMarketPrice,
   getHexBuildingRate,
   getHexLevelOutputMult,
   getPhysicalResourceCategory,
@@ -103,6 +105,7 @@ export function ensureCityStocks(city: City): void {
   }
   if (!city.avgConsumption) city.avgConsumption = {};
   if (city.buildings.warehouse === undefined) city.buildings.warehouse = 0;
+  ensureCityMarketPrices(city);
 }
 
 export function syncFactionStockpilesFromCities(state: GameState, faction?: number): void {
@@ -175,7 +178,7 @@ export function addResourceToCityWarehouse(
   let sold = 0;
   let revenue = 0;
   if (excess > 0.01 && allowOverflowSell && city.overflowMode === 'sell') {
-    const unitPrice = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource) * 0.75;
+    const unitPrice = getCityPhysicalMarketPrice(city, resource) * 0.75;
     if (sector === 'public' && city.owner >= 0) {
       // Regional private pool buys discounted state surplus (conservation of money: regionalPool -> state treasury)
       const buyerBudget = Math.max(0, city.privateEco.regionalPool);
@@ -351,6 +354,111 @@ export function getShipmentCapacityWeight(shipment: Pick<CargoShipment, 'amount'
   return Math.max(2, Math.round(shipment.amount * 0.35));
 }
 
+export function recordCityMarketTrade(
+  city: City,
+  resource: PhysicalResourceKey,
+  sector: 'public' | 'private',
+  direction: 'buy' | 'sell',
+  amount: number,
+  credits: number
+): void {
+  if (amount <= 0 && credits <= 0) return;
+  ensureCityMarketPrices(city);
+  if (!city.marketStats) city.marketStats = {};
+  const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
+  const price = getCityPhysicalMarketPrice(city, resource);
+  const existing = city.marketStats[resource] ?? {
+    price,
+    prevPrice: price,
+    basePrice: base,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    pressure: 'balanced' as const,
+    publicBought: 0,
+    publicSold: 0,
+    publicCredits: 0,
+    privateBought: 0,
+    privateSold: 0,
+    privateCredits: 0,
+  };
+  if (sector === 'public') {
+    if (direction === 'buy') existing.publicBought = Number((existing.publicBought + amount).toFixed(2));
+    else existing.publicSold = Number((existing.publicSold + amount).toFixed(2));
+    existing.publicCredits = Number((existing.publicCredits + credits).toFixed(2));
+  } else {
+    if (direction === 'buy') existing.privateBought = Number((existing.privateBought + amount).toFixed(2));
+    else existing.privateSold = Number((existing.privateSold + amount).toFixed(2));
+    existing.privateCredits = Number((existing.privateCredits + credits).toFixed(2));
+  }
+  city.marketStats[resource] = existing;
+}
+
+export function refundAndCancelCargoShipment(
+  state: GameState,
+  shipment: CargoShipment,
+  fallbackCity?: City
+): { refundedCredits: number; returnedAmount: number } {
+  const sourceCity =
+    state.cities.find((c) => c.id === shipment.sourceCityId) ??
+    fallbackCity ??
+    state.cities.find((c) => c.id === shipment.targetCityId && c.owner === shipment.faction);
+  const targetCity = state.cities.find((c) => c.id === shipment.targetCityId);
+  const srcSector = shipment.sourceSector ?? shipment.sector;
+
+  let returnedAmount = 0;
+  if (sourceCity) {
+    const dep = addResourceToCityWarehouse(
+      state,
+      sourceCity,
+      srcSector,
+      shipment.resource,
+      shipment.amount,
+      true
+    );
+    returnedAmount = Number((dep.added + dep.sold).toFixed(2));
+  }
+
+  const prepaid =
+    shipment.prepaidCredits ??
+    (shipment.unitPriceCredits !== undefined && shipment.unitPriceCredits > 0
+      ? Number((shipment.amount * shipment.unitPriceCredits).toFixed(2))
+      : 0);
+
+  let refundedCredits = 0;
+  if (prepaid > 0.01 && sourceCity) {
+    const isPrivateInterCity =
+      shipment.sector === 'private' && srcSector === 'private' && shipment.sourceCityId !== shipment.targetCityId;
+    const isPublicB2G = shipment.sector === 'public' && srcSector === 'private';
+
+    if (isPrivateInterCity && targetCity) {
+      const sellerAvail = Math.max(0, sourceCity.privateEco.regionalPool);
+      refundedCredits = Number(Math.min(prepaid, sellerAvail).toFixed(2));
+      if (refundedCredits > 0.01) {
+        sourceCity.privateEco.regionalPool = Number(
+          (sourceCity.privateEco.regionalPool - refundedCredits).toFixed(2)
+        );
+        targetCity.privateEco.regionalPool = Number(
+          (targetCity.privateEco.regionalPool + refundedCredits).toFixed(2)
+        );
+      }
+    } else if (isPublicB2G && state.stockpiles[shipment.faction]) {
+      const sellerAvail = Math.max(0, sourceCity.privateEco.regionalPool);
+      refundedCredits = Number(Math.min(prepaid, sellerAvail).toFixed(2));
+      if (refundedCredits > 0.01) {
+        sourceCity.privateEco.regionalPool = Number(
+          (sourceCity.privateEco.regionalPool - refundedCredits).toFixed(2)
+        );
+        state.stockpiles[shipment.faction].derived.credits = Number(
+          (state.stockpiles[shipment.faction].derived.credits + refundedCredits).toFixed(2)
+        );
+      }
+    }
+  }
+
+  return { refundedCredits, returnedAmount };
+}
+
 export function dispatchCargoShipment(
   state: GameState,
   params: {
@@ -367,6 +475,7 @@ export function dispatchCargoShipment(
     amount: number;
     routeInfo: LogisticsRouteResult;
     unitPriceCredits?: number;
+    prepaidCredits?: number;
   }
 ): CargoShipment | null {
   const {
@@ -383,6 +492,7 @@ export function dispatchCargoShipment(
     amount,
     routeInfo,
     unitPriceCredits,
+    prepaidCredits,
   } = params;
   if (amount <= 0.01) return null;
   ensureCityStocks(sourceCity);
@@ -401,6 +511,7 @@ export function dispatchCargoShipment(
     id: `shp-${nextId}`,
     faction,
     sector,
+    sourceSector: srcSec,
     purpose,
     sourceCityId: sourceCity.id,
     targetCityId,
@@ -418,6 +529,7 @@ export function dispatchCargoShipment(
     priority: getShipmentPriority(resource),
     stalled: false,
     unitPriceCredits,
+    prepaidCredits,
   };
   state.cargoShipments.push(shipment);
   return shipment;
@@ -1468,10 +1580,7 @@ export function reclaimTerritory(state: GameState): void {
         ? transferredProjects.get(shipment.targetProjectId)
         : undefined;
       if (!transfer || shipment.faction !== transfer.oldFaction) return true;
-      const sourceCity = cities.find((city) => city.id === shipment.sourceCityId);
-      if (sourceCity) {
-        addResourceToCityWarehouse(state, sourceCity, shipment.sector, shipment.resource, shipment.amount, true);
-      }
+      refundAndCancelCargoShipment(state, shipment);
       return false;
     });
   }
@@ -1872,40 +1981,44 @@ export function runAutomaticCityOrders(
       candidates.push({ city: src, surplus, route });
     }
 
-    candidates.sort((a, b) => a.route.turns - b.route.turns || b.surplus - a.surplus);
+    if (ord.sector === 'private') {
+      candidates.sort((a, b) => {
+        const pa = getCityPhysicalMarketPrice(a.city, ord.resource);
+        const pb = getCityPhysicalMarketPrice(b.city, ord.resource);
+        return pa - pb || a.route.turns - b.route.turns || b.surplus - a.surplus;
+      });
+    } else {
+      candidates.sort((a, b) => a.route.turns - b.route.turns || b.surplus - a.surplus);
+    }
 
     for (const cand of candidates) {
       if (stillNeeded <= 0.1) break;
       const sendAmt = Math.min(stillNeeded, cand.surplus);
       if (sendAmt <= 0.1) continue;
 
-      // For private inter-city trade, buyer regionalPool pays seller regionalPool (strict credit conservation!)
-      let unitPrice: number | undefined;
-      let actualAmt = sendAmt;
-      if (ord.sector === 'private' && cand.city.id !== ord.targetCity.id) {
-        const price = getResourceMarketPrice(getPhysicalResourceCategory(ord.resource), ord.resource);
-        const buyerPool = Math.max(0, ord.targetCity.privateEco.regionalPool);
-        const maxAffordable = price > 0 ? buyerPool / price : actualAmt;
-        actualAmt = Math.min(actualAmt, maxAffordable);
-        if (actualAmt <= 0.1) continue;
-        const pay = Number((actualAmt * price).toFixed(2));
-        ord.targetCity.privateEco.regionalPool = Number(
-          (ord.targetCity.privateEco.regionalPool - pay).toFixed(2)
-        );
-        cand.city.privateEco.regionalPool = Number(
-          (cand.city.privateEco.regionalPool + pay).toFixed(2)
-        );
-        unitPrice = price;
-      }
-
       if (cand.city.id === ord.targetCity.id && ord.reason === 'construction' && cand.route.turns === 0) {
         // Immediate local construction handoff
         continue;
       }
 
+      // For private inter-city trade, buyer regionalPool prepays seller regionalPool at source city's local price (strict credit conservation!)
+      let unitPrice: number | undefined;
+      let prepaidCredits: number | undefined;
+      let actualAmt = sendAmt;
+      const isPrivateInterCityTrade = ord.sector === 'private' && cand.city.id !== ord.targetCity.id;
+      if (isPrivateInterCityTrade) {
+        const price = getCityPhysicalMarketPrice(cand.city, ord.resource);
+        const buyerPool = Math.max(0, ord.targetCity.privateEco.regionalPool);
+        const maxAffordable = price > 0 ? buyerPool / price : actualAmt;
+        actualAmt = Math.min(actualAmt, maxAffordable);
+        if (actualAmt <= 0.1) continue;
+        unitPrice = price;
+      }
+
       const shipped = dispatchCargoShipment(state, {
         faction,
         sector: ord.sector,
+        sourceSector: ord.sector,
         purpose: ord.reason === 'construction' ? 'construction' : 'city_order',
         sourceCity: cand.city,
         targetCityId: ord.targetCity.id,
@@ -1916,8 +2029,21 @@ export function runAutomaticCityOrders(
         amount: actualAmt,
         routeInfo: cand.route,
         unitPriceCredits: unitPrice,
+        prepaidCredits,
       });
       if (shipped) {
+        if (isPrivateInterCityTrade && unitPrice !== undefined) {
+          const pay = Number((shipped.amount * unitPrice).toFixed(2));
+          shipped.prepaidCredits = pay;
+          ord.targetCity.privateEco.regionalPool = Number(
+            (ord.targetCity.privateEco.regionalPool - pay).toFixed(2)
+          );
+          cand.city.privateEco.regionalPool = Number(
+            (cand.city.privateEco.regionalPool + pay).toFixed(2)
+          );
+          recordCityMarketTrade(cand.city, ord.resource, 'private', 'sell', shipped.amount, pay);
+          recordCityMarketTrade(ord.targetCity, ord.resource, 'private', 'buy', shipped.amount, pay);
+        }
         stillNeeded = Math.max(0, stillNeeded - shipped.amount);
         fulfilled += shipped.amount;
         if (!cand.city.logisticsStats) {
@@ -1931,7 +2057,7 @@ export function runAutomaticCityOrders(
 
     // Fallback B2G procurement across connected cities for unmet public orders (e.g. private farms feeding regional cities)
     if (ord.sector === 'public' && stillNeeded > 0.1 && autoProcure && state.stockpiles[faction]) {
-      const privCandidates: { city: City; surplus: number; route: LogisticsRouteResult }[] = [];
+      const privCandidates: { city: City; surplus: number; route: LogisticsRouteResult; price: number }[] = [];
       for (const src of ownedCities) {
         if (src.id === ord.targetCity.id && ord.reason !== 'construction') continue;
         if (src.id === ord.targetCity.id && ord.targetX === src.x && ord.targetY === src.y) continue;
@@ -1943,13 +2069,18 @@ export function runAutomaticCityOrders(
 
         const route = findLogisticsRoute(state, [src.x, src.y], [ord.targetX, ord.targetY], faction);
         if (!route) continue;
-        privCandidates.push({ city: src, surplus, route });
+        privCandidates.push({
+          city: src,
+          surplus,
+          route,
+          price: getCityPhysicalMarketPrice(src, ord.resource),
+        });
       }
-      privCandidates.sort((a, b) => a.route.turns - b.route.turns || b.surplus - a.surplus);
+      privCandidates.sort((a, b) => a.price - b.price || a.route.turns - b.route.turns || b.surplus - a.surplus);
 
-      const price = getResourceMarketPrice(getPhysicalResourceCategory(ord.resource), ord.resource);
       for (const cand of privCandidates) {
         if (stillNeeded <= 0.1) break;
+        const price = cand.price;
         const treasury = Math.max(0, state.stockpiles[faction].derived.credits);
         const maxAfford = price > 0 ? treasury / price : stillNeeded;
         const sendAmt = Math.min(stillNeeded, cand.surplus, maxAfford);
@@ -1972,6 +2103,7 @@ export function runAutomaticCityOrders(
         });
         if (shipped) {
           const pay = Number((shipped.amount * price).toFixed(2));
+          shipped.prepaidCredits = pay;
           state.stockpiles[faction].derived.credits = Math.max(
             0,
             Number((state.stockpiles[faction].derived.credits - pay).toFixed(2))
@@ -1979,6 +2111,8 @@ export function runAutomaticCityOrders(
           cand.city.privateEco.regionalPool = Number(
             (cand.city.privateEco.regionalPool + pay).toFixed(2)
           );
+          recordCityMarketTrade(cand.city, ord.resource, 'private', 'sell', shipped.amount, pay);
+          recordCityMarketTrade(ord.targetCity, ord.resource, 'public', 'buy', shipped.amount, pay);
           stillNeeded = Math.max(0, stillNeeded - shipped.amount);
           fulfilled += shipped.amount;
           if (!cand.city.logisticsStats) {

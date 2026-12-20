@@ -11,6 +11,7 @@ import {
   Play,
   Route,
   Trash2,
+  TrendingUp,
   Truck,
   Users,
   X,
@@ -44,10 +45,13 @@ import {
   addResourceCosts,
   getCityBuildingDemolishRefund,
   getCityBuildingRate,
+  getCityPhysicalMarketPrice,
   getFactionColor,
   getFactionName,
+  getPhysicalResourceCategory,
   getPhysicalResourceName,
   getPhysicalResourceShort,
+  getResourceMarketPrice,
   getStockpileMaxPhysicalEntry,
   getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
@@ -111,6 +115,12 @@ import {
 } from '../game/raiders';
 import { validateBuildOnHex, validateBuildRoad } from '../game/reducer';
 import { getReserveAmount } from '../game/reserves';
+import {
+  PriceSparkline,
+  formatMarketTooltip,
+  getMarketPressureInfo,
+  getPriceDeltaInfo,
+} from './PriceSparkline';
 import type {
   BuildMaterial,
   CityBuildingType,
@@ -200,6 +210,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
   const [recruitAsHq, setRecruitAsHq] = useState(false);
   const [showAllCityRes, setShowAllCityRes] = useState(false);
+  const [showAllCityPrices, setShowAllCityPrices] = useState(false);
   const [wageDraft, setWageDraft] = useState<string | null>(null);
 
   const selectedUnitsList = state.units.filter(
@@ -918,11 +929,21 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     </div>
                     {refitCandidates.map((nm) => {
                       const rCost = getRefitCost(model, nm, activeUnit.size);
+                      const refitCity =
+                        state.cities.find(
+                          (c) =>
+                            c.x === activeUnit.x &&
+                            c.y === activeUnit.y &&
+                            c.owner === activeUnit.owner
+                        ) ??
+                        inspectedRegionCity ??
+                        undefined;
                       const proc = resolveCostWithProcurement(
                         stockpile,
                         privStock,
                         rCost,
-                        autoProcure
+                        autoProcure,
+                        refitCity
                       );
                       return (
                         <button
@@ -2359,21 +2380,210 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                     <span className="text-[#8B98A8]">
                                       ({isInbound ? `из ${partnerName}` : s.purpose === 'construction' ? `стройка [${s.targetX},${s.targetY}]` : `в ${partnerName}`})
                                     </span>
+                                    {(s.prepaidCredits ?? 0) > 0.01 && (
+                                      <span
+                                        className="ml-1 font-mono-tabular text-[#FACC15]"
+                                        title={`Предоплата по цене ${s.unitPriceCredits?.toFixed(2) ?? '?'} Кр/ед`}
+                                      >
+                                        {s.prepaidCredits?.toFixed(1)} Кр
+                                      </span>
+                                    )}
                                   </span>
-                                  <span
-                                    className={`font-mono-tabular shrink-0 ${
-                                      s.stalled ? 'text-[#EF4444]' : 'text-[#38BDF8]'
-                                    }`}
-                                    title={s.stallReason}
-                                  >
-                                    {s.stalled ? 'Отрез!' : `${s.turnsRemaining} х.`}
-                                  </span>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`font-mono-tabular ${
+                                        s.stalled ? 'text-[#EF4444]' : 'text-[#38BDF8]'
+                                      }`}
+                                      title={s.stallReason}
+                                    >
+                                      {s.stalled ? 'Отрез!' : `${s.turnsRemaining} х.`}
+                                    </span>
+                                    {canEditCity && s.faction === state.currentFaction && (
+                                      <button
+                                        type="button"
+                                        title="Отменить рейс и вернуть груз и предоплату"
+                                        onClick={() =>
+                                          onDispatch({
+                                            type: 'CANCEL_CARGO_SHIPMENT',
+                                            shipmentId: s.id,
+                                          })
+                                        }
+                                        className="text-[#8B98A8] hover:text-[#EF4444] font-bold leading-none px-0.5"
+                                      >
+                                        ×
+                                      </button>
+                                    )}
+                                  </div>
                                 </div>
                               );
                             })}
                           </div>
                         </div>
                       )}
+
+                      {/* Local Dynamic Market Prices Section */}
+                      {(() => {
+                        const KEY_CITY_MARKET_RES: PhysicalResourceKey[] = [
+                          'food',
+                          'water',
+                          'timber',
+                          'coal',
+                          'oil',
+                          'steel',
+                          'fuel',
+                          'ammo',
+                        ];
+                        const priceKeys = showAllCityPrices
+                          ? PHYSICAL_RESOURCE_KEYS
+                          : KEY_CITY_MARKET_RES;
+                        const factionCredits = state.stockpiles[viewerFaction]?.derived.credits ?? 0;
+                        return (
+                          <div className="pt-2.5 border-t border-[#2A3441]/80 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="flex items-center gap-1.5 font-semibold text-[#E6EDF3]">
+                                <TrendingUp className="w-3.5 h-3.5 text-[#E08A3C]" />
+                                <span>Локальный рынок</span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setShowAllCityPrices((v) => !v)}
+                                className="text-[10.5px] text-[#8B98A8] hover:text-[#E6EDF3] underline"
+                              >
+                                {showAllCityPrices ? 'Основные' : 'Все (12)'}
+                              </button>
+                            </div>
+                            <div className="text-[10px] text-[#64748B]">
+                              Пересчёт раз в ход · пунктир — база · наведите на цену для сделок гос/частн.
+                            </div>
+                            <div className="border border-[#2A3441] rounded overflow-hidden">
+                              <table className="w-full text-[10.5px]">
+                                <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
+                                  <tr>
+                                    <th className="text-left font-medium px-2 py-1">Рес.</th>
+                                    <th className="text-center font-medium px-1 py-1">Тренд</th>
+                                    <th className="text-right font-medium px-1.5 py-1">Цена</th>
+                                    <th className="text-right font-medium px-1.5 py-1">Изм.</th>
+                                    <th className="text-right font-medium px-1.5 py-1">Сделка</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[#2A3441]/70">
+                                  {priceKeys.map((rk) => {
+                                    const cat = getPhysicalResourceCategory(rk);
+                                    const basePrice = getResourceMarketPrice(cat, rk);
+                                    const price = getCityPhysicalMarketPrice(city, rk);
+                                    const ratioPct =
+                                      basePrice > 0 ? Math.round((price / basePrice) * 100) : 100;
+                                    const stat = city.marketStats?.[rk];
+                                    const history = city.marketPriceHistory?.[rk] ?? [price];
+                                    const prevPrice =
+                                      stat?.prevPrice ??
+                                      (history.length > 1 ? history[history.length - 2] : basePrice);
+                                    const deltaInfo = getPriceDeltaInfo(price, prevPrice);
+                                    const pressureInfo = getMarketPressureInfo(
+                                      stat?.pressure ?? 'balanced'
+                                    );
+                                    const tooltip = formatMarketTooltip(
+                                      `${getPhysicalResourceName(rk)} (${city.name})`,
+                                      price,
+                                      basePrice,
+                                      stat
+                                    );
+                                    const pubV = getStockpilePhysicalValue(city.publicStock, rk);
+                                    const privV = getStockpilePhysicalValue(city.privateStock, rk);
+                                    const canBuy =
+                                      canEditCity &&
+                                      privV > 0.05 &&
+                                      pubCap - pubV > 0.05 &&
+                                      factionCredits >= price * 0.1;
+                                    const canSell =
+                                      canEditCity &&
+                                      pubV > 0.05 &&
+                                      privCap - privV > 0.05 &&
+                                      city.privateEco.regionalPool >= price * 0.1;
+                                    return (
+                                      <tr
+                                        key={rk}
+                                        className="bg-[#11171E] hover:bg-[#1A222C]"
+                                        title={tooltip}
+                                      >
+                                        <td className="px-2 py-1 whitespace-nowrap">
+                                          <div className="font-medium text-[#E6EDF3]">
+                                            {getPhysicalResourceShort(rk)}
+                                          </div>
+                                          <div className={`text-[9.5px] leading-none ${pressureInfo.colorClass}`}>
+                                            {pressureInfo.label}
+                                          </div>
+                                        </td>
+                                        <td className="px-1 py-1 text-center">
+                                          <PriceSparkline
+                                            history={history}
+                                            basePrice={basePrice}
+                                            width={42}
+                                            height={15}
+                                          />
+                                        </td>
+                                        <td className="px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap">
+                                          <div className="text-[#E6EDF3] font-semibold leading-tight">
+                                            {price.toFixed(2)}
+                                          </div>
+                                          <div className="text-[9.5px] text-[#64748B] leading-none">
+                                            {ratioPct}%
+                                          </div>
+                                        </td>
+                                        <td
+                                          className={`px-1.5 py-1 text-right font-mono-tabular whitespace-nowrap ${deltaInfo.colorClass}`}
+                                        >
+                                          {deltaInfo.text}
+                                        </td>
+                                        <td className="px-1.5 py-1 text-right whitespace-nowrap">
+                                          <div className="inline-flex items-center gap-0.5 font-mono-tabular text-[10px]">
+                                            <button
+                                              type="button"
+                                              disabled={!canBuy}
+                                              title={`Купить до 10 ед. в ${city.name} по ${price.toFixed(2)} Кр`}
+                                              onClick={() =>
+                                                onDispatch({
+                                                  type: 'MARKET_TRADE_RESOURCE',
+                                                  category: cat,
+                                                  resource: rk,
+                                                  direction: 'buy',
+                                                  amount: 10,
+                                                  cityId: city.id,
+                                                })
+                                              }
+                                              className="px-1 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#22C55E] text-[#22C55E] disabled:opacity-35"
+                                            >
+                                              +10
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={!canSell}
+                                              title={`Продать до 10 ед. в ${city.name} по ${price.toFixed(2)} Кр`}
+                                              onClick={() =>
+                                                onDispatch({
+                                                  type: 'MARKET_TRADE_RESOURCE',
+                                                  category: cat,
+                                                  resource: rk,
+                                                  direction: 'sell',
+                                                  amount: 10,
+                                                  cityId: city.id,
+                                                })
+                                              }
+                                              className="px-1 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] text-[#E08A3C] disabled:opacity-35"
+                                            >
+                                              −10
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })()}
@@ -3362,7 +3572,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                     stockpile,
                                     privStock,
                                     cost,
-                                    autoProcure
+                                    autoProcure,
+                                    city
                                   );
                                   if (proc.affordable) {
                                     chosenSize = targetSize;

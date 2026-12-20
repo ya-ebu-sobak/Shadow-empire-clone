@@ -266,6 +266,7 @@ export interface CargoShipment {
   id: string;
   faction: number;
   sector: 'public' | 'private';
+  sourceSector?: 'public' | 'private';
   purpose: 'city_order' | 'construction' | 'military';
   sourceCityId: string;
   targetCityId: string;
@@ -284,6 +285,25 @@ export interface CargoShipment {
   stalled: boolean;
   stallReason?: string;
   unitPriceCredits?: number;
+  prepaidCredits?: number;
+}
+
+export type MarketPricePressure = 'deficit' | 'surplus' | 'balanced';
+
+export interface CityMarketResourceStats {
+  price: number;
+  prevPrice: number;
+  basePrice: number;
+  localProd: number;
+  localCons: number;
+  localStock: number;
+  pressure: MarketPricePressure;
+  publicBought: number;
+  publicSold: number;
+  publicCredits: number;
+  privateBought: number;
+  privateSold: number;
+  privateCredits: number;
 }
 
 export interface NeutralCityArmy {
@@ -328,6 +348,9 @@ export interface City {
   autoOrderConfig?: CityAutoOrderConfig;
   avgConsumption?: Partial<Record<PhysicalResourceKey, number>>;
   logisticsStats?: CityLogisticsStats;
+  marketPrices?: Partial<Record<PhysicalResourceKey, number>>;
+  marketPriceHistory?: Partial<Record<PhysicalResourceKey, number[]>>;
+  marketStats?: Partial<Record<PhysicalResourceKey, CityMarketResourceStats>>;
   powerGridOutput?: number; // Randomized energy output per Ancient Generator for current turn (8..20)
   pausedBuildings?: Partial<Record<CityBuildingType, number>>;
   buildingRates?: Partial<Record<CityBuildingType, number>>;
@@ -782,6 +805,7 @@ export interface PlanetConfig {
   climate: 0 | 1 | 2;
   ruggedness: 0 | 1 | 2;
   players: number;
+  debugLogEnabled?: boolean;
 }
 
 export interface PlayerSlot {
@@ -848,8 +872,182 @@ export interface GameState {
   lastRaiderSpawnTurn?: number;
   banditGangs?: BanditGang[];
   lootRegions?: LootRegion[];
+  debugLog?: DebugEconomyLog;
   log: string[];
   winner: number | null;
+}
+
+export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'external';
+
+export type MoneyFlowStage =
+  | 'prep'
+  | 'construction'
+  | 'economy'
+  | 'overflow'
+  | 'private_ai'
+  | 'auto_orders'
+  | 'militia'
+  | 'action';
+
+export interface MoneyFlowLine {
+  label: string;
+  from: WalletId;
+  to: WalletId;
+  amount: number;
+  stage: MoneyFlowStage;
+  note?: string;
+}
+
+export interface WalletAudit {
+  before: number;
+  after: number;
+  inflows: number;
+  outflows: number;
+  expectedAfter: number;
+  drift: number;
+}
+
+export interface DebugStageDrift {
+  stage: MoneyFlowStage;
+  label: string;
+  treasuryDelta: number | null;
+  citizensDelta: number;
+  poolDelta: number;
+  treasuryLogged: number | null;
+  citizensLogged: number;
+  poolLogged: number;
+  treasuryDrift: number | null;
+  citizensDrift: number;
+  poolDrift: number;
+}
+
+export type DebugAnomalyCategory = 'money' | 'resources' | 'market' | 'labor';
+export type DebugAnomalySeverity = 'warn' | 'critical';
+
+export interface DebugAnomaly {
+  id: string;
+  category: DebugAnomalyCategory;
+  severity: DebugAnomalySeverity;
+  code: string;
+  title: string;
+  detail: string;
+  value?: number;
+  cityId?: string;
+  cityName?: string;
+}
+
+export interface DebugResourceSnapshot {
+  pubProd: number;
+  privProd: number;
+  pubCons: number;
+  privCons: number;
+  lostLogistics: number;
+  net: number;
+  pubStock: number;
+  privStock: number;
+  overflowBlocked: number;
+  overflowSold: number;
+  deficit: number;
+  turnsCover: number | null;
+}
+
+export interface DebugCitySummary {
+  cityId: string;
+  cityName: string;
+  pop: number;
+  housingCap: number;
+  qol: number;
+  civTier: CivTier;
+  births: number;
+  deaths: number;
+  overcrowdingDeaths: number;
+  starvationDeaths: number;
+  migrationIn: number;
+  availableWorkers: number;
+  publicWorkers: number;
+  privateWorkers: number;
+  unemployed: number;
+  openJobs: number;
+  laborCompetition: boolean;
+  publicWage: number;
+  privateWage: number;
+  citizenCredits: number;
+  regionalPool: number;
+  foodDeficit: number;
+  militiaPersonnel?: number;
+  militiaWages?: number;
+  issues: string[];
+}
+
+export interface DebugTurnLogEntry {
+  id: number;
+  turn: number;
+  kind: 'faction' | 'neutral_city';
+  faction: number;
+  cityId?: string;
+  cityName?: string;
+  subjectName: string;
+  isAI: boolean;
+  timestamp: string;
+  wallets: {
+    treasury: WalletAudit | null;
+    citizens: WalletAudit;
+    privatePool: WalletAudit;
+  };
+  flowLines: MoneyFlowLine[];
+  stageDrifts: DebugStageDrift[];
+  externalIn: number;
+  externalOut: number;
+  internalBalanceDrift: number;
+  treasuryPayRatio: number;
+  collectScale: number;
+  resources: Partial<Record<PhysicalResourceKey, DebugResourceSnapshot>>;
+  energyRatio: number;
+  pubEnergyRatio: number;
+  privEnergyRatio: number;
+  lisUsed: number;
+  lisGenerated: number;
+  bottleneckHexes: number;
+  disconnectedBuildings: number;
+  stalledShipments: number;
+  totalOverflowBlocked: number;
+  totalOverflowSold: number;
+  populationTotal: number;
+  housingCapTotal: number;
+  avgQol: number;
+  workforceAvailable: number;
+  publicWorkforceUsed: number;
+  privateWorkforceUsed: number;
+  unemployedTotal: number;
+  openJobsTotal: number;
+  cities: DebugCitySummary[];
+  anomalies: DebugAnomaly[];
+}
+
+export interface DebugActionEvent {
+  id: number;
+  turn: number;
+  faction: number;
+  factionName: string;
+  actionType: string;
+  summary: string;
+  timestamp: string;
+  treasuryDelta: number;
+  citizensDelta: number;
+  poolDelta: number;
+  totalDelta: number;
+  resourceDeltas: Partial<Record<PhysicalResourceKey, number>>;
+  untracedDelta: number;
+  hasLeak: boolean;
+}
+
+export interface DebugEconomyLog {
+  turnEntries: DebugTurnLogEntry[];
+  actionEvents: DebugActionEvent[];
+  nextEntryId: number;
+  nextEventId: number;
+  droppedTurns: number;
+  droppedEvents: number;
 }
 
 export type TradableResourceKey = RawResourceType | Exclude<DerivedResourceType, 'credits'>;
@@ -931,4 +1129,6 @@ export type GameAction =
       amount: number;
       cityId?: string;
     }
+  | { type: 'CANCEL_CARGO_SHIPMENT'; shipmentId: string }
+  | { type: 'CLEAR_DEBUG_LOG' }
   | { type: 'END_TURN' };

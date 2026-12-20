@@ -531,6 +531,110 @@ export function getResourceMarketPrice(
   return DERIVED_MARKET_PRICES[resource as Exclude<DerivedResourceType, 'credits'>] ?? 1;
 }
 
+export const PRICE_MIN_MULT = 0.25;
+export const PRICE_MAX_MULT = 10.0;
+export const PRICE_MAX_STEP_PCT = 0.1;
+export const PRICE_MAX_STEP_ABS = 0.5;
+export const PRICE_HISTORY_LIMIT = 16;
+
+function roundPrice(v: number): number {
+  return Math.max(0.01, Number(v.toFixed(2)));
+}
+
+export function clampResourcePrice(basePrice: number, price: number): number {
+  const minP = Math.max(0.01, Number((basePrice * PRICE_MIN_MULT).toFixed(2)));
+  const maxP = Math.max(minP, Number((basePrice * PRICE_MAX_MULT).toFixed(2)));
+  return roundPrice(Math.min(maxP, Math.max(minP, price)));
+}
+
+export function getCityResourceMarketPrice(
+  city: Pick<City, 'marketPrices'> | null | undefined,
+  category: 'raw' | 'derived',
+  resource: RawResourceType | DerivedResourceType
+): number {
+  if (resource === 'credits') return 1;
+  const base = getResourceMarketPrice(category, resource);
+  const local = city?.marketPrices?.[resource as PhysicalResourceKey];
+  if (local === undefined || !Number.isFinite(local) || local <= 0) {
+    return base;
+  }
+  return clampResourcePrice(base, local);
+}
+
+export function getCityPhysicalMarketPrice(
+  city: Pick<City, 'marketPrices'> | null | undefined,
+  resource: PhysicalResourceKey
+): number {
+  return getCityResourceMarketPrice(city, getPhysicalResourceCategory(resource), resource);
+}
+
+export function ensureCityMarketPrices(city: City): void {
+  if (!city.marketPrices) city.marketPrices = {};
+  if (!city.marketPriceHistory) city.marketPriceHistory = {};
+  if (!city.marketStats) city.marketStats = {};
+  for (const key of PHYSICAL_RESOURCE_KEYS) {
+    const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
+    const cur = city.marketPrices[key];
+    const valid = cur !== undefined && Number.isFinite(cur) && cur > 0
+      ? clampResourcePrice(base, cur)
+      : base;
+    city.marketPrices[key] = valid;
+    const hist = city.marketPriceHistory[key];
+    if (!Array.isArray(hist) || hist.length === 0) {
+      city.marketPriceHistory[key] = [valid];
+    }
+  }
+}
+
+export function computeNextCityResourcePrice(params: {
+  resource: PhysicalResourceKey;
+  currentPrice: number;
+  localProd: number;
+  localCons: number;
+  localStock: number;
+  avgCons?: number;
+}): {
+  nextPrice: number;
+  targetPrice: number;
+  pressure: 'deficit' | 'surplus' | 'balanced';
+} {
+  const { resource, currentPrice, localProd, localCons, localStock, avgCons = 0 } = params;
+  const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
+  const current = clampResourcePrice(base, currentPrice > 0 ? currentPrice : base);
+
+  let pressureScore = 0;
+  if (localProd > 0.01 || localCons > 0.01 || localStock > 0.01) {
+    const demandScale = Math.max(localCons, avgCons, 2);
+    const netFlow = localProd - localCons;
+    const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
+    const flowPressure = -flowRatio * 0.8;
+
+    const targetBuffer = 8;
+    const coverTurns = localStock / demandScale;
+    const stockPressure =
+      coverTurns < targetBuffer
+        ? ((targetBuffer - coverTurns) / targetBuffer) * 1.15
+        : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
+
+    pressureScore = flowPressure + stockPressure;
+  }
+
+  const rawTarget = base * Math.exp(pressureScore);
+  const targetPrice = clampResourcePrice(base, rawTarget);
+  const maxStep = Math.max(current * PRICE_MAX_STEP_PCT, PRICE_MAX_STEP_ABS);
+  const step = Math.max(-maxStep, Math.min(maxStep, targetPrice - current));
+  const nextPrice = clampResourcePrice(base, current + step);
+
+  const pressure: 'deficit' | 'surplus' | 'balanced' =
+    pressureScore > 0.12
+      ? 'deficit'
+      : pressureScore < -0.12
+        ? 'surplus'
+        : 'balanced';
+
+  return { nextPrice, targetPrice, pressure };
+}
+
 export const ROAD_META: Record<
   RoadTier,
   {

@@ -17,6 +17,7 @@ import {
   MAX_HEX_LEVEL,
   PHYSICAL_DERIVED_LIST,
   PHYSICAL_RESOURCE_KEYS,
+  PRICE_HISTORY_LIMIT,
   PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
@@ -30,7 +31,11 @@ import {
   WORKFORCE_PARTICIPATION,
   addResourceCosts,
   addStockpilePhysicalValue,
+  computeNextCityResourcePrice,
+  ensureCityMarketPrices,
   getCityBuildingRate,
+  getCityPhysicalMarketPrice,
+  getCityResourceMarketPrice,
   getHalfResourceCost,
   getHexBuildingInvestedCost,
   getHexBuildingRate,
@@ -70,10 +75,21 @@ import {
   getCityPublicCapacity,
   getShipmentCapacityWeight,
   reclaimTerritory,
+  recordCityMarketTrade,
   assignRegions,
   runAutomaticCityOrders,
   syncFactionStockpilesFromCities,
 } from './logistics';
+import {
+  captureCityWallets,
+  captureFactionWallets,
+  createTurnAuditSink,
+  finalizeNeutralCityTurnAudit,
+  isDebugLogEnabled,
+  type MonetaryAuditSnapshot,
+  type NeutralArmyAuditEvent,
+  type TurnAuditSink,
+} from './debugLog';
 import type {
   AutoTradeRule,
   BuildMaterial,
@@ -236,7 +252,8 @@ export function resolveCostWithProcurement(
   stateStockpile: FactionStockpile,
   privateStockpile: FactionStockpile | undefined,
   cost: ResourceCost,
-  autoProcure = true
+  autoProcure = true,
+  pricingCity?: Pick<City, 'marketPrices'> | null
 ): ProcurementResolution {
   const stateRaw: Partial<Record<RawResourceType, number>> = {};
   const privRaw: Partial<Record<RawResourceType, number>> = {};
@@ -263,7 +280,7 @@ export function resolveCostWithProcurement(
             feasible = false;
           } else {
             privRaw[key] = shortfall;
-            procurementCredits += shortfall * getResourceMarketPrice('raw', key);
+            procurementCredits += shortfall * getCityResourceMarketPrice(pricingCity, 'raw', key);
           }
         }
       }
@@ -288,7 +305,7 @@ export function resolveCostWithProcurement(
             feasible = false;
           } else {
             privDerived[key] = shortfall;
-            procurementCredits += shortfall * getResourceMarketPrice('derived', key);
+            procurementCredits += shortfall * getCityResourceMarketPrice(pricingCity, 'derived', key);
           }
         }
       }
@@ -2159,7 +2176,8 @@ function allocateDualInputs(
   privAvail: Record<RawResourceType, number>,
   autoProcure: boolean,
   b2gBudget: number,
-  b2pBudget: number
+  b2pBudget: number,
+  pricingCity?: Pick<City, 'marketPrices'> | null
 ): {
   pubScales: Map<string, number>;
   privScales: Map<string, number>;
@@ -2203,7 +2221,7 @@ function allocateDualInputs(
     const b2pAlloc = allocateProportionalInputs(remPrivConsumers, pubSurplus);
     let rawCost = 0;
     for (const r of RAW_RESOURCE_LIST) {
-      rawCost += b2pAlloc.consumed[r] * getResourceMarketPrice('raw', r);
+      rawCost += b2pAlloc.consumed[r] * getCityResourceMarketPrice(pricingCity, 'raw', r);
     }
     if (rawCost > 1e-6) {
       const budgetFactor = Math.min(1, b2pBudget / rawCost);
@@ -2217,7 +2235,7 @@ function allocateDualInputs(
             const qty = sc * (amt ?? 0);
             const key = r as RawResourceType;
             b2pPurchased[key] += qty;
-            cCost += qty * getResourceMarketPrice('raw', key);
+            cCost += qty * getCityResourceMarketPrice(pricingCity, 'raw', key);
           }
         }
         b2pCostByConsumer.set(c.id, cCost);
@@ -2244,7 +2262,7 @@ function allocateDualInputs(
       const b2gAlloc = allocateProportionalInputs(remPubConsumers, privSurplus);
       let rawCost = 0;
       for (const r of RAW_RESOURCE_LIST) {
-        rawCost += b2gAlloc.consumed[r] * getResourceMarketPrice('raw', r);
+        rawCost += b2gAlloc.consumed[r] * getCityResourceMarketPrice(pricingCity, 'raw', r);
       }
       if (rawCost > 1e-6) {
         const budgetFactor = Math.min(1, b2gBudget / rawCost);
@@ -2258,7 +2276,7 @@ function allocateDualInputs(
               const qty = sc * (amt ?? 0);
               const key = r as RawResourceType;
               b2gPurchased[key] += qty;
-              cCost += qty * getResourceMarketPrice('raw', key);
+              cCost += qty * getCityResourceMarketPrice(pricingCity, 'raw', key);
             }
           }
           b2gCostByConsumer.set(c.id, cCost);
@@ -2282,10 +2300,21 @@ function allocateDualInputs(
   };
 }
 
+export interface CityMarketTradeEvent {
+  cityId: string;
+  resource: PhysicalResourceKey;
+  sector: 'public' | 'private';
+  direction: 'buy' | 'sell';
+  amount: number;
+  credits: number;
+}
+
 export function computeFactionEconomy(
   state: GameState,
   faction: number,
-  providedLogistics?: LogisticsSnapshot
+  providedLogistics?: LogisticsSnapshot,
+  onMonetaryAudit?: (audit: MonetaryAuditSnapshot) => void,
+  onMarketTrades?: (trades: CityMarketTradeEvent[]) => void
 ): EconomyBreakdown {
   const logistics = providedLogistics ?? computeFactionLogistics(state, faction);
   const stockpile = state.stockpiles[faction];
@@ -2341,6 +2370,24 @@ export function computeFactionEconomy(
   const logisticsSourceMap = new Map<string, number>();
   const logisticsSinkMap = new Map<string, number>();
   const cityNameById = new Map<string, string>(ownedCities.map((c) => [c.id, c.name]));
+  const cityById = new Map<string, City>(ownedCities.map((c) => [c.id, c]));
+  const getCityPrice = (
+    cityId: string | undefined,
+    category: 'raw' | 'derived',
+    key: RawResourceType | DerivedResourceType
+  ) => getCityResourceMarketPrice(cityId ? cityById.get(cityId) : undefined, category, key);
+  const marketTrades: CityMarketTradeEvent[] = [];
+  const pushMarketTrade = (
+    cityId: string,
+    resource: PhysicalResourceKey,
+    sector: 'public' | 'private',
+    direction: 'buy' | 'sell',
+    amount: number,
+    credits: number
+  ) => {
+    if (!onMarketTrades || (amount <= 0.01 && credits <= 0.01)) return;
+    marketTrades.push({ cityId, resource, sector, direction, amount, credits });
+  };
 
   interface TradeLineItem {
     cityId: string;
@@ -2392,43 +2439,43 @@ export function computeFactionEconomy(
           const rec = computeRecyclerForecast(t, b, logistics, 1, 0.9);
           estPrivateOutputValue +=
             rec.credits +
-            rec.steel * getResourceMarketPrice('derived', 'steel') +
-            rec.fuel * getResourceMarketPrice('derived', 'fuel') +
-            rec.rare * getResourceMarketPrice('raw', 'rare') +
-            rec.water * getResourceMarketPrice('raw', 'water') +
-            rec.food * getResourceMarketPrice('derived', 'food') +
-            rec.hitech * getResourceMarketPrice('derived', 'hitech');
+            rec.steel * getCityPrice(c.id, 'derived', 'steel') +
+            rec.fuel * getCityPrice(c.id, 'derived', 'fuel') +
+            rec.rare * getCityPrice(c.id, 'raw', 'rare') +
+            rec.water * getCityPrice(c.id, 'raw', 'water') +
+            rec.food * getCityPrice(c.id, 'derived', 'food') +
+            rec.hitech * getCityPrice(c.id, 'derived', 'hitech');
         } else if (b.type === 'farm') {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1.15, riverSet);
-          estPrivateOutputValue += res.delivered * getResourceMarketPrice('derived', 'food');
+          estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'derived', 'food');
         } else if (
           b.type === 'water_pump' ||
           b.type === 'glacier_water_pump' ||
           b.type === 'wind_catcher'
         ) {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1, riverSet);
-          estPrivateOutputValue += res.delivered * getResourceMarketPrice('raw', 'water');
+          estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', 'water');
         } else if (b.type === 'sawmill' && t.terrain === 2) {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1, riverSet);
-          estPrivateOutputValue += res.delivered * getResourceMarketPrice('raw', 'timber');
+          estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', 'timber');
         } else if (b.type === 'deep_extractor' && b.resource && b.resource !== 'timber') {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1, riverSet);
-          estPrivateOutputValue += res.delivered * getResourceMarketPrice('raw', b.resource);
+          estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', b.resource);
         } else if (HEX_BUILDING_DEFS[b.type].depositRequired && t.deposit) {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1, riverSet);
-          estPrivateOutputValue += res.delivered * getResourceMarketPrice('raw', t.deposit.type);
+          estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', t.deposit.type);
         } else if (b.type === 'steel_mill') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'steel') * 0.45;
+          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
         } else if (b.type === 'refinery') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'fuel') * 0.4;
+          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
         } else if (b.type === 'biofuel_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'fuel') * 0.35;
+          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
         } else if (b.type === 'ammo_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getResourceMarketPrice('derived', 'ammo') * 0.5;
+          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'ammo') * 0.5;
         } else if (
           b.type === 'wood_power' ||
           b.type === 'coal_power' ||
@@ -2958,7 +3005,7 @@ export function computeFactionEconomy(
       if (ownership === 'private') {
         addPrivateOutputVal(
           rid,
-          warehouseArrival * getResourceMarketPrice(getPhysicalResourceCategory(resKey), resKey)
+          warehouseArrival * getCityPrice(rid, getPhysicalResourceCategory(resKey), resKey)
         );
       }
     }
@@ -3049,7 +3096,7 @@ export function computeFactionEconomy(
             if (b.ownership === 'private') {
               addPrivateOutputVal(
                 rid,
-                rv * getResourceMarketPrice(getPhysicalResourceCategory(rk), rk)
+                rv * getCityPrice(rid, getPhysicalResourceCategory(rk), rk)
               );
             }
           }
@@ -3170,7 +3217,8 @@ export function computeFactionEconomy(
       privAvail,
       autoProcure,
       b2gRemainingBudget,
-      privBudget
+      privBudget,
+      c
     );
 
     b2gTradeCredits += alloc.b2gTotalCost;
@@ -3184,27 +3232,33 @@ export function computeFactionEconomy(
       if (alloc.b2gPurchased[r] > 0.01) {
         addCityProd(c.id, 'public', r, alloc.b2gPurchased[r], 'Закупка у частн. рынка (B2G)');
         addCityCons(c.id, 'public', r, alloc.b2gPurchased[r]);
-        const unitPrice = getResourceMarketPrice('raw', r);
+        const unitPrice = getCityPrice(c.id, 'raw', r);
+        const gross = alloc.b2gPurchased[r] * unitPrice;
         b2gTradeLines.push({
           cityId: c.id,
           key: r,
           qty: alloc.b2gPurchased[r],
           unitPrice,
-          gross: alloc.b2gPurchased[r] * unitPrice,
+          gross,
           tag: 'ТЭС',
         });
+        pushMarketTrade(c.id, r, 'public', 'buy', alloc.b2gPurchased[r], gross);
+        pushMarketTrade(c.id, r, 'private', 'sell', alloc.b2gPurchased[r], gross);
       }
       if (alloc.b2pPurchased[r] > 0.01) {
         addFlowDetail(rawSinkMaps[r], 'Продано частным ТЭС (B2P)', alloc.b2pPurchased[r]);
-        const unitPrice = getResourceMarketPrice('raw', r);
+        const unitPrice = getCityPrice(c.id, 'raw', r);
+        const gross = alloc.b2pPurchased[r] * unitPrice;
         b2pTradeLines.push({
           cityId: c.id,
           key: r,
           qty: alloc.b2pPurchased[r],
           unitPrice,
-          gross: alloc.b2pPurchased[r] * unitPrice,
+          gross,
           tag: 'ТЭС',
         });
+        pushMarketTrade(c.id, r, 'public', 'sell', alloc.b2pPurchased[r], gross);
+        pushMarketTrade(c.id, r, 'private', 'buy', alloc.b2pPurchased[r], gross);
       }
     }
     for (const pc of cityPubPwr) {
@@ -3284,9 +3338,11 @@ export function computeFactionEconomy(
           const bought = Math.min(availPubFuel, shortfall);
           if (bought > 0.01) {
             addCityCons(rid, 'public', 'fuel', bought, 'Продажа топлива частн. автобазам (B2P)');
-            const fuelFee = bought * getResourceMarketPrice('derived', 'fuel');
+            const fuelFee = bought * getCityPrice(rid, 'derived', 'fuel');
             b2pTradeCredits += fuelFee;
             addMaterialSpend(rid, fuelFee);
+            pushMarketTrade(rid, 'fuel', 'public', 'sell', bought, fuelFee);
+            pushMarketTrade(rid, 'fuel', 'private', 'buy', bought, fuelFee);
           }
           if (shortfall - bought > 0.05) addCityDeficit(rid, 'fuel', shortfall - bought);
         }
@@ -3335,7 +3391,8 @@ export function computeFactionEconomy(
       privAvail,
       autoProcure,
       b2gRemainingBudget,
-      privBudget
+      privBudget,
+      c
     );
 
     b2gTradeCredits += industryAlloc.b2gTotalCost;
@@ -3349,27 +3406,33 @@ export function computeFactionEconomy(
       if (industryAlloc.b2gPurchased[r] > 0.01) {
         addCityProd(c.id, 'public', r, industryAlloc.b2gPurchased[r], 'Закупка у частн. рынка (B2G)');
         addCityCons(c.id, 'public', r, industryAlloc.b2gPurchased[r]);
-        const unitPrice = getResourceMarketPrice('raw', r);
+        const unitPrice = getCityPrice(c.id, 'raw', r);
+        const gross = industryAlloc.b2gPurchased[r] * unitPrice;
         b2gTradeLines.push({
           cityId: c.id,
           key: r,
           qty: industryAlloc.b2gPurchased[r],
           unitPrice,
-          gross: industryAlloc.b2gPurchased[r] * unitPrice,
+          gross,
           tag: 'заводы',
         });
+        pushMarketTrade(c.id, r, 'public', 'buy', industryAlloc.b2gPurchased[r], gross);
+        pushMarketTrade(c.id, r, 'private', 'sell', industryAlloc.b2gPurchased[r], gross);
       }
       if (industryAlloc.b2pPurchased[r] > 0.01) {
         addFlowDetail(rawSinkMaps[r], 'Продано частным заводам (B2P)', industryAlloc.b2pPurchased[r]);
-        const unitPrice = getResourceMarketPrice('raw', r);
+        const unitPrice = getCityPrice(c.id, 'raw', r);
+        const gross = industryAlloc.b2pPurchased[r] * unitPrice;
         b2pTradeLines.push({
           cityId: c.id,
           key: r,
           qty: industryAlloc.b2pPurchased[r],
           unitPrice,
-          gross: industryAlloc.b2pPurchased[r] * unitPrice,
+          gross,
           tag: 'заводы',
         });
+        pushMarketTrade(c.id, r, 'public', 'sell', industryAlloc.b2pPurchased[r], gross);
+        pushMarketTrade(c.id, r, 'private', 'buy', industryAlloc.b2pPurchased[r], gross);
       }
     }
 
@@ -3400,10 +3463,10 @@ export function computeFactionEconomy(
       const prodAmt = ic.outputMult * sc;
       if (ic.kind === 'steel_mill') {
         addCityProd(c.id, 'private', 'steel', prodAmt);
-        addPrivateOutputVal(c.id, prodAmt * getResourceMarketPrice('derived', 'steel'));
+        addPrivateOutputVal(c.id, prodAmt * getCityPrice(c.id, 'derived', 'steel'));
       } else if (ic.kind === 'refinery') {
         addCityProd(c.id, 'private', 'fuel', prodAmt);
-        addPrivateOutputVal(c.id, prodAmt * getResourceMarketPrice('derived', 'fuel'));
+        addPrivateOutputVal(c.id, prodAmt * getCityPrice(c.id, 'derived', 'fuel'));
       }
     }
   }
@@ -3467,7 +3530,7 @@ export function computeFactionEconomy(
         const ammoMade = as.ammoAt1 * sc;
         addCityCons(c.id, 'private', 'steel', steelUsed);
         addCityProd(c.id, 'private', 'ammo', ammoMade);
-        addPrivateOutputVal(c.id, ammoMade * getResourceMarketPrice('derived', 'ammo'));
+        addPrivateOutputVal(c.id, ammoMade * getCityPrice(c.id, 'derived', 'ammo'));
         buildingAllocations[as.id] = as.maxScale > 0 ? Number(ratio.toFixed(2)) : 0;
       }
     }
@@ -3595,11 +3658,11 @@ export function computeFactionEconomy(
     }
   }
   if (remainingReserveFoodNeed > 0.05 && autoProcure && b2gRemainingBudget > 0.01) {
-    const foodPrice = getResourceMarketPrice('derived', 'food');
     for (const c of citiesReserveOrder) {
       if (remainingReserveFoodNeed <= 0.05 || b2gRemainingBudget <= 0.01) break;
       const availPriv = getCityStockVal(c.id, 'private', 'food');
       if (availPriv <= 0.05) continue;
+      const foodPrice = getCityPrice(c.id, 'derived', 'food');
       const qty = Math.min(remainingReserveFoodNeed, availPriv, b2gRemainingBudget / foodPrice);
       if (qty <= 0.05) continue;
       const cost = Number((qty * foodPrice).toFixed(2));
@@ -3614,6 +3677,8 @@ export function computeFactionEconomy(
         gross: cost,
         tag: 'резервы',
       });
+      pushMarketTrade(c.id, 'food', 'public', 'buy', qty, cost);
+      pushMarketTrade(c.id, 'food', 'private', 'sell', qty, cost);
       addCityCons(c.id, 'private', 'food', qty);
       addCityProd(c.id, 'public', 'food', qty, 'Закупка у частн. рынка для резервов (B2G)');
       addCityCons(c.id, 'public', 'food', qty, 'Питание резервов');
@@ -3681,7 +3746,7 @@ export function computeFactionEconomy(
         addCityCons(c.id, own, 'food', foodUsed, HEX_BUILDING_DEFS.biofuel_plant.name);
         addCityProd(c.id, own, 'fuel', fuelMade, HEX_BUILDING_DEFS.biofuel_plant.name);
         if (own === 'private') {
-          addPrivateOutputVal(c.id, fuelMade * getResourceMarketPrice('derived', 'fuel'));
+          addPrivateOutputVal(c.id, fuelMade * getCityPrice(c.id, 'derived', 'fuel'));
         }
         buildingAllocations[bs.id] = bs.maxScale > 0 ? Number(ratio.toFixed(2)) : 0;
       }
@@ -3825,7 +3890,7 @@ export function computeFactionEconomy(
         const privSurp = getCityStockVal(c.id, 'private', key);
         if (privSurp <= 0.05) continue;
         const cat = getPhysicalResourceCategory(key);
-        const price = getResourceMarketPrice(cat, key);
+        const price = getCityPrice(c.id, cat, key);
         const qty = Math.min(deficitAmt, privSurp, b2gRemainingBudget / price);
         if (qty <= 0.01) continue;
         const cost = Number((qty * price).toFixed(2));
@@ -3841,6 +3906,8 @@ export function computeFactionEconomy(
           gross: cost,
           tag: 'дефицит',
         });
+        pushMarketTrade(c.id, key, 'public', 'buy', qty, cost);
+        pushMarketTrade(c.id, key, 'private', 'sell', qty, cost);
 
         addCityCons(c.id, 'private', key, qty);
         addCityProd(c.id, 'public', key, qty, 'Автозакупка у частников (B2G)');
@@ -3872,18 +3939,18 @@ export function computeFactionEconomy(
     const hd = cityHeatingDeliv.get(c.id)!;
 
     const pVal =
-      pFood * getResourceMarketPrice('derived', 'food') +
-      pWat * getResourceMarketPrice('raw', 'water') +
-      hd.privCoal * getResourceMarketPrice('raw', 'coal') +
-      hd.privTimber * getResourceMarketPrice('raw', 'timber') +
-      hd.privFuel * getResourceMarketPrice('derived', 'fuel');
+      pFood * getCityPrice(c.id, 'derived', 'food') +
+      pWat * getCityPrice(c.id, 'raw', 'water') +
+      hd.privCoal * getCityPrice(c.id, 'raw', 'coal') +
+      hd.privTimber * getCityPrice(c.id, 'raw', 'timber') +
+      hd.privFuel * getCityPrice(c.id, 'derived', 'fuel');
 
     const sVal =
-      sFood * getResourceMarketPrice('derived', 'food') +
-      sWat * getResourceMarketPrice('raw', 'water') +
-      hd.pubCoal * getResourceMarketPrice('raw', 'coal') +
-      hd.pubTimber * getResourceMarketPrice('raw', 'timber') +
-      hd.pubFuel * getResourceMarketPrice('derived', 'fuel');
+      sFood * getCityPrice(c.id, 'derived', 'food') +
+      sWat * getCityPrice(c.id, 'raw', 'water') +
+      hd.pubCoal * getCityPrice(c.id, 'raw', 'coal') +
+      hd.pubTimber * getCityPrice(c.id, 'raw', 'timber') +
+      hd.pubFuel * getCityPrice(c.id, 'derived', 'fuel');
 
     cityPrivGoodsVal.set(c.id, pVal);
     cityStateGoodsVal.set(c.id, sVal);
@@ -3924,8 +3991,8 @@ export function computeFactionEconomy(
       { key: 'steel', category: 'derived' },
     ];
     for (const { key, category } of tradeKeys) {
-      const unitPrice = getResourceMarketPrice(category, key) * VILLAGE_TRADE_PRICE_MULT;
       for (const item of pairedVillages) {
+        const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
         const rawAvail = getCityStockVal(item.city.id, 'private', key);
         const neutralReserve = item.city.privateSectorOnly
           ? key === 'food'
@@ -3941,6 +4008,7 @@ export function computeFactionEconomy(
         if (sold <= 0.05) continue;
         addCityCons(item.city.id, 'private', key, sold);
         const gross = sold * unitPrice;
+        pushMarketTrade(item.city.id, key, 'private', 'sell', sold, gross);
         villageGrossByCity.set(item.city.id, (villageGrossByCity.get(item.city.id) ?? 0) + gross);
         villageVolByCity.set(item.city.id, (villageVolByCity.get(item.city.id) ?? 0) + sold);
         villageTradeBreakdown[key] = Number((villageTradeBreakdown[key] + sold).toFixed(1));
@@ -4384,12 +4452,12 @@ export function computeFactionEconomy(
   {
     const retailAgg = new Map<PhysicalResourceKey, { qty: number; gross: number; net: number }>();
     let totalGross = 0;
-    const goodsSpec: Array<{ key: PhysicalResourceKey; qtyOf: (c: City) => number; price: number }> = [
-      { key: 'food', qtyOf: (c) => foodPubDelivByCity.get(c.id) ?? 0, price: getResourceMarketPrice('derived', 'food') },
-      { key: 'water', qtyOf: (c) => waterPubDeliveredByCity.get(c.id) ?? 0, price: getResourceMarketPrice('raw', 'water') },
-      { key: 'coal', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubCoal ?? 0, price: getResourceMarketPrice('raw', 'coal') },
-      { key: 'timber', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubTimber ?? 0, price: getResourceMarketPrice('raw', 'timber') },
-      { key: 'fuel', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubFuel ?? 0, price: getResourceMarketPrice('derived', 'fuel') },
+    const goodsSpec: Array<{ key: PhysicalResourceKey; cat: 'raw' | 'derived'; qtyOf: (c: City) => number }> = [
+      { key: 'food', cat: 'derived', qtyOf: (c) => foodPubDelivByCity.get(c.id) ?? 0 },
+      { key: 'water', cat: 'raw', qtyOf: (c) => waterPubDeliveredByCity.get(c.id) ?? 0 },
+      { key: 'coal', cat: 'raw', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubCoal ?? 0 },
+      { key: 'timber', cat: 'raw', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubTimber ?? 0 },
+      { key: 'fuel', cat: 'derived', qtyOf: (c) => cityHeatingDeliv.get(c.id)?.pubFuel ?? 0 },
     ];
     for (const c of ownedCities) {
       const m = monetary.settled.get(c.id);
@@ -4399,7 +4467,7 @@ export function computeFactionEconomy(
         const rawQty = g.qtyOf(c);
         const qty = rawQty * m.spendScale;
         if (qty <= 0.01) continue;
-        const gross = qty * g.price;
+        const gross = qty * getCityPrice(c.id, g.cat, g.key);
         const net = gross * taxFactor;
         totalGross += gross;
         const cur = retailAgg.get(g.key) ?? { qty: 0, gross: 0, net: 0 };
@@ -4493,7 +4561,7 @@ export function computeFactionEconomy(
       ];
       for (const [k, qty] of retailItems) {
         if (qty <= 0.01) continue;
-        const price = getResourceMarketPrice(getPhysicalResourceCategory(k), k);
+        const price = getCityPrice(c.id, getPhysicalResourceCategory(k), k);
         const gross = qty * price;
         pushSales(`r_${k}`, `Розница: ${getPhysicalResourceName(k)}`, qty, gross, gross * rate);
       }
@@ -4931,7 +4999,7 @@ export function computeFactionEconomy(
       const desiredQty = Math.min(curStock, sellFromBal + sellFromStock);
       if (desiredQty <= 0.05) continue;
       const category = getPhysicalResourceCategory(key);
-      const price = getResourceMarketPrice(category, key);
+      const price = getCityPrice(city.id, category, key);
       candidates.push({ category, key, desiredQty, price });
       totalDesiredCredits += desiredQty * price;
     }
@@ -4947,6 +5015,8 @@ export function computeFactionEconomy(
 
         addCityCons(city.id, 'public', item.key, qty, 'Автопродажа частникам (B2P)');
         addCityProd(city.id, 'private', item.key, qty);
+        pushMarketTrade(city.id, item.key, 'public', 'sell', qty, cost);
+        pushMarketTrade(city.id, item.key, 'private', 'buy', qty, cost);
         derivedProduced.credits += cost;
         addFlowDetail(derivedSourceMaps.credits, 'Автопродажа ресурсов частникам (B2P)', cost);
         autoB2pTradeLines.push({
@@ -5039,7 +5109,102 @@ export function computeFactionEconomy(
     );
   }
 
-  return {
+  if (onMonetaryAudit) {
+    const autoB2pByCity = new Map<string, number>();
+    for (const ln of autoB2pTradeLines) {
+      autoB2pByCity.set(ln.cityId, (autoB2pByCity.get(ln.cityId) ?? 0) + ln.gross);
+    }
+    const byCity: MonetaryAuditSnapshot['byCity'] = new Map();
+    let totalPrivateWages = 0;
+    let totalPrivateDividends = 0;
+    let totalPrivateRetained = 0;
+    let totalPrivateRetail = 0;
+    let totalRuinsPrivate = 0;
+    let totalVillageNet = 0;
+    let totalVillageTax = 0;
+    let collectScaleSum = 0;
+    let minCollectScale = 1;
+    let collectCount = 0;
+    for (const c of ownedCities) {
+      const m = monetary.settled.get(c.id);
+      if (!m) continue;
+      const cityB2p = Math.max(0, Number((m.privateMaterialSpend - m.actualCityEBill - m.actualCityLBill).toFixed(1)));
+      const cityAutoB2p = Number((autoB2pByCity.get(c.id) ?? 0).toFixed(1));
+      const vTax = villageSalesTaxByCity.get(c.id) ?? 0;
+      const privNet = Math.max(0, m.privateRevenue - m.privateMaterialSpend - m.privateWagesPaid);
+      const privRet = Number((privNet - m.privateDividends).toFixed(1));
+      totalPrivateWages += m.privateWagesPaid;
+      totalPrivateDividends += m.privateDividends;
+      totalPrivateRetained += privRet;
+      totalPrivateRetail += m.privateRetailRevenue;
+      totalRuinsPrivate += m.privateRuinsRevenue;
+      totalVillageNet += m.privateVillageTradeRevenue;
+      totalVillageTax += vTax;
+      if (m.collectScale > 0) {
+        collectScaleSum += m.collectScale;
+        minCollectScale = Math.min(minCollectScale, m.collectScale);
+        collectCount++;
+      }
+      byCity.set(c.id, {
+        publicWages: m.publicWagesCost,
+        privateWages: m.privateWagesPaid,
+        privateDividends: m.privateDividends,
+        privateRetained: privRet,
+        subsidies: m.subsidyCost,
+        incomeTax: m.incomeTaxCollected,
+        salesTax: m.salesTaxCollected,
+        stateRetail: m.stateRetailCredits,
+        privateRetail: m.privateRetailRevenue,
+        b2pCredits: cityB2p,
+        autoB2pCredits: cityAutoB2p,
+        energyBillCredits: m.actualCityEBill,
+        logisticsBillCredits: m.actualCityLBill,
+        b2gCredits: m.privateStateSalesRevenue,
+        energyPayout: m.privateEnergyRevenue,
+        logisticsPayout: m.privateLogisticsRevenue,
+        ruinsPrivateCredits: m.privateRuinsRevenue,
+        villageTradeNetCredits: m.privateVillageTradeRevenue,
+        citizenSavings: 0,
+        collectScale: m.collectScale > 0 ? m.collectScale : 1,
+        poolClampLoss: 0,
+        citizenClampLoss: 0,
+      });
+    }
+    onMonetaryAudit({
+      treasuryPayRatio,
+      avgCollectScale: collectCount > 0 ? collectScaleSum / collectCount : 1,
+      minCollectScale,
+      incomeTax: Number(monetary.totalIncomeTax.toFixed(1)),
+      salesTax: Number(monetary.totalSalesTax.toFixed(1)),
+      villageSalesTax: Number(totalVillageTax.toFixed(1)),
+      stateRetail: Number(monetary.totalStateRetailPool.toFixed(1)),
+      privateRetail: Number(totalPrivateRetail.toFixed(1)),
+      b2pCredits: Number(actualB2PCredits.toFixed(1)),
+      autoB2pCredits: Number(autoB2pTradeCredits.toFixed(1)),
+      energyBillCredits: Number(actualGridBillCredits.toFixed(1)),
+      logisticsBillCredits: Number(actualLogisticsBillCredits.toFixed(1)),
+      publicWages: Number(monetary.totalPublicWages.toFixed(1)),
+      privateWages: Number(totalPrivateWages.toFixed(1)),
+      privateDividends: Number(totalPrivateDividends.toFixed(1)),
+      privateRetained: Number(totalPrivateRetained.toFixed(1)),
+      subsidies: Number(monetary.totalSubsidies.toFixed(1)),
+      b2gCredits: Number(totalB2GStateSales.toFixed(1)),
+      energyPayout: Number(monetary.energyPayoutActual.toFixed(1)),
+      logisticsPayout: Number(monetary.logisticsPayoutActual.toFixed(1)),
+      ruinsStateCredits: Number(ruinsStateCredits.toFixed(1)),
+      ruinsPrivateCredits: Number(totalRuinsPrivate.toFixed(1)),
+      villageTradeNetCredits: Number(totalVillageNet.toFixed(1)),
+      emissionCredits: emissionCreditsTotal,
+      citizenSavings: 0,
+      privatePoolClampLoss: 0,
+      citizenClampLoss: 0,
+      treasuryClampLoss: 0,
+      cityClamps: [],
+      byCity,
+    });
+  }
+
+  const ecoResult: EconomyBreakdown = {
     rawProduced,
     rawLostToLogistics,
     rawConsumed,
@@ -5123,6 +5288,8 @@ export function computeFactionEconomy(
     buildingAllocations,
     cityLogisticsFlows,
   };
+  onMarketTrades?.(marketTrades);
+  return ecoResult;
 }
 
 interface PrivateBuildAffordability {
@@ -5143,7 +5310,8 @@ function checkPrivateCost(
   stateStock: FactionStockpile,
   cost: ResourceCost,
   material: BuildMaterial,
-  buildTurns: number
+  buildTurns: number,
+  pricingCity?: Pick<City, 'marketPrices'> | null
 ): PrivateBuildAffordability {
   const privRaw: Partial<Record<RawResourceType, number>> = {};
   const stateRaw: Partial<Record<RawResourceType, number>> = {};
@@ -5165,7 +5333,7 @@ function checkPrivateCost(
           feasible = false;
         } else {
           stateRaw[key] = shortfall;
-          buyCredits += shortfall * getResourceMarketPrice('raw', key);
+          buyCredits += shortfall * getCityResourceMarketPrice(pricingCity, 'raw', key);
         }
       }
     }
@@ -5184,7 +5352,7 @@ function checkPrivateCost(
           feasible = false;
         } else {
           stateDer[key] = shortfall;
-          buyCredits += shortfall * getResourceMarketPrice('derived', key);
+          buyCredits += shortfall * getCityResourceMarketPrice(pricingCity, 'derived', key);
         }
       }
     }
@@ -5221,7 +5389,8 @@ function resolvePrivateDefAffordability(
   privStock: FactionStockpile,
   stateStock: FactionStockpile,
   def: { buildTurns: number; cost: ResourceCost; woodCost: ResourceCost },
-  extraCost: ResourceCost = {}
+  extraCost: ResourceCost = {},
+  pricingCity?: Pick<City, 'marketPrices'> | null
 ): PrivateBuildAffordability {
   const steelSpec = getMaterialBuildSpec(def, 'steel');
   const steelCheck = checkPrivateCost(
@@ -5230,7 +5399,8 @@ function resolvePrivateDefAffordability(
     stateStock,
     addResourceCosts(steelSpec.cost, extraCost),
     'steel',
-    steelSpec.buildTurns
+    steelSpec.buildTurns,
+    pricingCity
   );
   if (steelCheck.affordable) return steelCheck;
 
@@ -5241,7 +5411,8 @@ function resolvePrivateDefAffordability(
     stateStock,
     addResourceCosts(woodSpec.cost, extraCost),
     'timber',
-    woodSpec.buildTurns
+    woodSpec.buildTurns,
+    pricingCity
   );
   return woodCheck.affordable ? woodCheck : steelCheck;
 }
@@ -5250,11 +5421,35 @@ function commitPrivateCost(
   state: GameState,
   faction: number,
   city: City,
-  res: PrivateBuildAffordability
+  res: PrivateBuildAffordability,
+  auditSink?: TurnAuditSink,
+  purpose = 'Частная стройка'
 ): void {
   ensureCityStocks(city);
   deductCost(city.privateStock, res.privDeduct);
   deductCost(city.publicStock, res.stateBuy);
+  if (res.stateBuy.raw) {
+    for (const [k, v] of Object.entries(res.stateBuy.raw)) {
+      const qty = v ?? 0;
+      if (qty > 0.01) {
+        const key = k as RawResourceType;
+        const pay = qty * getCityPhysicalMarketPrice(city, key);
+        recordCityMarketTrade(city, key, 'public', 'sell', qty, pay);
+        recordCityMarketTrade(city, key, 'private', 'buy', qty, pay);
+      }
+    }
+  }
+  if (res.stateBuy.derived) {
+    for (const [k, v] of Object.entries(res.stateBuy.derived)) {
+      const qty = v ?? 0;
+      if (qty > 0.01 && k !== 'credits') {
+        const key = k as Exclude<DerivedResourceType, 'credits'>;
+        const pay = qty * getCityPhysicalMarketPrice(city, key);
+        recordCityMarketTrade(city, key, 'public', 'sell', qty, pay);
+        recordCityMarketTrade(city, key, 'private', 'buy', qty, pay);
+      }
+    }
+  }
   if (res.buyCredits > 0 && state.stockpiles[faction]) {
     state.stockpiles[faction].derived.credits = Number(
       (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
@@ -5270,6 +5465,28 @@ function commitPrivateCost(
   city.privateEco.citizenCredits = Number(
     (city.privateEco.citizenCredits + res.builderCredits).toFixed(1)
   );
+  if (auditSink) {
+    if (res.buyCredits > 0) {
+      auditSink.recordLine({
+        label: `${purpose}: покупка материалов у гос.`,
+        from: 'privatePool',
+        to: 'treasury',
+        amount: res.buyCredits,
+        stage: 'private_ai',
+        note: city.name,
+      });
+    }
+    if (res.builderCredits > 0) {
+      auditSink.recordLine({
+        label: `${purpose}: оплата строителей`,
+        from: 'privatePool',
+        to: 'citizens',
+        amount: res.builderCredits,
+        stage: 'private_ai',
+        note: city.name,
+      });
+    }
+  }
 }
 
 function mergeRoadConnectTo(
@@ -5283,7 +5500,12 @@ function mergeRoadConnectTo(
   }
 }
 
-function queuePrivateRoad(state: GameState, faction: number, city: City): boolean {
+function queuePrivateRoad(
+  state: GameState,
+  faction: number,
+  city: City,
+  auditSink?: TurnAuditSink
+): boolean {
   const { width, height, tiles } = state;
   ensureCityStocks(city);
   const privStock = city.privateStock;
@@ -5344,7 +5566,8 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
         stateStock,
         steelSpec.cost,
         'steel',
-        steelSpec.buildTurns
+        steelSpec.buildTurns,
+        city
       );
       if (!res.affordable) {
         const timberSpec = getRoadBuildSpec(1, 'timber');
@@ -5354,12 +5577,13 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
           stateStock,
           timberSpec.cost,
           'timber',
-          timberSpec.buildTurns
+          timberSpec.buildTurns,
+          city
         );
       }
       if (!res.affordable) break;
 
-      commitPrivateCost(state, faction, city, res);
+      commitPrivateCost(state, faction, city, res, auditSink, 'Частная дорога');
       const mat = computeCostMaterialWeight(res.cost);
       const reqMap = extractPhysicalCostMap(res.cost);
       if (t.roadProject && t.roadProject.fundedByPool) {
@@ -5407,7 +5631,8 @@ function queuePrivateRoad(state: GameState, faction: number, city: City): boolea
 function runPrivateInvestmentAI(
   state: GameState,
   faction: number,
-  eco: EconomyBreakdown
+  eco: EconomyBreakdown,
+  auditSink?: TurnAuditSink
 ): void {
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   const villageSet = new Set(state.villages.map((v) => hexKey(v.x, v.y)));
@@ -5421,7 +5646,7 @@ function runPrivateInvestmentAI(
 
     const regSnap = eco.regions.find((r) => r.cityId === c.id);
     if (!regSnap) continue;
-    if (queuePrivateRoad(state, faction, c)) continue;
+    if (queuePrivateRoad(state, faction, c, auditSink)) continue;
     const pool = c.privateEco.regionalPool;
     if (pool < 60) continue;
 
@@ -5459,9 +5684,9 @@ function runPrivateInvestmentAI(
 
       if (desiredCityBuild) {
         const def = CITY_BUILDING_DEFS[desiredCityBuild];
-        const res = resolvePrivateDefAffordability(pool, privStock, stateStock, def);
+        const res = resolvePrivateDefAffordability(pool, privStock, stateStock, def, {}, c);
         if (res.affordable) {
-          commitPrivateCost(state, faction, c, res);
+          commitPrivateCost(state, faction, c, res, auditSink, 'Частное городское здание');
           const reqMap = extractPhysicalCostMap(res.cost);
           c.construction = {
             id: `cproj-${c.id}-${state.turn}`,
@@ -5536,10 +5761,10 @@ function runPrivateInvestmentAI(
           cost: multiplyResourceCost(baseDef.cost, mult),
           woodCost: multiplyResourceCost(baseDef.woodCost, mult),
         };
-        const res = resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef);
+        const res = resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef, {}, c);
         if (!res.affordable) continue;
 
-        commitPrivateCost(state, faction, c, res);
+        commitPrivateCost(state, faction, c, res, auditSink, 'Частный апгрейд');
         const matWeight = computeCostMaterialWeight(res.cost);
         const reqMap = extractPhysicalCostMap(res.cost);
         const onSite = ut.x === c.x && ut.y === c.y;
@@ -5614,9 +5839,9 @@ function runPrivateInvestmentAI(
       ruinsTotal(cityTile.ruins) > 0
     ) {
       const def = HEX_BUILDING_DEFS.recycler;
-      const res = resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, def);
+      const res = resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, def, {}, c);
       if (res.affordable) {
-        commitPrivateCost(state, faction, c, res);
+        commitPrivateCost(state, faction, c, res, auditSink, 'Частная стройка');
         const matWeight = computeCostMaterialWeight(res.cost);
         const reqMap = extractPhysicalCostMap(res.cost);
         cityTile.buildingProjects.push({
@@ -5713,7 +5938,8 @@ function runPrivateInvestmentAI(
         stateStock,
         addResourceCosts(def.cost, steelRoadCost),
         'steel',
-        def.buildTurns
+        def.buildTurns,
+        c
       );
       if (steelCheck.affordable) {
         return { plan: steelPlan, roadMat: 'steel' as BuildMaterial, res: steelCheck };
@@ -5730,7 +5956,8 @@ function runPrivateInvestmentAI(
         stateStock,
         addResourceCosts(def.woodCost, woodRoadCost),
         'timber',
-        def.buildTurns * 3
+        def.buildTurns * 3,
+        c
       );
       if (woodCheck.affordable) {
         return { plan: woodPlan, roadMat: 'timber' as BuildMaterial, res: woodCheck };
@@ -5785,7 +6012,7 @@ function runPrivateInvestmentAI(
         cost: multiplyResourceCost(baseDef.cost, mult),
         woodCost: multiplyResourceCost(baseDef.woodCost, mult),
       };
-      return resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef).affordable;
+      return resolvePrivateDefAffordability(c.privateEco.regionalPool, privStock, stateStock, scaledDef, {}, c).affordable;
     });
     const canBuildMoreFarm =
       foodDeficitNow &&
@@ -6069,7 +6296,7 @@ function runPrivateInvestmentAI(
     if (chosenTile && chosenType) {
       const bundle = canPrivateAffordWithRoad(chosenTile, chosenType);
       if (bundle) {
-        commitPrivateCost(state, faction, c, bundle.res);
+        commitPrivateCost(state, faction, c, bundle.res, auditSink, 'Частная стройка + дорога');
         const def = HEX_BUILDING_DEFS[chosenType];
         const bSpec = getMaterialBuildSpec(def, bundle.res.material);
         const matWeight = computeCostMaterialWeight(bSpec.cost);
@@ -6146,7 +6373,11 @@ function runPrivateInvestmentAI(
   }
 }
 
-export function applyEconomyTurn(state: GameState, faction: number): void {
+export function applyEconomyTurn(
+  state: GameState,
+  faction: number,
+  auditSink?: TurnAuditSink
+): EconomyBreakdown {
   if (!state.privateStockpiles) {
     state.privateStockpiles = state.players.map(() => createEmptyPrivateStockpile());
   }
@@ -6167,7 +6398,46 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
   for (const c of ownedCities) ensureCityStocks(c);
 
   const logistics = computeFactionLogistics(state, faction);
-  const eco = computeFactionEconomy(state, faction, logistics);
+  let monAudit: MonetaryAuditSnapshot | null = null;
+  let turnMarketTrades: CityMarketTradeEvent[] = [];
+  const eco = computeFactionEconomy(
+    state,
+    faction,
+    logistics,
+    auditSink ? (m) => { monAudit = m; } : undefined,
+    (trades) => { turnMarketTrades = trades; }
+  );
+  // Reset per-turn market trade counters for owned cities before recording this turn's economy + orders trades
+  const ownedCityMap = new Map<string, City>();
+  for (const c of ownedCities) {
+    ensureCityMarketPrices(c);
+    ownedCityMap.set(c.id, c);
+    for (const key of PHYSICAL_RESOURCE_KEYS) {
+      const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
+      const curP = c.marketPrices?.[key] ?? base;
+      c.marketStats![key] = {
+        price: curP,
+        prevPrice: c.marketStats?.[key]?.prevPrice ?? curP,
+        basePrice: base,
+        localProd: 0,
+        localCons: 0,
+        localStock: 0,
+        pressure: c.marketStats?.[key]?.pressure ?? 'balanced',
+        publicBought: 0,
+        publicSold: 0,
+        publicCredits: 0,
+        privateBought: 0,
+        privateSold: 0,
+        privateCredits: 0,
+      };
+    }
+  }
+  for (const tr of turnMarketTrades) {
+    const city = ownedCityMap.get(tr.cityId);
+    if (city) {
+      recordCityMarketTrade(city, tr.resource, tr.sector, tr.direction, tr.amount, tr.credits);
+    }
+  }
   const sp = state.stockpiles[faction];
   const riverSet = new Set(state.riverEdges);
 
@@ -6222,10 +6492,16 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     }
   }
 
+  const econWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
   // Apply treasury credits delta first (before overflow 'sell' settles against regionalPool / citizenCredits)
-  sp.derived.credits = Math.max(0, Number((sp.derived.credits + eco.derivedNet.credits).toFixed(1)));
+  const rawNextTreasury = Number((sp.derived.credits + eco.derivedNet.credits).toFixed(1));
+  if (auditSink && monAudit && rawNextTreasury < 0) {
+    (monAudit as MonetaryAuditSnapshot).treasuryClampLoss = Number(Math.abs(rawNextTreasury).toFixed(1));
+  }
+  sp.derived.credits = Math.max(0, rawNextTreasury);
 
   // Update each Region's Citizen Credits, Regional Pool, CivTier, Social Stats, QoL, and Demographics
+  let totalCitizenSavings = 0;
   for (const c of ownedCities) {
     const reg = regionMap.get(c.id);
     if (!reg) continue;
@@ -6245,14 +6521,33 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     const citizenSavings = Number(
       Math.min(disposableIncome * 0.2, Math.max(0, citizenCashBeforeSavings)).toFixed(1)
     );
-    c.privateEco.citizenCredits = Math.max(
-      0,
-      Number((citizenCashBeforeSavings - citizenSavings).toFixed(1))
-    );
-    c.privateEco.regionalPool = Math.max(
-      0,
-      Number((c.privateEco.regionalPool + reg.privatePoolSaveEst + citizenSavings).toFixed(1))
-    );
+    totalCitizenSavings += citizenSavings;
+    const rawNextCit = Number((citizenCashBeforeSavings - citizenSavings).toFixed(1));
+    const rawNextPool = Number((c.privateEco.regionalPool + reg.privatePoolSaveEst + citizenSavings).toFixed(1));
+    c.privateEco.citizenCredits = Math.max(0, rawNextCit);
+    c.privateEco.regionalPool = Math.max(0, rawNextPool);
+    if (auditSink && monAudit) {
+      const mSnap = monAudit as MonetaryAuditSnapshot;
+      const cm = mSnap.byCity.get(c.id);
+      if (cm) cm.citizenSavings = citizenSavings;
+      const cClamp = rawNextCit < 0 ? Number(Math.abs(rawNextCit).toFixed(1)) : 0;
+      const pClamp = rawNextPool < 0 ? Number(Math.abs(rawNextPool).toFixed(1)) : 0;
+      if (cClamp > 0 || pClamp > 0) {
+        if (cm) {
+          cm.citizenClampLoss = cClamp;
+          cm.poolClampLoss = pClamp;
+        }
+        mSnap.citizenClampLoss = Number((mSnap.citizenClampLoss + cClamp).toFixed(1));
+        mSnap.privatePoolClampLoss = Number((mSnap.privatePoolClampLoss + pClamp).toFixed(1));
+        mSnap.cityClamps.push({
+          cityId: c.id,
+          cityName: c.name,
+          poolClampLoss: pClamp,
+          citizenClampLoss: cClamp,
+          collectScale: cm?.collectScale ?? 1,
+        });
+      }
+    }
     c.privateEco.lastWagesPaidPublic = reg.publicWagesCost;
     c.privateEco.lastWagesPaidPrivate = reg.privateWagesPaid;
     c.privateEco.lastIncomeTax = reg.incomeTaxCollected;
@@ -6316,7 +6611,42 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     c.powerGridOutput = rollAncientGeneratorOutput();
   }
 
+  // Record exact three-wallet lines for the main economy pass
+  if (auditSink && monAudit) {
+    const mSnap = monAudit as MonetaryAuditSnapshot;
+    mSnap.citizenSavings = Number(totalCitizenSavings.toFixed(1));
+    auditSink.monetary = mSnap;
+    const rec = (label: string, from: 'treasury' | 'citizens' | 'privatePool' | 'external', to: 'treasury' | 'citizens' | 'privatePool' | 'external', amount: number) => {
+      if (amount > 0.005) auditSink.recordLine({ label, from, to, amount, stage: 'economy' });
+    };
+    rec('Зарплаты госсектора', 'treasury', 'citizens', mSnap.publicWages);
+    rec('Региональные субсидии', 'treasury', 'privatePool', mSnap.subsidies);
+    rec('Госзакупки у частников (B2G)', 'treasury', 'privatePool', mSnap.b2gCredits);
+    rec('Закупка частной электроэнергии', 'treasury', 'privatePool', mSnap.energyPayout);
+    rec('Закупка частной логистики', 'treasury', 'privatePool', mSnap.logisticsPayout);
+    rec('Подоходный налог', 'citizens', 'treasury', mSnap.incomeTax);
+    rec('Торговый налог (розница)', 'citizens', 'treasury', Math.max(0, mSnap.salesTax - mSnap.villageSalesTax));
+    rec('Торговый налог (деревни)', 'external', 'treasury', mSnap.villageSalesTax);
+    rec('Госрозница населению', 'citizens', 'treasury', mSnap.stateRetail);
+    rec('Частная розница населению', 'citizens', 'privatePool', mSnap.privateRetail);
+    rec('Частные зарплаты', 'privatePool', 'citizens', mSnap.privateWages);
+    rec('Дивиденды частного сектора', 'privatePool', 'citizens', mSnap.privateDividends);
+    rec('Сбережения граждан', 'citizens', 'privatePool', mSnap.citizenSavings);
+    rec('Продажа сырья частникам (B2P)', 'privatePool', 'treasury', mSnap.b2pCredits);
+    rec('Автопродажа ресурсов (B2P)', 'privatePool', 'treasury', mSnap.autoB2pCredits);
+    rec('Оплата госэнергии частниками', 'privatePool', 'treasury', mSnap.energyBillCredits);
+    rec('Оплата гослуг логистики частниками', 'privatePool', 'treasury', mSnap.logisticsBillCredits);
+    rec('Добыча руин (гос)', 'external', 'treasury', mSnap.ruinsStateCredits);
+    rec('Добыча руин (частн.)', 'external', 'privatePool', mSnap.ruinsPrivateCredits);
+    rec('Торговля с деревнями (нетто)', 'external', 'privatePool', mSnap.villageTradeNetCredits);
+    rec('Денежная эмиссия', 'external', 'treasury', mSnap.emissionCredits);
+  }
+  if (auditSink && econWalletsBefore) {
+    auditSink.recordStage('economy', econWalletsBefore, captureFactionWallets(state, faction));
+  }
+
   // Apply per-city warehouse flows & tile buffers
+  const ovWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
   const cityConsForOrders = new Map<
     string,
     { pub: Partial<Record<PhysicalResourceKey, number>>; priv: Partial<Record<PhysicalResourceKey, number>> }
@@ -6378,6 +6708,26 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
           if (dep.sold > 0.05) {
             stats.overflowSold[key] = Number(((stats.overflowSold[key] ?? 0) + dep.sold).toFixed(1));
           }
+          if (auditSink) {
+            auditSink.recordOverflow({
+              cityId: c.id,
+              sector: 'public',
+              resource: key,
+              blocked: dep.blocked,
+              sold: dep.sold,
+              revenue: dep.revenue,
+            });
+            if (dep.revenue > 0.01) {
+              auditSink.recordLine({
+                label: 'Распродажа переполнения госсклада',
+                from: 'privatePool',
+                to: 'treasury',
+                amount: dep.revenue,
+                stage: 'overflow',
+                note: c.name,
+              });
+            }
+          }
         }
 
         // Private sector net delta on this city's warehouse
@@ -6399,6 +6749,26 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
           if (dep.sold > 0.05) {
             stats.overflowSold[key] = Number(((stats.overflowSold[key] ?? 0) + dep.sold).toFixed(1));
           }
+          if (auditSink) {
+            auditSink.recordOverflow({
+              cityId: c.id,
+              sector: 'private',
+              resource: key,
+              blocked: dep.blocked,
+              sold: dep.sold,
+              revenue: dep.revenue,
+            });
+            if (dep.revenue > 0.01) {
+              auditSink.recordLine({
+                label: 'Распродажа переполнения частного склада',
+                from: 'citizens',
+                to: 'privatePool',
+                amount: dep.revenue,
+                stage: 'overflow',
+                note: c.name,
+              });
+            }
+          }
         }
 
         const defVal = fl.deficits[key] ?? 0;
@@ -6415,10 +6785,22 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
 
   const foodDeficit = totalFoodDeficit > 0.25;
   applyReserveFoodStarvation(state, faction, foodDeficit);
+  if (auditSink && ovWalletsBefore) {
+    auditSink.recordStage('overflow', ovWalletsBefore, captureFactionWallets(state, faction));
+  }
 
-  runPrivateInvestmentAI(state, faction, eco);
+  const aiWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
+  runPrivateInvestmentAI(state, faction, eco, auditSink);
+  if (auditSink && aiWalletsBefore) {
+    auditSink.recordStage('private_ai', aiWalletsBefore, captureFactionWallets(state, faction));
+  }
+  const aoWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
   runAutomaticCityOrders(state, faction, cityConsForOrders, cityDeficitsForOrders);
+  if (auditSink && aoWalletsBefore) {
+    auditSink.recordStage('auto_orders', aoWalletsBefore, captureFactionWallets(state, faction));
+  }
   syncFactionStockpilesFromCities(state, faction);
+  recalculateCityMarketPrices(state, faction);
 
   if (foodDeficit) {
     state.log.push(`Голод во фракции ${state.players[faction]?.name ?? faction + 1}!`);
@@ -6435,6 +6817,65 @@ export function applyEconomyTurn(state: GameState, faction: number): void {
     );
   }
   state.log = state.log.slice(-10);
+  return eco;
+}
+
+export function recalculateCityMarketPrices(state: GameState, faction: number): void {
+  for (const c of state.cities) {
+    if (c.owner !== faction) continue;
+    ensureCityStocks(c);
+    ensureCityMarketPrices(c);
+    if (!c.marketStats) c.marketStats = {};
+
+    for (const key of PHYSICAL_RESOURCE_KEYS) {
+      const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
+      const prevPrice = c.marketPrices![key] ?? base;
+      const localProd =
+        (c.logisticsStats?.publicProd[key] ?? 0) + (c.logisticsStats?.privateProd[key] ?? 0);
+      const localCons =
+        (c.logisticsStats?.publicCons[key] ?? 0) + (c.logisticsStats?.privateCons[key] ?? 0);
+      // Only on-hand physical stock counts — cargo shipments still in transit do NOT move price until delivered.
+      const localStock =
+        getStockpilePhysicalValue(c.publicStock, key) +
+        getStockpilePhysicalValue(c.privateStock, key);
+      const avgCons = c.avgConsumption?.[key] ?? 0;
+
+      const { nextPrice, pressure } = computeNextCityResourcePrice({
+        resource: key,
+        currentPrice: prevPrice,
+        localProd,
+        localCons,
+        localStock,
+        avgCons,
+      });
+
+      c.marketPrices![key] = nextPrice;
+      const hist = c.marketPriceHistory![key] ?? [];
+      hist.push(nextPrice);
+      if (hist.length > PRICE_HISTORY_LIMIT) {
+        c.marketPriceHistory![key] = hist.slice(hist.length - PRICE_HISTORY_LIMIT);
+      } else {
+        c.marketPriceHistory![key] = hist;
+      }
+
+      const prevStat = c.marketStats[key];
+      c.marketStats[key] = {
+        price: nextPrice,
+        prevPrice,
+        basePrice: base,
+        localProd: Number(localProd.toFixed(1)),
+        localCons: Number(localCons.toFixed(1)),
+        localStock: Number(localStock.toFixed(1)),
+        pressure,
+        publicBought: prevStat?.publicBought ?? 0,
+        publicSold: prevStat?.publicSold ?? 0,
+        publicCredits: prevStat?.publicCredits ?? 0,
+        privateBought: prevStat?.privateBought ?? 0,
+        privateSold: prevStat?.privateSold ?? 0,
+        privateCredits: prevStat?.privateCredits ?? 0,
+      };
+    }
+  }
 }
 
 function getMigrationRouteCosts(
@@ -6575,15 +7016,21 @@ export function computeNeutralEconomy(state: GameState): NeutralEconomySnapshot 
   return { sim, logistics, economy };
 }
 
-function runNeutralCityEconomy(state: GameState): void {
+function runNeutralCityEconomy(state: GameState, enableDebugLog = true): void {
   const ctx = createNeutralEconomySim(state);
   if (!ctx) return;
   const { sim, neutralCities } = ctx;
+  const debugActive = enableDebugLog && isDebugLogEnabled(state);
+  const neutralBefore = debugActive
+    ? new Map(neutralCities.map((c) => [c.id, captureCityWallets(c)]))
+    : null;
+  const auditSink = debugActive ? createTurnAuditSink() : undefined;
 
-  advanceConstructionTurn(sim, 0);
-  applyEconomyTurn(sim, 0);
+  advanceConstructionTurn(sim, 0, auditSink);
+  const neutralEco = applyEconomyTurn(sim, 0, auditSink);
 
   const simulatedCities = new Map(sim.cities.map((city) => [city.id, city]));
+  const neutralAfterEconomy = debugActive ? new Map<string, ReturnType<typeof captureCityWallets>>() : null;
   for (const city of neutralCities) {
     const simulated = simulatedCities.get(city.id);
     if (!simulated) continue;
@@ -6594,6 +7041,9 @@ function runNeutralCityEconomy(state: GameState): void {
       policy: city.policy,
       autoOrderConfig: city.autoOrderConfig,
     });
+    if (neutralAfterEconomy) {
+      neutralAfterEconomy.set(city.id, captureCityWallets(city));
+    }
   }
 
   for (let i = 0; i < state.tiles.length; i++) {
@@ -6638,7 +7088,27 @@ function runNeutralCityEconomy(state: GameState): void {
   state.cargoShipments = [...otherShipments, ...neutralShipments];
   state.nextShipmentId = Math.max(state.nextShipmentId ?? 1, sim.nextShipmentId ?? 1);
   // Neutral militias use the resulting private warehouses and pool, never the virtual faction stockpile.
-  advanceNeutralCityArmies(neutralCities);
+  const armyAudits = debugActive ? new Map<string, NeutralArmyAuditEvent>() : null;
+  advanceNeutralCityArmies(
+    neutralCities,
+    armyAudits ? (a) => { armyAudits.set(a.cityId, a); } : undefined
+  );
+  if (debugActive && auditSink && neutralBefore && neutralAfterEconomy) {
+    for (const city of neutralCities) {
+      const bef = neutralBefore.get(city.id);
+      const aftEco = neutralAfterEconomy.get(city.id);
+      if (!bef || !aftEco) continue;
+      finalizeNeutralCityTurnAudit(
+        state,
+        city,
+        bef,
+        aftEco,
+        auditSink,
+        neutralEco,
+        armyAudits?.get(city.id) ?? null
+      );
+    }
+  }
   // Keep virtual-faction diagnostics out of the player's event log.
 }
 
@@ -6933,7 +7403,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
 export function preSimulateNeutralCities(state: GameState, turns = 6): void {
   bootstrapNeutralCityRegions(state);
   for (let i = 0; i < Math.max(0, turns); i++) {
-    runNeutralCityEconomy(state);
+    runNeutralCityEconomy(state, false);
   }
 }
 
@@ -7092,7 +7562,8 @@ function advanceProjectMaterialsAndProgress(
   sector: 'public' | 'private',
   targetX: number,
   targetY: number,
-  storLis: number
+  storLis: number,
+  auditSink?: TurnAuditSink
 ): { stalled: boolean; completed: boolean } {
   if (!proj.requiredMaterials) {
     proj.requiredMaterials = extractPhysicalCostMap(proj.cost);
@@ -7132,7 +7603,7 @@ function advanceProjectMaterialsAndProgress(
       // Private project can buy shortfall from local city's public warehouse if regionalPool allows
       if (missing > 0.01 && sector === 'private') {
         const pubAvail = getStockpilePhysicalValue(supplyCity.publicStock, r);
-        const price = getResourceMarketPrice(getPhysicalResourceCategory(r), r);
+        const price = getCityPhysicalMarketPrice(supplyCity, r);
         const maxAff = price > 0 ? Math.max(0, supplyCity.privateEco.regionalPool) / price : 0;
         const buy = Math.min(pubAvail, missing, maxAff);
         if (buy > 0.01) {
@@ -7143,6 +7614,18 @@ function advanceProjectMaterialsAndProgress(
             state.stockpiles[faction].derived.credits = Number(
               (state.stockpiles[faction].derived.credits + pay).toFixed(1)
             );
+          }
+          recordCityMarketTrade(supplyCity, r, 'public', 'sell', buy, pay);
+          recordCityMarketTrade(supplyCity, r, 'private', 'buy', buy, pay);
+          if (auditSink) {
+            auditSink.recordLine({
+              label: 'Закупка материалов для частной стройки',
+              from: 'privatePool',
+              to: 'treasury',
+              amount: pay,
+              stage: 'construction',
+              note: supplyCity.name,
+            });
           }
           resMap[r] = Number(((resMap[r] ?? 0) + buy).toFixed(2));
         }
@@ -7215,7 +7698,11 @@ function advanceProjectMaterialsAndProgress(
   return { stalled, completed };
 }
 
-export function advanceConstructionTurn(state: GameState, faction: number): void {
+export function advanceConstructionTurn(
+  state: GameState,
+  faction: number,
+  auditSink?: TurnAuditSink
+): void {
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   for (const c of ownedCities) ensureCityStocks(c);
   const getRegionCity = (regionCityId?: string | null) =>
@@ -7241,6 +7728,16 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
         state.stockpiles[faction].derived.credits = Number(
           (state.stockpiles[faction].derived.credits + refund.derived.credits).toFixed(1)
         );
+        if (auditSink) {
+          auditSink.recordLine({
+            label: `Возврат 50% за снос: ${HEX_BUILDING_DEFS[b.type].name}`,
+            from: 'external',
+            to: 'treasury',
+            amount: refund.derived.credits,
+            stage: 'construction',
+            note: regionCity?.name,
+          });
+        }
       }
       if (regionCity) {
         const matMap = extractPhysicalCostMap(refund);
@@ -7272,6 +7769,16 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
             state.stockpiles[faction].derived.credits = Number(
               (state.stockpiles[faction].derived.credits + half.derived.credits).toFixed(1)
             );
+            if (auditSink) {
+              auditSink.recordLine({
+                label: `Возврат 50% за снос: ${CITY_BUILDING_DEFS[cbKey].name}`,
+                from: 'external',
+                to: 'treasury',
+                amount: half.derived.credits,
+                stage: 'construction',
+                note: c.name,
+              });
+            }
           }
           const matMap = extractPhysicalCostMap(half);
           for (const r of PHYSICAL_RESOURCE_KEYS) {
@@ -7340,7 +7847,8 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
       sector,
       t.x,
       t.y,
-      storLis
+      storLis,
+      auditSink
     );
     if (stalled) stalledCount++;
 
@@ -7388,7 +7896,8 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
         sector,
         t.x,
         t.y,
-        storLis
+        storLis,
+        auditSink
       );
       if (stalled) stalledCount++;
 
@@ -7457,7 +7966,8 @@ export function advanceConstructionTurn(state: GameState, faction: number): void
       sector,
       c.x,
       c.y,
-      c.isCapital ? Math.max(40, storLis) : storLis
+      c.isCapital ? Math.max(40, storLis) : storLis,
+      auditSink
     );
 
     cp.turnsDone = projWrapper.turnsDone;

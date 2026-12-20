@@ -4,6 +4,7 @@ import { ArtisanalAmmoModal } from './components/ArtisanalAmmoModal';
 import { BattleReportModal } from './components/BattleReportModal';
 import { CombatPreviewTooltip } from './components/CombatPreviewTooltip';
 import { EconomyLedgerModal } from './components/EconomyLedgerModal';
+import { EconomyLogModal } from './components/EconomyLogModal';
 import { HexContextMenu } from './components/HexContextMenu';
 import { HexInspector } from './components/HexInspector';
 import { HexMapCanvas } from './components/HexMapCanvas';
@@ -266,6 +267,24 @@ function normalizeGameState(parsed: GameState): GameState {
     autoProcureEnergy,
     autoProcureLogistics,
     autoTradeRules,
+    config: {
+      ...parsed.config,
+      debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
+    },
+    debugLog: parsed.debugLog
+      ? {
+          turnEntries: Array.isArray(parsed.debugLog.turnEntries)
+            ? parsed.debugLog.turnEntries
+            : [],
+          actionEvents: Array.isArray(parsed.debugLog.actionEvents)
+            ? parsed.debugLog.actionEvents
+            : [],
+          nextEntryId: parsed.debugLog.nextEntryId ?? 1,
+          nextEventId: parsed.debugLog.nextEventId ?? 1,
+          droppedTurns: parsed.debugLog.droppedTurns ?? 0,
+          droppedEvents: parsed.debugLog.droppedEvents ?? 0,
+        }
+      : undefined,
   };
 
   // Migrate pre-v15 empire stockpiles into owned city warehouses once
@@ -324,6 +343,7 @@ export default function App() {
   const [selectedHex, setSelectedHex] = useState<[number, number] | null>(null);
   const [selectedUnitIds, setSelectedUnitIds] = useState<number[]>([]);
   const [economyOpen, setEconomyOpen] = useState(false);
+  const [economyLogOpen, setEconomyLogOpen] = useState(false);
   const [reservesOpen, setReservesOpen] = useState(false);
   const [designOpen, setDesignOpen] = useState(false);
   const [artisanalAmmoOpen, setArtisanalAmmoOpen] = useState(false);
@@ -396,6 +416,7 @@ export default function App() {
         setRoadTool(null);
         setContextMenu(null);
         setEconomyOpen(false);
+        setEconomyLogOpen(false);
         setReservesOpen(false);
         setDesignOpen(false);
         setArtisanalAmmoOpen(false);
@@ -417,6 +438,7 @@ export default function App() {
           state.phase === 'play' &&
           state.winner === null &&
           !economyOpen &&
+          !economyLogOpen &&
           !reservesOpen &&
           !designOpen &&
           !artisanalAmmoOpen &&
@@ -429,7 +451,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.phase, state.winner, economyOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
+  }, [state.phase, state.winner, economyOpen, economyLogOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
 
   const dispatch = (action: GameAction) => {
     if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
@@ -878,7 +900,29 @@ export default function App() {
           )}
         </nav>
 
-        <div className="shrink-0">
+        <div className="shrink-0 flex items-center gap-2">
+          {state.phase === 'play' && state.config.debugLogEnabled && (() => {
+            const entries = state.debugLog?.turnEntries ?? [];
+            const anomCount = entries.reduce((s, e) => s + e.anomalies.length, 0);
+            const hasCrit = entries.some((e) =>
+              e.anomalies.some((a) => a.severity === 'critical')
+            );
+            return (
+              <button
+                type="button"
+                onClick={() => setEconomyLogOpen(true)}
+                className={`px-3 py-1.5 rounded border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  hasCrit
+                    ? 'border-[#EF4444]/60 bg-[#EF4444]/10 text-[#F87171] hover:bg-[#EF4444]/20'
+                    : anomCount > 0
+                      ? 'border-[#F59E0B]/60 bg-[#F59E0B]/10 text-[#F59E0B] hover:bg-[#F59E0B]/20'
+                      : 'border-[#2A3441] bg-[#141A21] text-[#E6EDF3] hover:border-[#E08A3C]'
+                }`}
+              >
+                {anomCount > 0 ? `Лог экономики · ${anomCount}` : 'Лог экономики'}
+              </button>
+            );
+          })()}
           {state.phase === 'play' ? (
             <button
               type="button"
@@ -1187,6 +1231,13 @@ export default function App() {
             logistics={logistics}
             factionName={FACTION_NAMES[viewerFaction]}
             turn={state.turn}
+          />
+
+          <EconomyLogModal
+            open={economyLogOpen}
+            onClose={() => setEconomyLogOpen(false)}
+            state={state}
+            onDispatch={dispatch}
           />
 
           <ReservesPanel

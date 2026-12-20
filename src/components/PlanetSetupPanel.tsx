@@ -123,6 +123,21 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
             ))}
           </select>
         </label>
+
+        <label className="flex items-start gap-2.5 bg-[#141A21] border border-[#2A3441] rounded px-3 py-2.5 cursor-pointer hover:border-[#8B98A8] transition-colors">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.debugLogEnabled)}
+            onChange={(e) => update('debugLogEnabled', e.target.checked)}
+            className="mt-0.5 accent-[#E08A3C]"
+          />
+          <span className="text-xs leading-snug">
+            <span className="block text-[#E6EDF3] font-medium">Логирование</span>
+            <span className="block text-[11px] text-[#8B98A8] mt-0.5">
+              Аудит 3 кошельков, ресурсов и каждого нейтрального города (JSON/CSV)
+            </span>
+          </span>
+        </label>
       </div>
 
       {/* Preview Deposit Summary */}

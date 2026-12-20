@@ -23,11 +23,12 @@ import {
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
   addStockpilePhysicalValue,
+  getCityPhysicalMarketPrice,
+  getCityResourceMarketPrice,
   getHexBuildingInvestedCost,
   getHexBuildingRate,
   getMaterialBuildSpec,
   getPhysicalResourceCategory,
-  getResourceMarketPrice,
   getRoadBuildSpec,
   getStockpilePhysicalValue,
   getHalfResourceCost,
@@ -92,10 +93,21 @@ import {
   getUnitHeadcount,
   assignRegions,
   reclaimTerritory,
+  recordCityMarketTrade,
+  refundAndCancelCargoShipment,
   syncFactionStockpilesFromCities,
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
 import { advanceNeutralCityArmyAI } from './neutralArmyAI';
+import {
+  captureFactionPhysicalStocks,
+  captureFactionWallets,
+  createEmptyDebugLog,
+  createTurnAuditSink,
+  finalizeFactionTurnAudit,
+  isDebugLogEnabled,
+  recordActionEventIfChanged,
+} from './debugLog';
 import {
   ensureLootRegionsAndGangs,
   maybeSpawnWildRaider,
@@ -242,6 +254,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     climate: 1,
     ruggedness: 1,
     players: 2,
+    debugLogEnabled: false,
   };
   const world = generatePlanetWorld(config);
   const players = Array.from({ length: config.players }, (_, i) => ({
@@ -385,6 +398,7 @@ export function startGameState(state: GameState): GameState {
     autoTradeRules: state.players.map(() => ({})),
     research: state.players.map(() => []),
     lastRaiderSpawnTurn: 1,
+    debugLog: state.config.debugLogEnabled ? createEmptyDebugLog() : undefined,
     log: [
       `Высадка на планете ${planetName(state.config.seed)} завершена. Разбирайте руины, проектируйте войска и формируйте штабы.`,
     ],
@@ -661,10 +675,10 @@ function applyProcurementCost(
 
   const privStock = state.privateStockpiles[faction];
   const autoProc = isAutoProcureEnabled(state, faction);
-  const proc = resolveCostWithProcurement(state.stockpiles[faction], privStock, cost, autoProc);
+  const anchorCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
+  const proc = resolveCostWithProcurement(state.stockpiles[faction], privStock, cost, autoProc, anchorCity);
   if (!proc.affordable) return null;
 
-  const anchorCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
   const orderedCities = [...ownedCities].sort((a, b) => {
     if (anchorCity && a.id === anchorCity.id) return -1;
     if (anchorCity && b.id === anchorCity.id) return 1;
@@ -676,6 +690,7 @@ function applyProcurementCost(
     return hexDistance(x, y, a.x, a.y, state.width) - hexDistance(x, y, b.x, b.y, state.width);
   });
 
+  let actualPrivateBuyCredits = 0;
   const deductPhysicalFromCities = (
     sector: 'public' | 'private',
     matMap: Partial<Record<PhysicalResourceKey, number>>
@@ -692,11 +707,14 @@ function applyProcurementCost(
           addStockpilePhysicalValue(st, r, -take);
           rem = Number((rem - take).toFixed(2));
           if (sector === 'private') {
-            const pay = Number((take * getResourceMarketPrice(getPhysicalResourceCategory(r), r)).toFixed(2));
+            const pay = Number((take * getCityPhysicalMarketPrice(c, r)).toFixed(2));
             c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(1));
             c.privateEco.lastStateSalesRevenue = Number(
               ((c.privateEco.lastStateSalesRevenue ?? 0) + pay).toFixed(1)
             );
+            recordCityMarketTrade(c, r, 'private', 'sell', take, pay);
+            recordCityMarketTrade(c, r, 'public', 'buy', take, pay);
+            actualPrivateBuyCredits += pay;
           }
         }
       }
@@ -706,7 +724,8 @@ function applyProcurementCost(
   deductPhysicalFromCities('public', extractPhysicalCostMap(proc.stateCost));
   deductPhysicalFromCities('private', extractPhysicalCostMap(proc.privateCost));
 
-  const totalCredits = proc.totalStateCredits;
+  const baseCredits = cost.derived?.credits ?? 0;
+  const totalCredits = Number((baseCredits + actualPrivateBuyCredits).toFixed(1));
   if (totalCredits > 0) {
     state.stockpiles[faction].derived.credits = Math.max(
       0,
@@ -715,7 +734,11 @@ function applyProcurementCost(
   }
 
   syncFactionStockpilesFromCities(state, faction);
-  return proc;
+  return {
+    ...proc,
+    procurementCredits: Number(actualPrivateBuyCredits.toFixed(1)),
+    totalStateCredits: totalCredits,
+  };
 }
 
 function reserveProjectMaterialsInSectorCity(
@@ -766,7 +789,7 @@ function reserveProjectMaterialsInSectorCity(
       const shortfall = Math.max(0, req - fromPub);
       if (shortfall > 0.01 && autoProc) {
         const privHave = getStockpilePhysicalValue(supplyCity.privateStock, r);
-        const price = getResourceMarketPrice(getPhysicalResourceCategory(r), r);
+        const price = getCityPhysicalMarketPrice(supplyCity, r);
         const remCred = Math.max(
           0,
           state.stockpiles[faction].derived.credits - baseCredits - procurementCredits
@@ -781,6 +804,8 @@ function reserveProjectMaterialsInSectorCity(
           supplyCity.privateEco.lastStateSalesRevenue = Number(
             ((supplyCity.privateEco.lastStateSalesRevenue ?? 0) + pay).toFixed(1)
           );
+          recordCityMarketTrade(supplyCity, r, 'private', 'sell', maxBuy, pay);
+          recordCityMarketTrade(supplyCity, r, 'public', 'buy', maxBuy, pay);
           procurementCredits += pay;
           reserved[r] = Number(((reserved[r] ?? 0) + maxBuy).toFixed(2));
         }
@@ -825,16 +850,12 @@ function refundProjectWithWages(
   const city = findRegionCityForTile(state, faction, x, y, regionCityId);
   const unspentShare = turnsDone <= 0 ? 1 : Math.max(0, 1 - turnsDone / Math.max(1, turnsTotal));
 
-  // Cancel any in-transit cargo shipments for this project and return cargo to target/source warehouse
+  // Cancel any in-transit cargo shipments for this project and refund prepaid credits + cargo to source sector
   if (opts?.projectId && state.cargoShipments?.length) {
     const kept = [];
     for (const s of state.cargoShipments) {
       if (s.faction === faction && s.targetProjectId === opts.projectId) {
-        const retCity =
-          state.cities.find((c) => c.id === s.sourceCityId && c.owner === faction) ?? city;
-        if (retCity) {
-          addResourceToCityWarehouse(state, retCity, s.sector, s.resource, s.amount, true);
-        }
+        refundAndCancelCargoShipment(state, s, city ?? undefined);
       } else {
         kept.push(s);
       }
@@ -1356,7 +1377,8 @@ function tryRecruitUnitInternal(
       next.stockpiles[faction],
       privStock,
       totalCost,
-      autoProc
+      autoProc,
+      city
     );
     if (check.affordable) {
       chosenSteps = steps;
@@ -1484,11 +1506,14 @@ function refillUnitSupplies(
 
     // Fallback B2G auto-procurement from reachable private warehouses if public stock is empty
     if (remaining > 0.001 && autoProcure && next.stockpiles[faction]) {
-      const price = getResourceMarketPrice('derived', res);
-      for (const cand of reachable) {
+      const priceSorted = [...reachable].sort(
+        (a, b) => getCityPhysicalMarketPrice(a.city, res) - getCityPhysicalMarketPrice(b.city, res) || a.dist - b.dist
+      );
+      for (const cand of priceSorted) {
         if (remaining <= 0.001) break;
         const privAvail = getStockpilePhysicalValue(cand.city.privateStock, res);
         if (privAvail <= 0.001) continue;
+        const price = getCityPhysicalMarketPrice(cand.city, res);
         const treasury = Math.max(0, next.stockpiles[faction].derived.credits);
         const maxAfford = price > 0 ? treasury / price : remaining;
         const take = Math.min(remaining, privAvail, maxAfford);
@@ -1502,6 +1527,8 @@ function refillUnitSupplies(
           cand.city.privateEco.regionalPool = Number(
             (cand.city.privateEco.regionalPool + pay).toFixed(2)
           );
+          recordCityMarketTrade(cand.city, res, 'private', 'sell', take, pay);
+          recordCityMarketTrade(cand.city, res, 'public', 'buy', take, pay);
           cand.city.logisticsStats!.privateCons[res] = Number(
             ((cand.city.logisticsStats!.privateCons[res] ?? 0) + take).toFixed(2)
           );
@@ -1620,6 +1647,10 @@ function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): 
 }
 
 function beginActiveFactionTurn(next: GameState, active: number): void {
+  const debugActive = isDebugLogEnabled(next);
+  const turnWalletsBefore = debugActive ? captureFactionWallets(next, active) : null;
+  const auditSink = debugActive ? createTurnAuditSink() : undefined;
+
   for (const c of next.cities) {
     if (c.owner !== active) continue;
     ensureCityStocks(c);
@@ -1639,9 +1670,22 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   processTrainingAndReturns(next, active);
   autoReinforceUnits(next, active, supLogi);
   refillUnitSupplies(next, active, supLogi);
-  advanceConstructionTurn(next, active);
-  applyEconomyTurn(next, active);
+  if (auditSink && turnWalletsBefore) {
+    auditSink.recordStage('prep', turnWalletsBefore, captureFactionWallets(next, active));
+  }
+
+  const consBefore = auditSink ? captureFactionWallets(next, active) : null;
+  advanceConstructionTurn(next, active, auditSink);
+  if (auditSink && consBefore) {
+    auditSink.recordStage('construction', consBefore, captureFactionWallets(next, active));
+  }
+
+  const eco = applyEconomyTurn(next, active, auditSink);
   refillUnitSupplies(next, active, supLogi);
+
+  if (auditSink && turnWalletsBefore) {
+    finalizeFactionTurnAudit(next, active, turnWalletsBefore, auditSink, eco);
+  }
 
   for (const u of next.units) {
     if (u.owner !== active) continue;
@@ -1905,7 +1949,105 @@ function runBasicAI(state: GameState, faction: number): void {
   reclaimTerritory(state);
 }
 
+const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
+  'BUILD_HEX',
+  'UPGRADE_HEX',
+  'CANCEL_HEX_PROJECT',
+  'NATIONALIZE_HEX',
+  'PRIVATIZE_HEX',
+  'BUILD_ROAD',
+  'BUILD_ROAD_PATH',
+  'BUILD_CITY',
+  'CANCEL_CITY_PROJECT',
+  'REFIT_UNIT',
+  'RECRUIT_UNIT',
+  'TRAIN_RESERVE',
+  'CANCEL_TRAINING',
+  'CRAFT_ARTISANAL_AMMO',
+  'SUBSIDIZE_REGION',
+  'MARKET_TRADE_RESOURCE',
+  'CANCEL_CARGO_SHIPMENT',
+]);
+
+function describeEconomicAction(action: GameAction): string {
+  switch (action.type) {
+    case 'BUILD_HEX':
+      return `Стройка: ${HEX_BUILDING_DEFS[action.building]?.name ?? action.building} [${action.x},${action.y}]`;
+    case 'UPGRADE_HEX':
+      return `Улучшение здания [${action.x},${action.y}]`;
+    case 'CANCEL_HEX_PROJECT':
+      return `Отмена проекта (${action.projectKind}) [${action.x},${action.y}]`;
+    case 'NATIONALIZE_HEX':
+      return `Национализация [${action.x},${action.y}]`;
+    case 'PRIVATIZE_HEX':
+      return `Приватизация [${action.x},${action.y}]`;
+    case 'BUILD_ROAD':
+      return `Стройка дороги (ур. ${action.tier}) [${action.x},${action.y}]`;
+    case 'BUILD_ROAD_PATH':
+      return `Трасса дороги (${action.path.length} гекс., ур. ${action.tier})`;
+    case 'BUILD_CITY':
+      return `Городская стройка: ${CITY_BUILDING_DEFS[action.building]?.name ?? action.building}`;
+    case 'CANCEL_CITY_PROJECT':
+      return 'Отмена городской стройки';
+    case 'REFIT_UNIT':
+      return `Переоснащение юнита #${action.unitId}`;
+    case 'RECRUIT_UNIT':
+      return `Найм подразделения${action.asHq ? ' (штаб)' : ''}`;
+    case 'TRAIN_RESERVE':
+      return `Обучение резерва (×${action.amount})`;
+    case 'CANCEL_TRAINING':
+      return `Отмена обучения #${action.orderId}`;
+    case 'CRAFT_ARTISANAL_AMMO':
+      return `Кустарные патроны (×${action.amount})`;
+    case 'SUBSIDIZE_REGION':
+      return `Субсидия региону (${action.amount} Кр)`;
+    case 'MARKET_TRADE_RESOURCE':
+      return action.direction === 'buy'
+        ? `Рынок: покупка ${action.resource} (до ${action.amount})`
+        : `Рынок: продажа ${action.resource} (до ${action.amount})`;
+    case 'CANCEL_CARGO_SHIPMENT':
+      return `Отмена грузового рейса #${action.shipmentId}`;
+    default:
+      return action.type;
+  }
+}
+
 export function gameReducer(
+  state: GameState,
+  action: GameAction,
+  godMode = false
+): GameState {
+  if (action.type === 'CLEAR_DEBUG_LOG') {
+    if (!state.debugLog) return state;
+    return {
+      ...state,
+      debugLog: createEmptyDebugLog(),
+    };
+  }
+  const track =
+    state.phase === 'play' &&
+    isDebugLogEnabled(state) &&
+    ECONOMIC_ACTION_TYPES.has(action.type);
+  if (!track) {
+    return gameReducerCore(state, action, godMode);
+  }
+  const faction = state.currentFaction;
+  const walletsBefore = captureFactionWallets(state, faction);
+  const stocksBefore = captureFactionPhysicalStocks(state, faction);
+  const next = gameReducerCore(state, action, godMode);
+  if (next === state) return state;
+  recordActionEventIfChanged(
+    next,
+    faction,
+    action.type,
+    describeEconomicAction(action),
+    walletsBefore,
+    stocksBefore
+  );
+  return next;
+}
+
+function gameReducerCore(
   state: GameState,
   action: GameAction,
   godMode = false
@@ -3418,113 +3560,103 @@ export function gameReducer(
       syncFactionStockpilesFromCities(next, faction);
 
       const stateSp = next.stockpiles[faction];
-      const price = getResourceMarketPrice(action.category, action.resource);
       const resKey = action.resource as PhysicalResourceKey;
       const prefCity = action.cityId
         ? ownedCities.find((c) => c.id === action.cityId)
         : undefined;
-      const ordered = [...ownedCities].sort((a, b) => {
-        if (prefCity && a.id === prefCity.id) return -1;
-        if (prefCity && b.id === prefCity.id) return 1;
-        return Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop;
-      });
+      if (action.cityId && !prefCity) return state;
+
+      // When a specific city is selected, trade strictly at that city's local market price.
+      const targetCities = prefCity
+        ? [prefCity]
+        : [...ownedCities].sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop);
 
       if (action.direction === 'buy') {
-        const privAvail = ordered.reduce(
-          (s, c) => s + getStockpilePhysicalValue(c.privateStock, resKey),
-          0
-        );
-        const pubSpace = ordered.reduce(
-          (s, c) =>
-            s + Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey)),
-          0
-        );
-        const maxAfford = stateSp.derived.credits / price;
-        const qty = Number(Math.min(action.amount, privAvail, maxAfford, pubSpace).toFixed(1));
-        if (qty <= 0.1) return state;
-        const totalCredits = Number((qty * price).toFixed(1));
-
-        let remTake = qty;
-        for (const c of ordered) {
-          if (remTake <= 0.01) break;
-          const have = getStockpilePhysicalValue(c.privateStock, resKey);
-          const take = Math.min(remTake, have);
-          if (take > 0.01) {
-            addStockpilePhysicalValue(c.privateStock, resKey, -take);
-            const pay = Number((take * price).toFixed(1));
-            c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(1));
-            remTake = Number((remTake - take).toFixed(2));
-          }
+        let remNeed = action.amount;
+        let totalQty = 0;
+        let totalCredits = 0;
+        for (const c of targetCities) {
+          if (remNeed <= 0.05) break;
+          const price = getCityResourceMarketPrice(c, action.category, action.resource);
+          const privAvail = getStockpilePhysicalValue(c.privateStock, resKey);
+          const pubSpace = Math.max(
+            0,
+            getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey)
+          );
+          const maxAfford = price > 0 ? stateSp.derived.credits / price : 0;
+          const take = Number(Math.min(remNeed, privAvail, pubSpace, maxAfford).toFixed(2));
+          if (take <= 0.05) continue;
+          const pay = Number((take * price).toFixed(2));
+          addStockpilePhysicalValue(c.privateStock, resKey, -take);
+          addStockpilePhysicalValue(c.publicStock, resKey, take);
+          c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(2));
+          stateSp.derived.credits = Math.max(0, Number((stateSp.derived.credits - pay).toFixed(2)));
+          recordCityMarketTrade(c, resKey, 'public', 'buy', take, pay);
+          recordCityMarketTrade(c, resKey, 'private', 'sell', take, pay);
+          totalQty += take;
+          totalCredits += pay;
+          remNeed = Number((remNeed - take).toFixed(2));
         }
-        let remPut = qty;
-        for (const c of ordered) {
-          if (remPut <= 0.01) break;
-          const free = Math.max(0, getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey));
-          const put = Math.min(remPut, free);
-          if (put > 0.01) {
-            addStockpilePhysicalValue(c.publicStock, resKey, put);
-            remPut = Number((remPut - put).toFixed(2));
-          }
-        }
-
-        stateSp.derived.credits = Math.max(
-          0,
-          Number((stateSp.derived.credits - totalCredits).toFixed(1))
-        );
+        if (totalQty <= 0.05) return state;
         syncFactionStockpilesFromCities(next, faction);
-        next.log.push(`Госзакупка с частн. рынка: +${qty} за ${totalCredits} Кред`);
+        const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
+        next.log.push(
+          `Госзакупка${prefCity ? ` (${prefCity.name})` : ''}: +${totalQty.toFixed(1)} за ${totalCredits.toFixed(1)} Кр (${avgPrice.toFixed(2)} Кр/ед)`
+        );
         next.log = next.log.slice(-10);
         return next;
       } else {
-        const stateAvail = ordered.reduce(
-          (s, c) => s + getStockpilePhysicalValue(c.publicStock, resKey),
-          0
-        );
-        const privSpace = ordered.reduce(
-          (s, c) =>
-            s + Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey)),
-          0
-        );
-        const totalPool = ordered.reduce((s, c) => s + c.privateEco.regionalPool, 0);
-        const maxAfford = totalPool / price;
-        const qty = Number(Math.min(action.amount, stateAvail, maxAfford, privSpace).toFixed(1));
-        if (qty <= 0.1) return state;
-        const totalCredits = Number((qty * price).toFixed(1));
-
-        let remTake = qty;
-        for (const c of ordered) {
-          if (remTake <= 0.01) break;
-          const have = getStockpilePhysicalValue(c.publicStock, resKey);
-          const take = Math.min(remTake, have);
-          if (take > 0.01) {
-            addStockpilePhysicalValue(c.publicStock, resKey, -take);
-            remTake = Number((remTake - take).toFixed(2));
-          }
+        let remNeed = action.amount;
+        let totalQty = 0;
+        let totalCredits = 0;
+        for (const c of targetCities) {
+          if (remNeed <= 0.05) break;
+          const price = getCityResourceMarketPrice(c, action.category, action.resource);
+          const stateAvail = getStockpilePhysicalValue(c.publicStock, resKey);
+          const privSpace = Math.max(
+            0,
+            getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey)
+          );
+          const maxAfford = price > 0 ? Math.max(0, c.privateEco.regionalPool) / price : 0;
+          const sell = Number(Math.min(remNeed, stateAvail, privSpace, maxAfford).toFixed(2));
+          if (sell <= 0.05) continue;
+          const pay = Number((sell * price).toFixed(2));
+          addStockpilePhysicalValue(c.publicStock, resKey, -sell);
+          addStockpilePhysicalValue(c.privateStock, resKey, sell);
+          c.privateEco.regionalPool = Math.max(0, Number((c.privateEco.regionalPool - pay).toFixed(2)));
+          stateSp.derived.credits = Number((stateSp.derived.credits + pay).toFixed(2));
+          recordCityMarketTrade(c, resKey, 'public', 'sell', sell, pay);
+          recordCityMarketTrade(c, resKey, 'private', 'buy', sell, pay);
+          totalQty += sell;
+          totalCredits += pay;
+          remNeed = Number((remNeed - sell).toFixed(2));
         }
-        let remCredits = totalCredits;
-        let remPut = qty;
-        const sortedPools = [...ordered].sort(
-          (a, b) => b.privateEco.regionalPool - a.privateEco.regionalPool
-        );
-        for (const c of sortedPools) {
-          if (remPut <= 0.01 || remCredits <= 0.01) break;
-          const free = Math.max(0, getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey));
-          const maxCanBuy = Math.min(remPut, free, c.privateEco.regionalPool / price);
-          if (maxCanBuy > 0.01) {
-            const pay = Number((maxCanBuy * price).toFixed(1));
-            addStockpilePhysicalValue(c.privateStock, resKey, maxCanBuy);
-            c.privateEco.regionalPool = Number((c.privateEco.regionalPool - pay).toFixed(1));
-            remPut = Number((remPut - maxCanBuy).toFixed(2));
-            remCredits = Number((remCredits - pay).toFixed(1));
-          }
-        }
-        const actualPaid = Number((totalCredits - Math.max(0, remCredits)).toFixed(1));
-        stateSp.derived.credits = Number((stateSp.derived.credits + actualPaid).toFixed(1));
+        if (totalQty <= 0.05) return state;
         syncFactionStockpilesFromCities(next, faction);
-        next.log.push(`Продажа частн. рынку: −${qty} за +${actualPaid} Кред`);
+        const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
+        next.log.push(
+          `Продажа частн. рынку${prefCity ? ` (${prefCity.name})` : ''}: −${totalQty.toFixed(1)} за +${totalCredits.toFixed(1)} Кр (${avgPrice.toFixed(2)} Кр/ед)`
+        );
         next.log = next.log.slice(-10);
         return next;
       }
+    }
+    case 'CANCEL_CARGO_SHIPMENT': {
+      const next = structuredClone(state);
+      const faction = next.currentFaction;
+      const shipments = next.cargoShipments ?? [];
+      const idx = shipments.findIndex((s) => s.id === action.shipmentId && s.faction === faction);
+      if (idx < 0) return state;
+      const target = shipments[idx];
+      const { refundedCredits, returnedAmount } = refundAndCancelCargoShipment(next, target);
+      next.cargoShipments = shipments.filter((_, i) => i !== idx);
+      syncFactionStockpilesFromCities(next, faction);
+      const refundNote = refundedCredits > 0.01 ? `, возврат ${refundedCredits.toFixed(1)} Кр` : '';
+      next.log.push(
+        `Рейс отменён: возвращено ${returnedAmount.toFixed(1)} ед. ${target.resource}${refundNote}`
+      );
+      next.log = next.log.slice(-10);
+      return next;
     }
     case 'END_TURN': {
       const next = structuredClone(state);
@@ -3569,7 +3701,21 @@ export function gameReducer(
         let safety = 0;
         while (next.players[next.currentFaction]?.isAI && next.winner === null && safety++ < 6) {
           const aiFaction = next.currentFaction;
-          runBasicAI(next, aiFaction);
+          if (isDebugLogEnabled(next)) {
+            const aiWalletsBefore = captureFactionWallets(next, aiFaction);
+            const aiStocksBefore = captureFactionPhysicalStocks(next, aiFaction);
+            runBasicAI(next, aiFaction);
+            recordActionEventIfChanged(
+              next,
+              aiFaction,
+              'AI_TURN_ACTIONS',
+              'Действия ИИ за ход (стройки/найм)',
+              aiWalletsBefore,
+              aiStocksBefore
+            );
+          } else {
+            runBasicAI(next, aiFaction);
+          }
           finalizeFinishedFactionTurn(next, aiFaction);
           advanceFactionAndRaiders();
           const cur = next.currentFaction;

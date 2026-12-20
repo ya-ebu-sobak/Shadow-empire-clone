@@ -61,7 +61,7 @@ export const ArtisanalAmmoModal: React.FC<ArtisanalAmmoModalProps> = ({
           credits: (candidate / ARTISANAL_AMMO_STEP) * ARTISANAL_AMMO_CREDITS_PER_10,
         },
       };
-      const check = resolveCostWithProcurement(stockpile, privStock, cost, autoProcure);
+      const check = resolveCostWithProcurement(stockpile, privStock, cost, autoProcure, targetCity);
       if (!check.affordable) break;
       best = candidate;
     }
@@ -88,7 +88,7 @@ export const ArtisanalAmmoModal: React.FC<ArtisanalAmmoModalProps> = ({
       credits: creditCost,
     },
   };
-  const proc = resolveCostWithProcurement(stockpile, privStock, cost, autoProcure);
+  const proc = resolveCostWithProcurement(stockpile, privStock, cost, autoProcure, targetCity);
   const canCraft = canAct && Boolean(targetCity) && proc.affordable && amount >= ARTISANAL_AMMO_STEP;
 
   const stepAmount = (delta: number) => {
