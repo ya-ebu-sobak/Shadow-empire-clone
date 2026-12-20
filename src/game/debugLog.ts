@@ -958,7 +958,6 @@ export function finalizeNeutralCityTurnAudit(
         to: 'citizens',
         amount: r1(armyAudit.wagesPaid),
         stage: 'militia',
-        note: 'Списано из пула города без получателя',
       });
     }
     if (armyAudit.recruitCredits > 0) {
@@ -968,7 +967,6 @@ export function finalizeNeutralCityTurnAudit(
         to: 'citizens',
         amount: r1(armyAudit.recruitCredits),
         stage: 'militia',
-        note: 'Списано из пула города без получателя',
       });
     }
   }
