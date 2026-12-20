@@ -600,7 +600,7 @@ export function computeFactionLogistics(
     const activeLogistics =
       Math.max(0, c.buildings.city_logistics - (c.pausedBuildings?.city_logistics ?? 0)) *
       getCityBuildingRate(c, 'city_logistics');
-    const power = Math.round(activeLogistics * 65);
+    const power = Math.round(activeLogistics * 80);
     if (power > 0) {
       hubs.push({ x: c.x, y: c.y, power, ownership: 'public' });
       pubGenerated += power;

@@ -1542,11 +1542,11 @@ export function getHexBuildingPreview(
   switch (buildingType) {
     case 'truck_station':
       return {
-        outputText: '+80 Лог',
+        outputText: '+95 Лог',
         factorsText: 'Сеть дорог',
         quality: 'good',
         flows: [
-          { label: '+80 Лог', direction: 'in' },
+          { label: '+95 Лог', direction: 'in' },
           { label: '−4 Топл', direction: 'out' },
           ...energyFlow,
         ],
@@ -1554,46 +1554,46 @@ export function getHexBuildingPreview(
       };
     case 'depot':
       return {
-        outputText: '+30 Лог',
+        outputText: '+40 Лог',
         factorsText: 'Снабжение R=4',
         quality: 'good',
-        flows: [{ label: '+30 Лог', direction: 'in' }, ...energyFlow],
+        flows: [{ label: '+40 Лог', direction: 'in' }, ...energyFlow],
         workers,
         note: 'Снабж. R=4',
       };
     case 'wood_power':
       return {
-        outputText: '+8 Эн',
+        outputText: '+12 Эн',
         factorsText: 'Дровяная ТЭС',
         quality: 'mid',
         flows: [
-          { label: '+8 Эн', direction: 'in' },
-          { label: '−16 Др', direction: 'out' },
-          { label: '−4 H₂O', direction: 'out' },
+          { label: '+12 Эн', direction: 'in' },
+          { label: '−10 Др', direction: 'out' },
+          { label: '−3 H₂O', direction: 'out' },
         ],
         workers,
       };
     case 'coal_power':
       return {
-        outputText: '+14 Эн',
+        outputText: '+20 Эн',
         factorsText: 'Угольная ТЭС',
         quality: 'good',
         flows: [
-          { label: '+14 Эн', direction: 'in' },
-          { label: '−12 C', direction: 'out' },
-          { label: '−4 H₂O', direction: 'out' },
+          { label: '+20 Эн', direction: 'in' },
+          { label: '−8 C', direction: 'out' },
+          { label: '−3 H₂O', direction: 'out' },
         ],
         workers,
       };
     case 'nuclear_plant':
       return {
-        outputText: '+38 Эн',
+        outputText: '+46 Эн',
         factorsText: 'АЭС',
         quality: 'good',
         flows: [
-          { label: '+38 Эн', direction: 'in' },
-          { label: '−8 U', direction: 'out' },
-          { label: '−16 H₂O', direction: 'out' },
+          { label: '+46 Эн', direction: 'in' },
+          { label: '−6 U', direction: 'out' },
+          { label: '−12 H₂O', direction: 'out' },
         ],
         workers,
       };
@@ -1612,11 +1612,11 @@ export function getHexBuildingPreview(
       };
     case 'refinery':
       return {
-        outputText: '+24 Топл',
+        outputText: '+30 Топл',
         factorsText: 'Переработка нефти',
         quality: 'good',
         flows: [
-          { label: '+24 Топл', direction: 'in' },
+          { label: '+30 Топл', direction: 'in' },
           { label: '−16 CH', direction: 'out' },
           { label: '−4 H₂O', direction: 'out' },
           ...energyFlow,
@@ -1695,7 +1695,7 @@ export function getExistingHexBuildingFlows(
   }
   if (b.type === 'refinery') {
     return [
-      { label: `+${fmtFlowNum(Number((24 * outMult * scale).toFixed(1)))} Топл`, direction: 'in' },
+      { label: `+${fmtFlowNum(Number((30 * outMult * scale).toFixed(1)))} Топл`, direction: 'in' },
       { label: `−${fmtFlowNum(Number((16 * outMult * scale).toFixed(1)))} CH`, direction: 'out' },
       { label: `−${fmtFlowNum(Number((4 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
       ...energyOut,
@@ -1717,23 +1717,23 @@ export function getExistingHexBuildingFlows(
   }
   if (b.type === 'wood_power') {
     return [
-      { label: `+${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((16 * outMult * scale).toFixed(1)))} Др`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((4 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
+      { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
+      { label: `−${fmtFlowNum(Number((10 * outMult * scale).toFixed(1)))} Др`, direction: 'out' },
+      { label: `−${fmtFlowNum(Number((3 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
     ];
   }
   if (b.type === 'coal_power') {
     return [
-      { label: `+${fmtFlowNum(Number((14 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} C`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((4 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
+      { label: `+${fmtFlowNum(Number((20 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
+      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} C`, direction: 'out' },
+      { label: `−${fmtFlowNum(Number((3 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
     ];
   }
   if (b.type === 'nuclear_plant') {
     return [
-      { label: `+${fmtFlowNum(Number((38 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} U`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((16 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
+      { label: `+${fmtFlowNum(Number((46 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
+      { label: `−${fmtFlowNum(Number((6 * outMult * scale).toFixed(1)))} U`, direction: 'out' },
+      { label: `−${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
     ];
   }
   if (b.type === 'solar_panel') {
@@ -1746,13 +1746,13 @@ export function getExistingHexBuildingFlows(
   }
   if (b.type === 'truck_station') {
     return [
-      { label: `+${fmtFlowNum(Math.round(80 * outMult * rate))} Лог`, direction: 'in' },
+      { label: `+${fmtFlowNum(Math.round(95 * outMult * rate))} Лог`, direction: 'in' },
       { label: `−${fmtFlowNum(Number((4 * lvl * rate).toFixed(1)))} Топл`, direction: 'out' },
       ...energyOut,
     ];
   }
   if (b.type === 'depot') {
-    return [{ label: `+${fmtFlowNum(Math.round(30 * outMult * rate))} Лог`, direction: 'in' }, ...energyOut];
+    return [{ label: `+${fmtFlowNum(Math.round(40 * outMult * rate))} Лог`, direction: 'in' }, ...energyOut];
   }
   if (b.type === 'outpost') {
     return [
@@ -1815,7 +1815,7 @@ export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS
     case 'city_logistics':
       return {
         flows: [
-          { label: '+65 Лог', direction: 'in' },
+          { label: '+80 Лог', direction: 'in' },
           { label: '+2000/рес. Склад', direction: 'in' },
           ...energyOut,
         ],
@@ -2467,13 +2467,13 @@ export function computeFactionEconomy(
           estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', t.deposit.type);
         } else if (b.type === 'steel_mill') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
+          estPrivateOutputValue += 26 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
         } else if (b.type === 'refinery') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
+          estPrivateOutputValue += 30 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
         } else if (b.type === 'biofuel_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
+          estPrivateOutputValue += 16 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
         } else if (b.type === 'ammo_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
           estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'ammo') * 0.5;
@@ -2529,7 +2529,7 @@ export function computeFactionEconomy(
   for (const c of ownedCities) {
     const activeCityLogi = getActiveCityBuildings(c, 'city_logistics');
     if (activeCityLogi > 0) {
-      const pwr = activeCityLogi * 65;
+      const pwr = activeCityLogi * 80;
       fallbackPubLisGen += pwr;
       addFlowDetail(logisticsSourceMap, CITY_BUILDING_DEFS.city_logistics.name, pwr);
     }
@@ -2704,10 +2704,10 @@ export function computeFactionEconomy(
     if (b.type === 'wood_power' || b.type === 'coal_power' || b.type === 'nuclear_plant') {
       const inputs: Partial<Record<RawResourceType, number>> =
         b.type === 'wood_power'
-          ? { timber: 16 * outMult, water: 4 * outMult }
+          ? { timber: 10 * outMult, water: 3 * outMult }
           : b.type === 'coal_power'
-            ? { coal: 12 * outMult, water: 4 * outMult }
-            : { uranium: 8 * outMult, water: 16 * outMult };
+            ? { coal: 8 * outMult, water: 3 * outMult }
+            : { uranium: 6 * outMult, water: 12 * outMult };
       const spec: PowerConsumerSpec = {
         id: b.id,
         label: def.name,
@@ -3321,7 +3321,7 @@ export function computeFactionEconomy(
         label: HEX_BUILDING_DEFS.refinery.name,
         maxScale: baseEff,
         inputsPerUnit: { oil: 16 * outMult, water: 4 * outMult },
-        outputMult: 24 * outMult,
+        outputMult: 30 * outMult,
         ownership: b.ownership,
         cityId: rid,
       };
@@ -3784,7 +3784,7 @@ export function computeFactionEconomy(
 
     const latitude =
       state.height > 1 ? Math.abs((c.y / (state.height - 1)) * 2 - 1) : 0;
-    const climateHeatMult = 0.85 + latitude * 0.6;
+    const climateHeatMult = 0.75 + latitude * 0.35;
     const heatNeed = Number(((c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1));
     heatingNeedByCity.set(c.id, heatNeed);
     const fNeed = Number(((c.pop / 1000) * tMeta.fuelPer1k).toFixed(1));
@@ -3802,14 +3802,14 @@ export function computeFactionEconomy(
     let remHeat = heatNeed;
 
     if (tier >= 1 && remHeat > 0) {
-      const coalWanted = remHeat / 1.4;
+      const coalWanted = remHeat / 2.0;
       const pc = Math.min(availPrivCoal, coalWanted);
       availPrivCoal -= pc;
       const sc = Math.min(availPubCoal, coalWanted - pc);
       availPubCoal -= sc;
       privCoalUsed += pc;
       pubCoalUsed += sc;
-      remHeat = Math.max(0, remHeat - (pc + sc) * 1.4);
+      remHeat = Math.max(0, remHeat - (pc + sc) * 2.0);
     }
 
     const pt = Math.min(availPrivTimber, remHeat);
@@ -3818,12 +3818,12 @@ export function computeFactionEconomy(
 
     // Tier 1+ cities may burn coal as a fallback when timber is insufficient.
     if (tier >= 1 && remHeat > 0.01) {
-      const extraCoalWanted = remHeat / 1.4;
+      const extraCoalWanted = remHeat / 2.0;
       const pc2 = Math.min(availPrivCoal, extraCoalWanted);
       const sc2 = Math.min(availPubCoal, extraCoalWanted - pc2);
       privCoalUsed += pc2;
       pubCoalUsed += sc2;
-      remHeat = Math.max(0, remHeat - (pc2 + sc2) * 1.4);
+      remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
     addCityCons(c.id, 'private', 'coal', privCoalUsed);
@@ -3831,7 +3831,7 @@ export function computeFactionEconomy(
     addCityCons(c.id, 'private', 'timber', pt);
     addCityCons(c.id, 'public', 'timber', st, 'Отопление городов');
     if (remHeat > 0.2) {
-      addCityDeficit(c.id, tier >= 1 ? 'coal' : 'timber', Number((remHeat / (tier >= 1 ? 1.4 : 1)).toFixed(1)));
+      addCityDeficit(c.id, tier >= 1 ? 'coal' : 'timber', Number((remHeat / (tier >= 1 ? 2.0 : 1)).toFixed(1)));
     }
 
     const pf = Math.min(availPrivFuel, fNeed);
@@ -3975,6 +3975,7 @@ export function computeFactionEconomy(
   }
 
   const villageGrossByCity = new Map<string, number>();
+  const villagePotentialGrossByCity = new Map<string, number>();
   const villageSalesTaxByCity = new Map<string, number>();
   const villageNetRevByCity = new Map<string, number>();
   const villageVolByCity = new Map<string, number>();
@@ -3991,6 +3992,22 @@ export function computeFactionEconomy(
       { key: 'fuel', category: 'derived' },
       { key: 'steel', category: 'derived' },
     ];
+    // Estimate all requested village purchases first, then allocate each city's
+    // revenue cap proportionally across goods instead of prioritizing food by loop order.
+    for (const { key, category } of tradeKeys) {
+      for (const item of pairedVillages) {
+        const rawAvail = getCityStockVal(item.city.id, 'private', key);
+        const reserve = item.city.privateSectorOnly
+          ? key === 'food' ? (item.city.pop / 1000) * 6
+            : key === 'water' ? (item.city.pop / 1000) * 3
+              : key === 'steel' ? 80 : 0
+          : 0;
+        const available = Math.max(0, rawAvail - reserve);
+        const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
+        const potential = Math.min(available, item[key]) * unitPrice;
+        villagePotentialGrossByCity.set(item.city.id, (villagePotentialGrossByCity.get(item.city.id) ?? 0) + potential);
+      }
+    }
     for (const { key, category } of tradeKeys) {
       for (const item of pairedVillages) {
         const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
@@ -4005,7 +4022,13 @@ export function computeFactionEconomy(
                 : 0
           : 0;
         const avail = Math.max(0, rawAvail - neutralReserve);
-        const sold = Number(Math.min(avail, item[key]).toFixed(1));
+        const revenueCap = 80 + item.city.pop / 2000;
+        const potentialGross = villagePotentialGrossByCity.get(item.city.id) ?? 0;
+        const requestedGross = Math.min(avail, item[key]) * unitPrice;
+        const allocatedRevenue = potentialGross > 0
+          ? Math.min(revenueCap, potentialGross) * (requestedGross / potentialGross)
+          : 0;
+        const sold = Number((Math.floor(Math.min(avail, item[key], unitPrice > 0 ? allocatedRevenue / unitPrice : 0) * 10) / 10).toFixed(1));
         if (sold <= 0.05) continue;
         addCityCons(item.city.id, 'private', key, sold);
         const gross = sold * unitPrice;
@@ -5451,13 +5474,21 @@ function commitPrivateCost(
       }
     }
   }
-  if (res.buyCredits > 0 && state.stockpiles[faction]) {
-    state.stockpiles[faction].derived.credits = Number(
-      (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
-    );
-    city.privateEco.lastMaterialSpend = Number(
-      ((city.privateEco.lastMaterialSpend ?? 0) + res.buyCredits).toFixed(1)
-    );
+  if (res.buyCredits > 0) {
+    if (city.privateSectorOnly) {
+      // Neutral cities have no real treasury: return the virtual tariff payment
+      // to their own pool instead of sending credits into the discarded faction wallet.
+      city.privateEco.regionalPool = Number(
+        (city.privateEco.regionalPool + res.buyCredits).toFixed(1)
+      );
+    } else if (state.stockpiles[faction]) {
+      state.stockpiles[faction].derived.credits = Number(
+        (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
+      );
+      city.privateEco.lastMaterialSpend = Number(
+        ((city.privateEco.lastMaterialSpend ?? 0) + res.buyCredits).toFixed(1)
+      );
+    }
   }
   city.privateEco.regionalPool = Math.max(
     0,
@@ -5467,7 +5498,7 @@ function commitPrivateCost(
     (city.privateEco.citizenCredits + res.builderCredits).toFixed(1)
   );
   if (auditSink) {
-    if (res.buyCredits > 0) {
+    if (res.buyCredits > 0 && !city.privateSectorOnly) {
       auditSink.recordLine({
         label: `${purpose}: покупка материалов у гос.`,
         from: 'privatePool',
@@ -5985,9 +6016,9 @@ function runPrivateInvestmentAI(
     };
     const pickAffordablePowerPlant = (tile: HexTile): HexBuildingType | null => {
       const candidates: HexBuildingType[] = [];
-      if (combinedRaw('uranium') >= 8 && combinedRaw('water') >= 16) candidates.push('nuclear_plant');
-      if (combinedRaw('coal') >= 12 && combinedRaw('water') >= 4) candidates.push('coal_power');
-      if (combinedRaw('timber') >= 16 && combinedRaw('water') >= 4) candidates.push('wood_power');
+      if (combinedRaw('uranium') >= 6 && combinedRaw('water') >= 12) candidates.push('nuclear_plant');
+      if (combinedRaw('coal') >= 8 && combinedRaw('water') >= 3) candidates.push('coal_power');
+      if (combinedRaw('timber') >= 10 && combinedRaw('water') >= 3) candidates.push('wood_power');
       candidates.push('solar_panel', 'coal_power', 'wood_power');
       for (const bt of candidates) {
         if (canPrivateAffordWithRoad(tile, bt) !== null) return bt;

@@ -117,6 +117,9 @@ export function advanceNeutralCityArmies(
     const wages = (army.personnel / 1000) * WAGE_PER_1000;
     const wagePaid = Math.min(pool, wages);
     city.privateEco.regionalPool = Number(Math.max(0, pool - wagePaid).toFixed(2));
+    city.privateEco.citizenCredits = Number(
+      (Math.max(0, city.privateEco.citizenCredits ?? 0) + wagePaid).toFixed(2)
+    );
     army.lastWages = wagePaid;
     const fullyPaid = wages <= 0.01 || wagePaid >= wages * 0.95;
     const fullySupplied =
@@ -139,7 +142,16 @@ export function advanceNeutralCityArmies(
         (city.privateStock.derived.ammo ?? 0) >= ammo &&
         (city.privateStock.derived.steel ?? 0) >= steel;
       if (hasInputs) {
-        city.privateEco.regionalPool = Number((city.privateEco.regionalPool - credits).toFixed(2));
+        const transferredCredits = Math.min(
+          credits,
+          Math.max(0, city.privateEco.regionalPool)
+        );
+        city.privateEco.regionalPool = Number(
+          (city.privateEco.regionalPool - transferredCredits).toFixed(2)
+        );
+        city.privateEco.citizenCredits = Number(
+          (Math.max(0, city.privateEco.citizenCredits ?? 0) + transferredCredits).toFixed(2)
+        );
         city.privateStock.derived.ammo = Number((city.privateStock.derived.ammo - ammo).toFixed(2));
         city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
         city.pop = Math.max(0, city.pop - Math.floor(recruit));
