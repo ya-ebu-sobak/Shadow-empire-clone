@@ -919,11 +919,23 @@ export function finalizeNeutralCityTurnAudit(
     }
   }
 
-  // Filter any city-specific overflow & private AI lines from the virtual faction sink
+  // Include city-scoped economy, auto-order, overflow and private-AI flows.
+  // Skip exact wallet-flow duplicates already represented by the monetary snapshot.
   for (const ln of sink.flowLines) {
-    if (ln.stage === 'overflow' || ln.stage === 'private_ai') {
+    if (
+      ln.stage === 'economy' ||
+      ln.stage === 'auto_orders' ||
+      ln.stage === 'overflow' ||
+      ln.stage === 'private_ai'
+    ) {
       if (ln.note?.includes(city.id) || ln.note?.includes(city.name)) {
-        cityLines.push(ln);
+        const duplicate = cityLines.some((existing) =>
+          existing.stage === ln.stage &&
+          existing.from === ln.from &&
+          existing.to === ln.to &&
+          Math.abs(existing.amount - ln.amount) < 0.005
+        );
+        if (!duplicate) cityLines.push(ln);
       }
     }
   }
@@ -941,9 +953,9 @@ export function finalizeNeutralCityTurnAudit(
     }
     if (armyAudit.wagesPaid > 0) {
       cityLines.push({
-        label: 'Ополчение: жалование (без зачисления гражданам)',
+        label: 'Ополчение: жалование',
         from: 'privatePool',
-        to: 'external',
+        to: 'citizens',
         amount: r1(armyAudit.wagesPaid),
         stage: 'militia',
         note: 'Списано из пула города без получателя',
@@ -951,9 +963,9 @@ export function finalizeNeutralCityTurnAudit(
     }
     if (armyAudit.recruitCredits > 0) {
       cityLines.push({
-        label: 'Ополчение: набор (без зачисления гражданам)',
+        label: 'Ополчение: набор',
         from: 'privatePool',
-        to: 'external',
+        to: 'citizens',
         amount: r1(armyAudit.recruitCredits),
         stage: 'militia',
         note: 'Списано из пула города без получателя',
