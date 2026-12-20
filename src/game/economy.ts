@@ -2704,10 +2704,10 @@ export function computeFactionEconomy(
     if (b.type === 'wood_power' || b.type === 'coal_power' || b.type === 'nuclear_plant') {
       const inputs: Partial<Record<RawResourceType, number>> =
         b.type === 'wood_power'
-          ? { timber: 16 * outMult, water: 4 * outMult }
+          ? { timber: 10 * outMult, water: 3 * outMult }
           : b.type === 'coal_power'
-            ? { coal: 12 * outMult, water: 4 * outMult }
-            : { uranium: 8 * outMult, water: 16 * outMult };
+            ? { coal: 8 * outMult, water: 3 * outMult }
+            : { uranium: 6 * outMult, water: 12 * outMult };
       const spec: PowerConsumerSpec = {
         id: b.id,
         label: def.name,
@@ -3784,7 +3784,7 @@ export function computeFactionEconomy(
 
     const latitude =
       state.height > 1 ? Math.abs((c.y / (state.height - 1)) * 2 - 1) : 0;
-    const climateHeatMult = 0.85 + latitude * 0.6;
+    const climateHeatMult = 0.75 + latitude * 0.35;
     const heatNeed = Number(((c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1));
     heatingNeedByCity.set(c.id, heatNeed);
     const fNeed = Number(((c.pop / 1000) * tMeta.fuelPer1k).toFixed(1));
@@ -3802,14 +3802,14 @@ export function computeFactionEconomy(
     let remHeat = heatNeed;
 
     if (tier >= 1 && remHeat > 0) {
-      const coalWanted = remHeat / 1.4;
+      const coalWanted = remHeat / 2.0;
       const pc = Math.min(availPrivCoal, coalWanted);
       availPrivCoal -= pc;
       const sc = Math.min(availPubCoal, coalWanted - pc);
       availPubCoal -= sc;
       privCoalUsed += pc;
       pubCoalUsed += sc;
-      remHeat = Math.max(0, remHeat - (pc + sc) * 1.4);
+      remHeat = Math.max(0, remHeat - (pc + sc) * 2.0);
     }
 
     const pt = Math.min(availPrivTimber, remHeat);
@@ -3818,12 +3818,12 @@ export function computeFactionEconomy(
 
     // Tier 1+ cities may burn coal as a fallback when timber is insufficient.
     if (tier >= 1 && remHeat > 0.01) {
-      const extraCoalWanted = remHeat / 1.4;
+      const extraCoalWanted = remHeat / 2.0;
       const pc2 = Math.min(availPrivCoal, extraCoalWanted);
       const sc2 = Math.min(availPubCoal, extraCoalWanted - pc2);
       privCoalUsed += pc2;
       pubCoalUsed += sc2;
-      remHeat = Math.max(0, remHeat - (pc2 + sc2) * 1.4);
+      remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
     addCityCons(c.id, 'private', 'coal', privCoalUsed);
@@ -3831,7 +3831,7 @@ export function computeFactionEconomy(
     addCityCons(c.id, 'private', 'timber', pt);
     addCityCons(c.id, 'public', 'timber', st, 'Отопление городов');
     if (remHeat > 0.2) {
-      addCityDeficit(c.id, tier >= 1 ? 'coal' : 'timber', Number((remHeat / (tier >= 1 ? 1.4 : 1)).toFixed(1)));
+      addCityDeficit(c.id, tier >= 1 ? 'coal' : 'timber', Number((remHeat / (tier >= 1 ? 2.0 : 1)).toFixed(1)));
     }
 
     const pf = Math.min(availPrivFuel, fNeed);
@@ -3975,6 +3975,7 @@ export function computeFactionEconomy(
   }
 
   const villageGrossByCity = new Map<string, number>();
+  const villageRevenueCapByCity = new Map<string, number>();
   const villageSalesTaxByCity = new Map<string, number>();
   const villageNetRevByCity = new Map<string, number>();
   const villageVolByCity = new Map<string, number>();
@@ -3994,6 +3995,8 @@ export function computeFactionEconomy(
     for (const { key, category } of tradeKeys) {
       for (const item of pairedVillages) {
         const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
+        const revenueCap = villageRevenueCapByCity.get(item.city.id) ?? (80 + item.city.pop / 2000);
+        const remainingRevenue = Math.max(0, revenueCap - (villageGrossByCity.get(item.city.id) ?? 0));
         const rawAvail = getCityStockVal(item.city.id, 'private', key);
         const neutralReserve = item.city.privateSectorOnly
           ? key === 'food'
@@ -4005,12 +4008,13 @@ export function computeFactionEconomy(
                 : 0
           : 0;
         const avail = Math.max(0, rawAvail - neutralReserve);
-        const sold = Number(Math.min(avail, item[key]).toFixed(1));
+        const sold = Number(Math.min(avail, item[key], unitPrice > 0 ? remainingRevenue / unitPrice : 0).toFixed(1));
         if (sold <= 0.05) continue;
         addCityCons(item.city.id, 'private', key, sold);
         const gross = sold * unitPrice;
         pushMarketTrade(item.city.id, key, 'private', 'sell', sold, gross);
         villageGrossByCity.set(item.city.id, (villageGrossByCity.get(item.city.id) ?? 0) + gross);
+        villageRevenueCapByCity.set(item.city.id, revenueCap);
         villageVolByCity.set(item.city.id, (villageVolByCity.get(item.city.id) ?? 0) + sold);
         villageTradeBreakdown[key] = Number((villageTradeBreakdown[key] + sold).toFixed(1));
         villageTradeVolume += sold;
@@ -5451,13 +5455,21 @@ function commitPrivateCost(
       }
     }
   }
-  if (res.buyCredits > 0 && state.stockpiles[faction]) {
-    state.stockpiles[faction].derived.credits = Number(
-      (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
-    );
-    city.privateEco.lastMaterialSpend = Number(
-      ((city.privateEco.lastMaterialSpend ?? 0) + res.buyCredits).toFixed(1)
-    );
+  if (res.buyCredits > 0) {
+    if (city.privateSectorOnly) {
+      // Neutral cities have no real treasury: return the virtual tariff payment
+      // to their own pool instead of sending credits into the discarded faction wallet.
+      city.privateEco.regionalPool = Number(
+        (city.privateEco.regionalPool + res.buyCredits).toFixed(1)
+      );
+    } else if (state.stockpiles[faction]) {
+      state.stockpiles[faction].derived.credits = Number(
+        (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
+      );
+      city.privateEco.lastMaterialSpend = Number(
+        ((city.privateEco.lastMaterialSpend ?? 0) + res.buyCredits).toFixed(1)
+      );
+    }
   }
   city.privateEco.regionalPool = Math.max(
     0,
@@ -5467,7 +5479,7 @@ function commitPrivateCost(
     (city.privateEco.citizenCredits + res.builderCredits).toFixed(1)
   );
   if (auditSink) {
-    if (res.buyCredits > 0) {
+    if (res.buyCredits > 0 && !city.privateSectorOnly) {
       auditSink.recordLine({
         label: `${purpose}: покупка материалов у гос.`,
         from: 'privatePool',
