@@ -1050,7 +1050,7 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   },
   city_logistics: {
     name: 'Логистический терминал',
-    description: '+80 к пропускной способности городских магистралей и +2 000/рес. к гос. складу.',
+    description: '+80 Лог. к пропускной способности городских магистралей и +2 000/рес. к гос. складу.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
     woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
