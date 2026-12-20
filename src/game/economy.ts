@@ -2467,13 +2467,13 @@ export function computeFactionEconomy(
           estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'raw', t.deposit.type);
         } else if (b.type === 'steel_mill') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 24 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
+          estPrivateOutputValue += 26 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'steel') * 0.45;
         } else if (b.type === 'refinery') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
           estPrivateOutputValue += 30 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.4;
         } else if (b.type === 'biofuel_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
-          estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
+          estPrivateOutputValue += 16 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'fuel') * 0.35;
         } else if (b.type === 'ammo_plant') {
           const lisEff = logistics.hexes[hexKey(t.x, t.y)]?.efficiency ?? 0;
           estPrivateOutputValue += 12 * outMult * rate * 0.9 * lisEff * getCityPrice(c.id, 'derived', 'ammo') * 0.5;
