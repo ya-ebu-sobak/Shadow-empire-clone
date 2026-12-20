@@ -22,6 +22,7 @@ import {
   STATE_VERSION,
   UNIT_DEFS,
   addStockpilePhysicalValue,
+  ensureCityMarketPrices,
   getStockpilePhysicalValue,
   rollAncientGeneratorOutput,
 } from './game/constants';
@@ -221,6 +222,7 @@ function normalizeGameState(parsed: GameState): GameState {
           powerGridOutput: c.powerGridOutput ?? rollAncientGeneratorOutput(),
         };
         ensureCityStocks(nextCity);
+        ensureCityMarketPrices(nextCity);
         return nextCity;
       })
     : parsed.cities;

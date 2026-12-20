@@ -531,10 +531,10 @@ export function getResourceMarketPrice(
   return DERIVED_MARKET_PRICES[resource as Exclude<DerivedResourceType, 'credits'>] ?? 1;
 }
 
-export const PRICE_MIN_MULT = 0.25;
-export const PRICE_MAX_MULT = 10.0;
-export const PRICE_MAX_STEP_PCT = 0.1;
-export const PRICE_MAX_STEP_ABS = 0.5;
+export const PRICE_MIN_MULT = 0.5;
+export const PRICE_MAX_MULT = 2.5;
+export const PRICE_MAX_STEP_PCT = 0.07;
+export const PRICE_MAX_STEP_ABS = 0.05;
 export const PRICE_HISTORY_LIMIT = 16;
 
 function roundPrice(v: number): number {
@@ -592,28 +592,37 @@ export function computeNextCityResourcePrice(params: {
   localProd: number;
   localCons: number;
   localStock: number;
+  incomingStock?: number;
   avgCons?: number;
 }): {
   nextPrice: number;
   targetPrice: number;
   pressure: 'deficit' | 'surplus' | 'balanced';
 } {
-  const { resource, currentPrice, localProd, localCons, localStock, avgCons = 0 } = params;
+  const {
+    resource,
+    currentPrice,
+    localProd,
+    localCons,
+    localStock,
+    incomingStock = 0,
+    avgCons = 0,
+  } = params;
   const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
   const current = clampResourcePrice(base, currentPrice > 0 ? currentPrice : base);
 
   let pressureScore = 0;
-  if (localProd > 0.01 || localCons > 0.01 || localStock > 0.01) {
+  if (localProd > 0.01 || localCons > 0.01 || localStock > 0.01 || incomingStock > 0.01) {
     const demandScale = Math.max(localCons, avgCons, 2);
     const netFlow = localProd - localCons;
     const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
-    const flowPressure = -flowRatio * 0.8;
+    const flowPressure = -flowRatio * 0.45;
 
     const targetBuffer = 8;
-    const coverTurns = localStock / demandScale;
+    const coverTurns = (localStock + incomingStock * 0.5) / demandScale;
     const stockPressure =
       coverTurns < targetBuffer
-        ? ((targetBuffer - coverTurns) / targetBuffer) * 1.15
+        ? ((targetBuffer - coverTurns) / targetBuffer) * 0.75
         : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
 
     pressureScore = flowPressure + stockPressure;

@@ -1981,10 +1981,12 @@ export function runAutomaticCityOrders(
       candidates.push({ city: src, surplus, route });
     }
 
+    const basePrice = getResourceMarketPrice(getPhysicalResourceCategory(ord.resource), ord.resource);
+    const travelPenaltyPerTurn = basePrice * 0.05;
     if (ord.sector === 'private') {
       candidates.sort((a, b) => {
-        const pa = getCityPhysicalMarketPrice(a.city, ord.resource);
-        const pb = getCityPhysicalMarketPrice(b.city, ord.resource);
+        const pa = getCityPhysicalMarketPrice(a.city, ord.resource) + a.route.turns * travelPenaltyPerTurn;
+        const pb = getCityPhysicalMarketPrice(b.city, ord.resource) + b.route.turns * travelPenaltyPerTurn;
         return pa - pb || a.route.turns - b.route.turns || b.surplus - a.surplus;
       });
     } else {
@@ -2076,7 +2078,11 @@ export function runAutomaticCityOrders(
           price: getCityPhysicalMarketPrice(src, ord.resource),
         });
       }
-      privCandidates.sort((a, b) => a.price - b.price || a.route.turns - b.route.turns || b.surplus - a.surplus);
+      privCandidates.sort((a, b) => {
+        const pa = a.price + a.route.turns * travelPenaltyPerTurn;
+        const pb = b.price + b.route.turns * travelPenaltyPerTurn;
+        return pa - pb || a.route.turns - b.route.turns || b.surplus - a.surplus;
+      });
 
       for (const cand of privCandidates) {
         if (stillNeeded <= 0.1) break;

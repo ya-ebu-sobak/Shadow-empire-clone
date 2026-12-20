@@ -690,53 +690,67 @@ function applyProcurementCost(
     return hexDistance(x, y, a.x, a.y, state.width) - hexDistance(x, y, b.x, b.y, state.width);
   });
 
-  let actualPrivateBuyCredits = 0;
-  const deductPhysicalFromCities = (
-    sector: 'public' | 'private',
-    matMap: Partial<Record<PhysicalResourceKey, number>>
-  ) => {
-    for (const r of PHYSICAL_RESOURCE_KEYS) {
-      let rem = matMap[r] ?? 0;
-      if (rem <= 0.001) continue;
-      for (const c of orderedCities) {
-        if (rem <= 0.001) break;
-        const st = sector === 'public' ? c.publicStock : c.privateStock;
-        const have = getStockpilePhysicalValue(st, r);
-        const take = Math.min(rem, have);
-        if (take > 0.001) {
-          addStockpilePhysicalValue(st, r, -take);
-          rem = Number((rem - take).toFixed(2));
-          if (sector === 'private') {
-            const pay = Number((take * getCityPhysicalMarketPrice(c, r)).toFixed(2));
-            c.privateEco.regionalPool = Number((c.privateEco.regionalPool + pay).toFixed(1));
-            c.privateEco.lastStateSalesRevenue = Number(
-              ((c.privateEco.lastStateSalesRevenue ?? 0) + pay).toFixed(1)
-            );
-            recordCityMarketTrade(c, r, 'private', 'sell', take, pay);
-            recordCityMarketTrade(c, r, 'public', 'buy', take, pay);
-            actualPrivateBuyCredits += pay;
-          }
-        }
+  const privateMatMap = extractPhysicalCostMap(proc.privateCost);
+  const plannedPrivateTakes: { city: City; resource: PhysicalResourceKey; take: number; pay: number }[] = [];
+  let plannedPrivateBuyCredits = 0;
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    let rem = privateMatMap[r] ?? 0;
+    if (rem <= 0.001) continue;
+    for (const c of orderedCities) {
+      if (rem <= 0.001) break;
+      const have = getStockpilePhysicalValue(c.privateStock, r);
+      const take = Math.min(rem, have);
+      if (take > 0.001) {
+        const pay = Number((take * getCityPhysicalMarketPrice(c, r)).toFixed(2));
+        plannedPrivateTakes.push({ city: c, resource: r, take, pay });
+        plannedPrivateBuyCredits = Number((plannedPrivateBuyCredits + pay).toFixed(2));
+        rem = Number((rem - take).toFixed(2));
       }
     }
-  };
-
-  deductPhysicalFromCities('public', extractPhysicalCostMap(proc.stateCost));
-  deductPhysicalFromCities('private', extractPhysicalCostMap(proc.privateCost));
+  }
 
   const baseCredits = cost.derived?.credits ?? 0;
-  const totalCredits = Number((baseCredits + actualPrivateBuyCredits).toFixed(1));
+  const totalCredits = Number((baseCredits + plannedPrivateBuyCredits).toFixed(2));
+  if (state.stockpiles[faction].derived.credits + 1e-6 < totalCredits) {
+    return null;
+  }
+
+  const publicMatMap = extractPhysicalCostMap(proc.stateCost);
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    let rem = publicMatMap[r] ?? 0;
+    if (rem <= 0.001) continue;
+    for (const c of orderedCities) {
+      if (rem <= 0.001) break;
+      const have = getStockpilePhysicalValue(c.publicStock, r);
+      const take = Math.min(rem, have);
+      if (take > 0.001) {
+        addStockpilePhysicalValue(c.publicStock, r, -take);
+        rem = Number((rem - take).toFixed(2));
+      }
+    }
+  }
+
+  for (const item of plannedPrivateTakes) {
+    addStockpilePhysicalValue(item.city.privateStock, item.resource, -item.take);
+    item.city.privateEco.regionalPool = Number((item.city.privateEco.regionalPool + item.pay).toFixed(2));
+    item.city.privateEco.lastStateSalesRevenue = Number(
+      ((item.city.privateEco.lastStateSalesRevenue ?? 0) + item.pay).toFixed(2)
+    );
+    recordCityMarketTrade(item.city, item.resource, 'private', 'sell', item.take, item.pay);
+    recordCityMarketTrade(item.city, item.resource, 'public', 'buy', item.take, item.pay);
+  }
+
   if (totalCredits > 0) {
     state.stockpiles[faction].derived.credits = Math.max(
       0,
-      Number((state.stockpiles[faction].derived.credits - totalCredits).toFixed(1))
+      Number((state.stockpiles[faction].derived.credits - totalCredits).toFixed(2))
     );
   }
 
   syncFactionStockpilesFromCities(state, faction);
   return {
     ...proc,
-    procurementCredits: Number(actualPrivateBuyCredits.toFixed(1)),
+    procurementCredits: plannedPrivateBuyCredits,
     totalStateCredits: totalCredits,
   };
 }

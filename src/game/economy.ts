@@ -71,6 +71,7 @@ import {
   extractPhysicalCostMap,
   findAutoRoadPlan,
   findLogisticsRoute,
+  getCityInboundInTransit,
   getCityPrivateCapacity,
   getCityPublicCapacity,
   getShipmentCapacityWeight,
@@ -6827,6 +6828,8 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
     ensureCityMarketPrices(c);
     if (!c.marketStats) c.marketStats = {};
 
+    const inbound = getCityInboundInTransit(state, c.id);
+
     for (const key of PHYSICAL_RESOURCE_KEYS) {
       const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
       const prevPrice = c.marketPrices![key] ?? base;
@@ -6834,10 +6837,11 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
         (c.logisticsStats?.publicProd[key] ?? 0) + (c.logisticsStats?.privateProd[key] ?? 0);
       const localCons =
         (c.logisticsStats?.publicCons[key] ?? 0) + (c.logisticsStats?.privateCons[key] ?? 0);
-      // Only on-hand physical stock counts — cargo shipments still in transit do NOT move price until delivered.
+      // Display actual on-hand warehouse stock in stats; pricing coverTurns also discounts half of inbound cargo.
       const localStock =
         getStockpilePhysicalValue(c.publicStock, key) +
         getStockpilePhysicalValue(c.privateStock, key);
+      const incomingStock = inbound[key] ?? 0;
       const avgCons = c.avgConsumption?.[key] ?? 0;
 
       const { nextPrice, pressure } = computeNextCityResourcePrice({
@@ -6846,6 +6850,7 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
         localProd,
         localCons,
         localStock,
+        incomingStock,
         avgCons,
       });
 
