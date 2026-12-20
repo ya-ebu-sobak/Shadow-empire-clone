@@ -4011,12 +4011,6 @@ export function computeFactionEconomy(
     for (const { key, category } of tradeKeys) {
       for (const item of pairedVillages) {
         const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
-        const revenueCap = 80 + item.city.pop / 2000;
-        const potentialGross = villagePotentialGrossByCity.get(item.city.id) ?? 0;
-        const requestedGross = Math.min(avail, item[key]) * unitPrice;
-        const allocatedRevenue = potentialGross > 0
-          ? Math.min(revenueCap, potentialGross) * (requestedGross / potentialGross)
-          : 0;
         const rawAvail = getCityStockVal(item.city.id, 'private', key);
         const neutralReserve = item.city.privateSectorOnly
           ? key === 'food'
@@ -4028,6 +4022,12 @@ export function computeFactionEconomy(
                 : 0
           : 0;
         const avail = Math.max(0, rawAvail - neutralReserve);
+        const revenueCap = 80 + item.city.pop / 2000;
+        const potentialGross = villagePotentialGrossByCity.get(item.city.id) ?? 0;
+        const requestedGross = Math.min(avail, item[key]) * unitPrice;
+        const allocatedRevenue = potentialGross > 0
+          ? Math.min(revenueCap, potentialGross) * (requestedGross / potentialGross)
+          : 0;
         const sold = Number(Math.min(avail, item[key], unitPrice > 0 ? allocatedRevenue / unitPrice : 0).toFixed(1));
         if (sold <= 0.05) continue;
         addCityCons(item.city.id, 'private', key, sold);
