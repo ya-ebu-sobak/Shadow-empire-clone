@@ -1815,7 +1815,7 @@ export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS
     case 'city_logistics':
       return {
         flows: [
-          { label: '+65 Лог', direction: 'in' },
+          { label: '+80 Лог', direction: 'in' },
           { label: '+2000/рес. Склад', direction: 'in' },
           ...energyOut,
         ],
@@ -2529,7 +2529,7 @@ export function computeFactionEconomy(
   for (const c of ownedCities) {
     const activeCityLogi = getActiveCityBuildings(c, 'city_logistics');
     if (activeCityLogi > 0) {
-      const pwr = activeCityLogi * 65;
+      const pwr = activeCityLogi * 80;
       fallbackPubLisGen += pwr;
       addFlowDetail(logisticsSourceMap, CITY_BUILDING_DEFS.city_logistics.name, pwr);
     }
